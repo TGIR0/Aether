@@ -190,38 +190,51 @@ pub fn load(path: &str) -> Result<Option<Identity>> {
     }
 }
 
-fn write_private(path: &str, contents: &str) -> Result<()> {
-    let target = Path::new(path);
+pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Result<()> {
     let directory = target.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = directory {
         std::fs::create_dir_all(dir)?;
     }
 
-    let mut temporary = PathBuf::from(path);
+    let mut temporary = target.to_path_buf();
     let name = temporary
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "aether.toml".to_string());
-    temporary.set_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    temporary.set_file_name(format!(
+        ".{name}.{}.{:016x}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
 
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> std::io::Result<()> {
+        use std::io::Write;
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+
+        #[cfg(unix)]
         {
-            use std::io::Write;
-
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-
-            let mut file = options.open(&temporary)?;
-            file.write_all(contents.as_bytes())?;
-            file.flush()?;
-            file.sync_all()?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+
+        let mut file = options.open(&temporary)?;
+
+        // Lock down NTFS ACL on the empty file before writing secrets.
+        #[cfg(windows)]
+        if let Err(e) = restrict_windows_acl(&temporary) {
+            log::warn!(
+                "[!] could not restrict ACL on {}: {e}",
+                temporary.display()
+            );
+            return Err(e);
+        }
+
+        file.write_all(contents.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
 
         #[cfg(unix)]
         {
@@ -238,6 +251,103 @@ fn write_private(path: &str, contents: &str) -> Result<()> {
     }
 
     outcome
+}
+
+fn write_private(path: &str, contents: &str) -> Result<()> {
+    write_private_file(Path::new(path), contents).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn restrict_windows_acl(path: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            revision: u32,
+            sd_out: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    let sddl: Vec<u16> = "D:PAI(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let mut present: i32 = 0;
+        let mut defaulted: i32 = 0;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let result = if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
+        {
+            Err(std::io::Error::last_os_error())
+        } else if present == 0 || dacl.is_null() {
+            Err(std::io::Error::other("security descriptor has no DACL"))
+        } else {
+            let status = SetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            );
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::from_raw_os_error(status as i32))
+            }
+        };
+
+        let _ = LocalFree(sd);
+        result
+    }
 }
 
 pub fn save(path: &str, identity: &Identity) -> Result<()> {
@@ -520,5 +630,20 @@ wg_peer_public_key = \"AAAA\"
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_private_applies_windows_acl_without_error() {
+        let dir = scratch("winacl");
+        let path = dir.join("aether.toml");
+        let path_str = path.to_str().unwrap();
+
+        write_private(path_str, "secret = \"first\"").expect("write_private should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = \"first\"");
+
+        write_private(path_str, "secret = \"second\"").expect("overwrite should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = \"second\"");
+        restrict_windows_acl(&path).expect("ACL update should succeed");
     }
 }

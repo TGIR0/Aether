@@ -306,19 +306,17 @@ pub async fn refresh_identity(identity: Identity) -> Identity {
     account::refresh_profile(identity).await
 }
 
-pub async fn attach_masque_cert(identity: Identity) -> Result<Identity> {
+pub async fn attach_masque_cert(mut identity: Identity) -> Result<Identity> {
     if identity.has_masque_credentials() && !account::masque_cert_expiring(identity.cert_issued_at)
     {
         return Ok(identity);
     }
 
     let enrollment = account::ensure_masque_enrolled(&identity).await?;
-    Ok(Identity {
-        cert_pem: enrollment.cert_pem,
-        key_pem: enrollment.key_pem,
-        cert_issued_at: enrollment.issued_at,
-        ..identity
-    })
+    identity.cert_pem = enrollment.cert_pem;
+    identity.key_pem = enrollment.key_pem;
+    identity.cert_issued_at = enrollment.issued_at;
+    Ok(identity)
 }
 
 pub async fn open_identity(path: &str, request: &ProvisionRequest) -> Result<Identity> {
@@ -563,15 +561,11 @@ pub async fn connect(
     spec: &TunnelSpec,
     cancel: &Cancel,
 ) -> Result<()> {
-    match spec.http {
-        Some(listen) => crate::settings::set("AETHER_HTTP_PROXY", listen.to_string()),
-        None => crate::settings::remove("AETHER_HTTP_PROXY"),
-    }
     // Held for this one tunnel, from before it comes up until it ends; a cancel lets them go at once,
     // so the next tunnel can bind them as soon as this call returns. One that breaks ends it.
     let attempt = async {
         let (broken, mut breaks) = tokio::sync::mpsc::unbounded_channel();
-        let listeners = crate::modes::Listeners::bind(spec.socks, broken).await?;
+        let listeners = crate::modes::Listeners::bind_with_http(spec.socks, spec.http, broken).await?;
         let tunnel = async {
             match spec.transport {
                 Transport::Masque => {
