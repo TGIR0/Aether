@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 static UP: AtomicU64 = AtomicU64::new(0);
 static DOWN: AtomicU64 = AtomicU64::new(0);
-static RX_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static START: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -36,14 +35,9 @@ pub fn add_up(bytes: usize) {
 }
 
 pub fn add_down(bytes: usize) {
-    RX_PROGRESS.fetch_add(bytes as u64, Ordering::Relaxed);
     if enabled() {
         DOWN.fetch_add(bytes as u64, Ordering::Relaxed);
     }
-}
-
-pub fn rx_progress() -> u64 {
-    RX_PROGRESS.load(Ordering::Relaxed)
 }
 
 pub fn snapshot() -> Counters {

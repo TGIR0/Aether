@@ -197,7 +197,7 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
     let max_fails = probe_max_fails();
     let timeout = Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS);
     let mut consecutive_fails: u32 = 0;
-    let mut last_rx = crate::stats::rx_progress();
+    let mut last_rx = stack.rx_packets();
 
     loop {
         let wait = if consecutive_fails > 0 {
@@ -207,7 +207,7 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
         };
         tokio::time::sleep(wait).await;
 
-        let now_rx = crate::stats::rx_progress();
+        let now_rx = stack.rx_packets();
         if now_rx > last_rx {
             last_rx = now_rx;
             consecutive_fails = 0;
@@ -216,7 +216,7 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
 
         let server = probe_server(stack);
         if probe_dataplane_once(stack, server, timeout).await {
-            last_rx = crate::stats::rx_progress();
+            last_rx = stack.rx_packets();
             consecutive_fails = 0;
         } else {
             consecutive_fails = consecutive_fails.saturating_add(1);
@@ -301,10 +301,19 @@ mod tests {
         let (stack_out, _from_stack) = tokio::sync::mpsc::channel(16);
         let stack = crate::netstack::spawn("172.16.0.2", "", 1280, stack_in, stack_out).unwrap();
 
+        // Direct-route or sibling-tunnel stats traffic must not mask a blackhole on this stack.
+        let noise = tokio::spawn(async {
+            loop {
+                crate::stats::add_down(4096);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+
         let started = Instant::now();
         let err = tokio::time::timeout(Duration::from_secs(12), watch_dataplane(&stack))
             .await
             .expect("watchdog must fire within timeout");
+        noise.abort();
         assert!(err.to_string().contains("blackhole"));
         assert!(started.elapsed() < Duration::from_secs(10));
 
