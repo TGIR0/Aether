@@ -345,7 +345,7 @@ pub fn disable_udp_connreset(socket: &tokio::net::UdpSocket) {
         fn WSAIoctl(
             s: usize,
             dw_io_control_code: u32,
-            lpv_in_buffer: *mut std::ffi::c_void,
+            lpv_in_buffer: *const std::ffi::c_void,
             cb_in_buffer: u32,
             lpv_out_buffer: *mut std::ffi::c_void,
             cb_out_buffer: u32,

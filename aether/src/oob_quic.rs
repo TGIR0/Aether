@@ -278,6 +278,7 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
             pin_endpoint: true,
             expected_pins: consts::MASQUE_PINS,
             ech_config_list: cfg.ech_config_list.clone(),
+            fragment: true,
         };
         let mut task =
             tokio::spawn(async move { masque_h2::run(h2_cfg, internals, None, Some(ready_tx)).await });
@@ -353,7 +354,7 @@ fn poll_h3(
                     if n == 0 {
                         break;
                     }
-                    capsules.push(&body[..n]);
+                    capsules.push(&body[..n])?;
                 }
                 quic::drain_capsules(capsules, addr_tx);
             }

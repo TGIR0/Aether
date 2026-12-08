@@ -1169,6 +1169,7 @@ mod tests {
             pin_endpoint: false,
             expected_pins: &[],
             ech_config_list: None,
+            fragment: false,
         }
     }
 

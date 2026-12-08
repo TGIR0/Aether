@@ -37,13 +37,13 @@ fn disable_udp_connreset(sock: &UdpSocket) {
         fn WSAIoctl(
             s: usize,
             dw_io_control_code: u32,
-            lpv_in_buffer: *const u8,
+            lpv_in_buffer: *const std::ffi::c_void,
             cb_in_buffer: u32,
-            lpv_out_buffer: *mut u8,
+            lpv_out_buffer: *mut std::ffi::c_void,
             cb_out_buffer: u32,
             lpcb_bytes_returned: *mut u32,
-            lp_overlapped: *mut u8,
-            lp_completion_routine: *mut u8,
+            lp_overlapped: *mut std::ffi::c_void,
+            lp_completion_routine: *mut std::ffi::c_void,
         ) -> i32;
     }
     let mut enable: u32 = 0;

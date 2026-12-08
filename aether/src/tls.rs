@@ -334,8 +334,8 @@ fn cached_windows_root_ders() -> &'static [Vec<u8>] {
         encoding_type: u32,
         cert_encoded: *const u8,
         cert_encoded_len: u32,
-        cert_info: *mut c_void,
-        cert_store: *mut c_void,
+        cert_info: *const c_void,
+        cert_store: *const c_void,
     }
 
     #[repr(C)]
@@ -360,7 +360,7 @@ fn cached_windows_root_ders() -> &'static [Vec<u8>] {
         fn CertGetEnhancedKeyUsage(
             cert_context: *const CertContext,
             flags: u32,
-            usage: *mut c_void,
+            usage: *mut CertEnhKeyUsage,
             usage_len: *mut u32,
         ) -> i32;
         fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;

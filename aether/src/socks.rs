@@ -105,7 +105,7 @@ pub fn set_gateway_proxy(address: &str) {
             let mut slot = GATEWAY_PROXY.write();
             let changed = *slot != Some(parsed);
             *slot = Some(parsed);
-            GATEWAY_HEALTHY.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::proxy_guard::gateway_mark_healthy();
             if changed {
                 log::info!(
                     "[+] gateway filtering active: http and https will traverse {parsed} inside the tunnel"
@@ -118,7 +118,7 @@ pub fn set_gateway_proxy(address: &str) {
 
 pub fn clear_gateway_proxy() {
     *GATEWAY_PROXY.write() = None;
-    GATEWAY_HEALTHY.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::proxy_guard::gateway_mark_healthy();
 }
 
 fn routes() -> std::sync::Arc<RuleSet> {
@@ -126,7 +126,7 @@ fn routes() -> std::sync::Arc<RuleSet> {
 }
 
 pub fn reload_routes() {
-    let _ = crate::routing::global();
+    crate::routing::reload();
 }
 
 fn host_of(target: &Target) -> Host<'_> {
@@ -944,7 +944,7 @@ async fn handle_connect(
         }
     }
 
-    match decide_route(&routes(), &target, named.as_deref(), port) {
+    match decide_route(routes(), &target, named.as_deref(), port) {
         Action::Block => {
             log::debug!("[route] block tcp {target}:{port}");
             if !replied {
@@ -1039,20 +1039,26 @@ async fn handle_connect(
                     return Err(e);
                 }
             };
-            if routes().decide_resolved_ip(
-                ip,
-                port,
-                Some(crate::routing::TransportProto::Tcp),
-            ) == Action::Block
-            {
-                log::debug!("[route] block resolved tcp {ip}:{port}");
+            let route_set = routes();
+            let allowed_ips: Vec<IpAddr> = ips
+                .into_iter()
+                .filter(|&ip| {
+                    route_set.decide_resolved_ip(
+                        ip,
+                        port,
+                        Some(crate::routing::TransportProto::Tcp),
+                    ) != Action::Block
+                })
+                .collect();
+            if allowed_ips.is_empty() {
+                log::debug!("[route] block resolved tcp :{port}");
                 if !replied {
                     let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
                 }
                 return Ok(());
             }
 
-            match open_tcp_happy_eyeballs(&stack, &ips, port).await {
+            match open_tcp_happy_eyeballs(&stack, &allowed_ips, port).await {
                 Ok(c) => {
                     let (sender, from_stack) = c.into_split();
                     (sender, from_stack, Vec::new())

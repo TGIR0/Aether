@@ -759,8 +759,10 @@ async fn run_masque_h2_pool(
                     mtu,
                     datagram: quic::MAX_DATAGRAM_SIZE,
                     version_bait: false,
+                    fragment: true,
                     startup,
                     label: &label,
+                    tun: None,
                 },
             )
             .await
@@ -805,10 +807,11 @@ async fn run_masque_h2_pool(
         let MasqueHop {
             stack: _,
             exit,
-            _ctrl,
+            ctrl,
+            tun_guard,
             _guard,
         } = hop;
-        guards.push(Some((_ctrl, _guard)));
+        guards.push(Some((ctrl, tun_guard, _guard)));
         exits.push(async move { (idx, exit.await) });
     }
 
