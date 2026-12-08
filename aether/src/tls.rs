@@ -374,9 +374,11 @@ fn cached_windows_root_ders() -> &'static [Vec<u8>] {
 
     unsafe fn allows_server_auth(ctx: *const CertContext) -> bool {
         let mut needed: u32 = 0;
-        if CertGetEnhancedKeyUsage(ctx, 0, ptr::null_mut(), &mut needed) == 0
-            || (needed as usize) < std::mem::size_of::<CertEnhKeyUsage>()
-        {
+        SetLastError(0);
+        if CertGetEnhancedKeyUsage(ctx, 0, ptr::null_mut(), &mut needed) == 0 {
+            return GetLastError() == CRYPT_E_NOT_FOUND;
+        }
+        if (needed as usize) < std::mem::size_of::<CertEnhKeyUsage>() {
             return false;
         }
         let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
@@ -1160,23 +1162,37 @@ pub struct TlsParams<'a> {
     pub expected_pins: &'a [consts::Pin],
 }
 
+tokio::task_local! {
+    static TASK_FORCE_VERIFY: bool;
+}
+
+pub async fn with_force_verify<F: std::future::Future>(force: bool, fut: F) -> F::Output {
+    if force {
+        TASK_FORCE_VERIFY.scope(true, fut).await
+    } else {
+        fut.await
+    }
+}
+
 pub fn verify_enabled() -> bool {
     if crate::settings::flag("AETHER_INSECURE") {
         return false;
     }
+    let forced = TASK_FORCE_VERIFY.try_with(|v| *v).unwrap_or(false);
     verification_wanted(
         crate::settings::var("AETHER_TLS_VERIFY")
             .ok()
             .or_else(|| crate::settings::var("AETHER_TLS_VERIFY_API").ok())
             .as_deref(),
         crate::settings::var("AETHER_TEAM").ok().as_deref(),
+        forced,
     )
 }
 
-fn verification_wanted(tls_verify: Option<&str>, team: Option<&str>) -> bool {
+fn verification_wanted(tls_verify: Option<&str>, team: Option<&str>, forced: bool) -> bool {
     match tls_verify {
         Some(value) => crate::settings::is_truthy(value),
-        None => team.is_some_and(|team| !team.trim().is_empty()),
+        None => forced || team.is_some_and(|team| !team.trim().is_empty()),
     }
 }
 
@@ -1217,15 +1233,40 @@ pub fn install_verification(
 }
 
 fn install_pins(builder: &mut SslContextBuilder, expected_pins: &[consts::Pin]) {
+    let _ = load_os_roots(builder);
     let pins = expected_pins.to_vec();
     builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
-        if ssl.get_ech_name_override().is_some() {
-            return Ok(());
-        }
         let leaf_cert = ssl.peer_certificate().ok_or_else(|| {
             log::warn!("tls pin: no peer certificate presented");
             SslVerifyError::Invalid(boring::ssl::SslAlert::BAD_CERTIFICATE)
         })?;
+        if let Some(override_name) = ssl.get_ech_name_override() {
+            // RFC 9849 section 6.1.6: verify the outer public_name cert chain before trusting retry_configs.
+            let host = std::str::from_utf8(override_name).map_err(|_| {
+                SslVerifyError::Invalid(boring::ssl::SslAlert::BAD_CERTIFICATE)
+            })?;
+            let empty = boring::stack::Stack::new().map_err(|_| {
+                SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
+            })?;
+            let chain = ssl.peer_cert_chain().unwrap_or(&empty);
+            let mut store_ctx = boring::x509::X509StoreContext::new().map_err(|_| {
+                SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
+            })?;
+            let verified = store_ctx
+                .init(ssl.ssl_context().cert_store(), &leaf_cert, chain, |ctx| {
+                    ctx.verify_param_mut().set_host(host)?;
+                    ctx.verify_cert()
+                })
+                .unwrap_or(false);
+            return if verified {
+                Ok(())
+            } else {
+                log::warn!("tls ech retry: untrusted certificate for outer public_name {host}");
+                Err(SslVerifyError::Invalid(
+                    boring::ssl::SslAlert::BAD_CERTIFICATE,
+                ))
+            };
+        }
         let hash = spki_sha256(&leaf_cert).ok_or_else(|| {
             log::warn!("tls pin: failed to compute SPKI hash");
             SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
@@ -1713,13 +1754,14 @@ mod tests {
 
     #[test]
     fn a_zero_trust_run_verifies_the_gateway_unless_told_otherwise() {
-        assert!(!verification_wanted(None, None));
-        assert!(!verification_wanted(None, Some("  ")));
-        assert!(verification_wanted(None, Some("example")));
-        assert!(!verification_wanted(Some("false"), Some("example")));
-        assert!(verification_wanted(Some("1"), None));
-        assert!(verification_wanted(Some(" On "), None));
-        assert!(!verification_wanted(Some("0"), None));
+        assert!(!verification_wanted(None, None, false));
+        assert!(!verification_wanted(None, Some("  "), false));
+        assert!(verification_wanted(None, Some("example"), false));
+        assert!(verification_wanted(None, None, true));
+        assert!(!verification_wanted(Some("false"), Some("example"), true));
+        assert!(verification_wanted(Some("1"), None, false));
+        assert!(verification_wanted(Some(" On "), None, false));
+        assert!(!verification_wanted(Some("0"), None, true));
     }
 
     #[test]
@@ -1765,6 +1807,14 @@ mod tests {
         crate::settings::remove("AETHER_INSECURE");
         crate::settings::set("AETHER_TLS_VERIFY", "0");
         assert!(!verify_enabled());
+
+        // Task-local Zero Trust force-verify enables verification without AETHER_TEAM env.
+        crate::settings::remove("AETHER_TLS_VERIFY");
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+        assert!(!verify_enabled());
+        assert!(with_force_verify(true, async { verify_enabled() }).await);
+        crate::settings::set("AETHER_INSECURE", "1");
+        assert!(!with_force_verify(true, async { verify_enabled() }).await);
     }
 
     mod ech_rejected {
@@ -1868,7 +1918,7 @@ mod tests {
             (cert.build(), key)
         }
 
-        fn serve(server_key: &EchKey) -> (std::net::SocketAddr, [u8; 32]) {
+        fn serve(server_key: &EchKey) -> (std::net::SocketAddr, [u8; 32], X509) {
             let (cert, key) = certificate("public.example");
             let pin = spki_sha256(&cert).unwrap();
             let mut ctx = SslContextBuilder::new(SslMethod::tls()).unwrap();
@@ -1897,7 +1947,7 @@ mod tests {
                     let _ = Ssl::new(&ctx).unwrap().accept(stream);
                 }
             });
-            (address, pin)
+            (address, pin, cert)
         }
 
         fn test_pin(spki_sha256: [u8; 32]) -> consts::Pin {
@@ -1911,9 +1961,13 @@ mod tests {
             address: std::net::SocketAddr,
             offered: &EchKey,
             pins: &[consts::Pin],
+            trust_root: Option<&X509>,
         ) -> std::result::Result<(), String> {
             let mut ctx = SslContextBuilder::new(SslMethod::tls()).unwrap();
             install_pins(&mut ctx, pins);
+            if let Some(root) = trust_root {
+                ctx.cert_store_mut().add_cert(root.clone()).unwrap();
+            }
             let ctx = ctx.build();
             let mut ssl = Ssl::new(&ctx).unwrap();
             ssl.set_ech_config_list(&offered.list()).unwrap();
@@ -1938,22 +1992,35 @@ mod tests {
         fn a_stale_key_ends_in_ech_rejected_with_retry_configs_under_pinning() {
             let current = EchKey::generate("public.example", 1);
             let stale = EchKey::generate("public.example", 2);
-            let (address, _) = serve(&current);
-            let error = connect(address, &stale, &[test_pin([7; 32])]).unwrap_err();
+            let (address, _, cert) = serve(&current);
+            let error = connect(address, &stale, &[test_pin([7; 32])], Some(&cert)).unwrap_err();
             assert!(error.contains("ECH_REJECTED"), "{error}");
             assert!(error.contains("retry=true"), "{error}");
         }
 
         #[test]
+        fn an_untrusted_mitm_server_cannot_inject_ech_retry_configs_under_pinning() {
+            let current = EchKey::generate("public.example", 1);
+            let stale = EchKey::generate("public.example", 2);
+            let (address, _, _) = serve(&current);
+            let error = connect(address, &stale, &[test_pin([7; 32])], None).unwrap_err();
+            assert!(
+                !error.contains("retry=true"),
+                "untrusted MITM cert must not be allowed to supply ECH retry_configs: {error}"
+            );
+            assert!(error.contains("CERTIFICATE_VERIFY_FAILED"), "{error}");
+        }
+
+        #[test]
         fn an_accepted_handshake_is_still_held_to_the_pins() {
             let current = EchKey::generate("public.example", 1);
-            let (address, pin) = serve(&current);
-            assert!(connect(address, &current, &[test_pin([7; 32])]).is_err());
+            let (address, pin, _) = serve(&current);
+            assert!(connect(address, &current, &[test_pin([7; 32])], None).is_err());
 
             let current = EchKey::generate("public.example", 1);
-            let (address, pin_again) = serve(&current);
+            let (address, pin_again, _) = serve(&current);
             assert_ne!(pin, pin_again);
-            assert_eq!(connect(address, &current, &[test_pin(pin_again)]), Ok(()));
+            assert_eq!(connect(address, &current, &[test_pin(pin_again)], None), Ok(()));
         }
     }
 

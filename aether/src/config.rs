@@ -219,16 +219,28 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
             options.mode(0o600);
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const WRITE_DAC: u32 = 0x0004_0000;
+            // Exclusive share_mode(0) prevents another local user opening a read handle before ACL lockdown.
+            options.access_mode(GENERIC_WRITE | WRITE_DAC).share_mode(0);
+        }
+
         let mut file = options.open(&temporary)?;
 
-        // Lock down NTFS ACL on the empty file before writing secrets.
+        // Lock down NTFS ACL directly on the exclusive file handle before writing secrets.
         #[cfg(windows)]
-        if let Err(e) = restrict_windows_acl(&temporary) {
-            log::warn!(
-                "[!] could not restrict ACL on {}: {e}",
-                temporary.display()
-            );
-            return Err(e);
+        {
+            use std::os::windows::io::AsRawHandle;
+            if let Err(e) = restrict_windows_acl_handle(file.as_raw_handle()) {
+                log::warn!(
+                    "[!] could not restrict ACL on {}: {e}",
+                    temporary.display()
+                );
+                return Err(e);
+            }
         }
 
         file.write_all(contents.as_bytes())?;
@@ -258,9 +270,8 @@ fn write_private(path: &str, contents: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn restrict_windows_acl(path: &Path) -> std::io::Result<()> {
+fn restrict_windows_acl_handle(handle: *mut std::ffi::c_void) -> std::io::Result<()> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
 
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
@@ -281,8 +292,8 @@ fn restrict_windows_acl(path: &Path) -> std::io::Result<()> {
             dacl: *mut *mut c_void,
             dacl_defaulted: *mut i32,
         ) -> i32;
-        fn SetNamedSecurityInfoW(
-            object_name: *const u16,
+        fn SetSecurityInfo(
+            handle: *mut c_void,
             object_type: u32,
             security_info: u32,
             owner: *mut c_void,
@@ -299,11 +310,6 @@ fn restrict_windows_acl(path: &Path) -> std::io::Result<()> {
 
     let sddl: Vec<u16> = "D:PAI(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
         .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let wide_path: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
         .chain(std::iter::once(0))
         .collect();
 
@@ -329,8 +335,8 @@ fn restrict_windows_acl(path: &Path) -> std::io::Result<()> {
         } else if present == 0 || dacl.is_null() {
             Err(std::io::Error::other("security descriptor has no DACL"))
         } else {
-            let status = SetNamedSecurityInfoW(
-                wide_path.as_ptr(),
+            let status = SetSecurityInfo(
+                handle,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
@@ -635,6 +641,9 @@ wg_peer_public_key = \"AAAA\"
     #[cfg(windows)]
     #[test]
     fn write_private_applies_windows_acl_without_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
         let dir = scratch("winacl");
         let path = dir.join("aether.toml");
         let path_str = path.to_str().unwrap();
@@ -644,6 +653,19 @@ wg_peer_public_key = \"AAAA\"
 
         write_private(path_str, "secret = \"second\"").expect("overwrite should succeed");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = \"second\"");
-        restrict_windows_acl(&path).expect("ACL update should succeed");
+
+        let probe = dir.join("exclusive.tmp");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(0x4000_0000 | 0x0004_0000)
+            .share_mode(0)
+            .open(&probe)
+            .expect("exclusive create");
+        assert!(
+            std::fs::File::open(&probe).is_err(),
+            "concurrent reader must be blocked by share_mode(0) before ACL lockdown"
+        );
+        restrict_windows_acl_handle(file.as_raw_handle()).expect("handle ACL update should succeed");
     }
 }
