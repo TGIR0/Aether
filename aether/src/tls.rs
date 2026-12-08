@@ -1451,10 +1451,11 @@ pub fn configured_cc() -> quiche::CongestionControlAlgorithm {
 }
 
 pub(crate) fn quic_limits_for_tier(tier: crate::sysprofile::Tier) -> (u64, u64, u64, usize) {
+    // High tier matches Chrome's initial transport parameters (15 MiB conn / 6 MiB streams).
     match tier {
-        crate::sysprofile::Tier::Low => (4_000_000, 2_000_000, 1_000_000, 512),
-        crate::sysprofile::Tier::Medium => (16_000_000, 4_000_000, 2_000_000, 1_024),
-        crate::sysprofile::Tier::High => (32_000_000, 8_000_000, 4_000_000, 2_048),
+        crate::sysprofile::Tier::Low => (6_291_456, 2_097_152, 1_048_576, 512),
+        crate::sysprofile::Tier::Medium => (10_485_760, 4_194_304, 2_097_152, 1_024),
+        crate::sysprofile::Tier::High => (15_728_640, 6_291_456, 6_291_456, 2_048),
     }
 }
 
@@ -1503,7 +1504,8 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
 
     let (max_data, max_bidi, max_uni, dgram_queue) =
         quic_limits_for_tier(crate::sysprofile::tuning().tier);
-    config.set_max_idle_timeout(120_000);
+    config.set_max_idle_timeout(60_000);
+    config.set_active_connection_id_limit(8);
     config.set_max_recv_udp_payload_size(crate::quic::MAX_DATAGRAM_SIZE);
     config.set_max_send_udp_payload_size(crate::quic::MAX_DATAGRAM_SIZE);
     config.set_initial_max_data(max_data);
@@ -3898,6 +3900,6 @@ mod cc_config_tests {
         assert!(low.2 < med.2 && med.2 < high.2);
         assert!(low.3 < med.3 && med.3 < high.3);
         assert!(low.3 <= 512);
-        assert_eq!(high, (32_000_000, 8_000_000, 4_000_000, 2_048));
+        assert_eq!(high, (15_728_640, 6_291_456, 6_291_456, 2_048));
     }
 }
