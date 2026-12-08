@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
+use bytes::{Buf, BytesMut};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
@@ -57,6 +58,12 @@ const DROP_REPORT_STEP: usize = 512;
 const MAX_IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
 const ORPHAN_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
+const MIN_DYNAMIC_MTU_V4: usize = 576;
+const MIN_DYNAMIC_MTU_V6: usize = 1280;
+const MAX_DYNAMIC_MTU: usize = 9000;
+const PMTU_INITIAL_RECOVERY: std::time::Duration = std::time::Duration::from_secs(10);
+const PMTU_MAX_RECOVERY: std::time::Duration = std::time::Duration::from_secs(300);
+const PMTU_STABLE_RESET: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn max_tcp_pending_for(tx_buf: usize) -> usize {
     tx_buf.saturating_mul(2).max(64 * 1024)
@@ -180,6 +187,7 @@ pub enum Cmd {
         v4: Option<(Ipv4Addr, u8)>,
         v6: Option<(Ipv6Addr, u8)>,
     },
+    SetMtu(usize),
 }
 
 pub enum DataIn {
@@ -454,6 +462,13 @@ impl StackHandle {
             .await
             .map_err(|_| AetherError::from(NetstackError::Closed))
     }
+
+    pub async fn set_mtu(&self, mtu: usize) -> Result<()> {
+        self.cmd_tx
+            .send(Cmd::SetMtu(mtu))
+            .await
+            .map_err(|_| AetherError::from(NetstackError::Closed))
+    }
 }
 
 struct TcpState {
@@ -462,7 +477,7 @@ struct TcpState {
     from_stack_rx: Option<mpsc::Receiver<Vec<u8>>>,
     connect_resp: Option<OpenTcpResp>,
     connect_deadline: std::time::Instant,
-    pending: Vec<u8>,
+    pending: BytesMut,
     max_pending: usize,
     tx_budget: Arc<Semaphore>,
     established: bool,
@@ -497,6 +512,10 @@ pub struct NetStack {
     next_port: u16,
     data_in_tx: mpsc::Sender<DataIn>,
     tcp_limits: TcpLimits,
+    base_mtu: usize,
+    pmtu_probe_at: Option<std::time::Instant>,
+    pmtu_recovered_at: Option<std::time::Instant>,
+    pmtu_backoff: std::time::Duration,
 }
 
 const EPHEMERAL_PORT_MIN: u16 = 49152;
@@ -677,7 +696,8 @@ fn spawn_with_limits(
 ) -> Result<StackHandle> {
     let mut device = StackDevice::new(mtu);
 
-    let config = Config::new(HardwareAddress::Ip);
+    let mut config = Config::new(HardwareAddress::Ip);
+    config.random_seed = rand::random();
     let mut iface = Interface::new(config, &mut device, Instant::now());
 
     let v4 = parse_v4(ipv4)?;
@@ -699,6 +719,10 @@ fn spawn_with_limits(
         next_port: EPHEMERAL_PORT_MIN,
         data_in_tx: data_in_tx.clone(),
         tcp_limits,
+        base_mtu: mtu,
+        pmtu_probe_at: None,
+        pmtu_recovered_at: None,
+        pmtu_backoff: PMTU_INITIAL_RECOVERY,
     };
 
     tokio::spawn(run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx));
@@ -718,6 +742,121 @@ fn alloc_port(p: &mut u16) -> u16 {
         port + 1
     };
     port
+}
+
+/// Parses an RFC 1191 ICMPv4 Fragmentation Needed (Type 3 Code 4) or RFC 4443 ICMPv6
+/// Packet Too Big (Type 2 Code 0) addressed to our local tunnel IP and quoting one of our
+/// own outbound packets, returning the validated next-hop MTU.
+fn extract_icmp_ptb_mtu(
+    pkt: &[u8],
+    local_v4: Option<Ipv4Addr>,
+    local_v6: Option<Ipv6Addr>,
+) -> Option<usize> {
+    let version = pkt.first()? >> 4;
+    match version {
+        4 => {
+            if pkt.len() < 20 || pkt[9] != 1 {
+                return None;
+            }
+            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || pkt.len() < ihl + 8 + 20 {
+                return None;
+            }
+            if pkt[ihl] != 3 || pkt[ihl + 1] != 4 {
+                return None;
+            }
+            let local = local_v4?.octets();
+            if pkt[16..20] != local {
+                return None;
+            }
+            let quoted = &pkt[ihl + 8..];
+            if (quoted[0] >> 4) != 4 || quoted[12..16] != local {
+                return None;
+            }
+            let mtu = u16::from_be_bytes([pkt[ihl + 6], pkt[ihl + 7]]) as usize;
+            (mtu >= MIN_DYNAMIC_MTU_V4).then_some(mtu)
+        }
+        6 => {
+            if pkt.len() < 48 + 40 || pkt[6] != 58 {
+                return None;
+            }
+            if pkt[40] != 2 || pkt[41] != 0 {
+                return None;
+            }
+            let local = local_v6?.octets();
+            if pkt[24..40] != local {
+                return None;
+            }
+            let quoted = &pkt[48..];
+            if (quoted[0] >> 4) != 6 || quoted[8..24] != local {
+                return None;
+            }
+            let mtu = u32::from_be_bytes([pkt[44], pkt[45], pkt[46], pkt[47]]) as usize;
+            (mtu >= MIN_DYNAMIC_MTU_V6).then_some(mtu)
+        }
+        _ => None,
+    }
+}
+
+/// Rebuilds the smoltcp `Interface` so its cached `caps.max_transmission_unit` reflects `new_mtu`
+/// while preserving all active sockets in `s.sockets` and all configured IP addresses/routes.
+fn apply_mtu(s: &mut NetStack, new_mtu: usize) {
+    let clamped = new_mtu.clamp(MIN_DYNAMIC_MTU_V4, MAX_DYNAMIC_MTU);
+    if clamped == s.device.mtu {
+        return;
+    }
+    let (v4, v6) = current_addrs(&s.iface);
+    s.device.mtu = clamped;
+    let mut config = Config::new(HardwareAddress::Ip);
+    config.random_seed = rand::random();
+    let mut iface = Interface::new(config, &mut s.device, Instant::now());
+    apply_addrs(&mut iface, v4, v6);
+    s.iface = iface;
+}
+
+fn ingest_inbound(s: &mut NetStack, pkt: Vec<u8>) {
+    // Fast check before inspecting ICMP PTB so normal TCP/UDP packets pay only 2 byte checks.
+    let maybe_icmp = matches!(
+        (pkt.first().map(|b| b >> 4), pkt.get(9), pkt.get(6)),
+        (Some(4), Some(1), _) | (Some(6), _, Some(58))
+    );
+    if maybe_icmp {
+        let (v4, v6) = current_addrs(&s.iface);
+        if let Some(mtu) = extract_icmp_ptb_mtu(&pkt, v4.map(|(ip, _)| ip), v6.map(|(ip, _)| ip)) {
+            if mtu < s.device.mtu {
+                let prev = s.device.mtu;
+                apply_mtu(s, mtu);
+                let now = std::time::Instant::now();
+                s.pmtu_probe_at = Some(now + s.pmtu_backoff);
+                s.pmtu_recovered_at = None;
+                s.pmtu_backoff = s.pmtu_backoff.saturating_mul(2).min(PMTU_MAX_RECOVERY);
+                log::debug!(
+                    "[netstack] ICMP PTB clamped MTU {} -> {} (base {})",
+                    prev,
+                    s.device.mtu,
+                    s.base_mtu
+                );
+            }
+        }
+    }
+    s.device.rx.push_back(pkt);
+}
+
+fn tick_pmtu_recovery(s: &mut NetStack) {
+    let now = std::time::Instant::now();
+    if let Some(probe_at) = s.pmtu_probe_at {
+        if now >= probe_at {
+            s.pmtu_probe_at = None;
+            apply_mtu(s, s.base_mtu);
+            s.pmtu_recovered_at = Some(now);
+            log::debug!("[netstack] probing PMTU recovery back to {}", s.base_mtu);
+        }
+    } else if let Some(recovered_at) = s.pmtu_recovered_at {
+        if now.duration_since(recovered_at) >= PMTU_STABLE_RESET {
+            s.pmtu_backoff = PMTU_INITIAL_RECOVERY;
+            s.pmtu_recovered_at = None;
+        }
+    }
 }
 
 fn poll_iface(s: &mut NetStack) {
@@ -742,6 +881,7 @@ async fn run(
     let mut next_drop_report: usize = DROP_REPORT_STEP;
 
     loop {
+        tick_pmtu_recovery(&mut s);
         poll_iface(&mut s);
         let (tcp_busy, tcp_progress) = service_tcp(&mut s);
         let (udp_busy, udp_progress) = service_udp(&mut s);
@@ -779,11 +919,11 @@ async fn run(
             maybe = inbound_rx.recv() => {
                 match maybe {
                     Some(pkt) => {
-                        s.device.rx.push_back(pkt);
+                        ingest_inbound(&mut s, pkt);
                         let mut n = 0;
                         while n < MAX_INGEST_PER_TICK {
                             match inbound_rx.try_recv() {
-                                Ok(p) => { s.device.rx.push_back(p); n += 1; }
+                                Ok(p) => { ingest_inbound(&mut s, p); n += 1; }
                                 Err(_) => break,
                             }
                         }
@@ -873,7 +1013,7 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
                     from_stack_rx: Some(to_app_rx),
                     connect_resp: Some(resp),
                     connect_deadline: std::time::Instant::now() + s.tcp_limits.connect,
-                    pending: Vec::new(),
+                    pending: BytesMut::new(),
                     max_pending,
                     tx_budget,
                     established: false,
@@ -928,6 +1068,15 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
             let (current_v4, current_v6) = current_addrs(&s.iface);
             apply_addrs(&mut s.iface, v4.or(current_v4), v6.or(current_v6));
             log::info!("netstack addresses synchronized from edge capsule");
+        }
+        Cmd::SetMtu(mtu) => {
+            let clamped = mtu.clamp(MIN_DYNAMIC_MTU_V4, MAX_DYNAMIC_MTU);
+            s.base_mtu = clamped;
+            s.pmtu_probe_at = None;
+            s.pmtu_recovered_at = None;
+            s.pmtu_backoff = PMTU_INITIAL_RECOVERY;
+            apply_mtu(s, clamped);
+            log::info!("netstack MTU updated to {}", s.device.mtu);
         }
     }
 }
@@ -1046,11 +1195,10 @@ fn service_tcp(s: &mut NetStack) -> (bool, bool) {
                     let sent = socket.send_slice(&st.pending).unwrap_or(0);
                     if sent > 0 {
                         progress = true;
-                        st.pending.drain(0..sent);
+                        st.pending.advance(sent);
                         st.tx_budget.add_permits(sent);
-                        if st.pending.len() * 4 < st.pending.capacity() {
-                            st.pending
-                                .shrink_to(st.max_pending.min(st.pending.capacity()));
+                        if st.pending.is_empty() && st.pending.capacity() > 256 * 1024 {
+                            st.pending = BytesMut::new();
                         }
                     }
                 }
@@ -1143,8 +1291,7 @@ fn service_tcp(s: &mut NetStack) -> (bool, bool) {
         }
         if matches!(st_state, tcp::State::Closed | tcp::State::TimeWait) {
             if let Some(st) = s.tcp_conns.get_mut(&id) {
-                st.pending.clear();
-                st.pending.shrink_to_fit();
+                st.pending = BytesMut::new();
                 st.tx_budget.close();
             }
         }
@@ -1608,6 +1755,10 @@ mod tests {
             next_port: 40000,
             data_in_tx: mpsc::channel(1).0,
             tcp_limits: TcpLimits::from_env(),
+            base_mtu: 1400,
+            pmtu_probe_at: None,
+            pmtu_recovered_at: None,
+            pmtu_backoff: PMTU_INITIAL_RECOVERY,
         };
 
         handle_cmd(
@@ -1652,6 +1803,10 @@ mod tests {
             next_port: 40000,
             data_in_tx: mpsc::channel(1).0,
             tcp_limits: TcpLimits::from_env(),
+            base_mtu: 1400,
+            pmtu_probe_at: None,
+            pmtu_recovered_at: None,
+            pmtu_backoff: PMTU_INITIAL_RECOVERY,
         };
 
         for _ in 0..10 {
@@ -1944,5 +2099,258 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tcp_socket_uses_cubic_congestion_control_by_default() {
+        let sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        assert_eq!(sock.congestion_control(), tcp::CongestionControl::Cubic);
+    }
+
+    #[test]
+    fn extract_icmp_ptb_mtu_validates_v4_v6_and_rejects_spoofed_or_undersized() {
+        let local_v4 = Ipv4Addr::new(172, 16, 0, 2);
+        let remote_v4 = Ipv4Addr::new(1, 1, 1, 1);
+        let mut orig_v4 = vec![0u8; 1400];
+        orig_v4[0] = 0x45;
+        orig_v4[2..4].copy_from_slice(&1400u16.to_be_bytes());
+        orig_v4[9] = 6;
+        orig_v4[12..16].copy_from_slice(&local_v4.octets());
+        orig_v4[16..20].copy_from_slice(&remote_v4.octets());
+
+        let mut ptb4 = vec![0u8; 20 + 8 + 28];
+        ptb4[0] = 0x45;
+        ptb4[9] = 1;
+        ptb4[12..16].copy_from_slice(&remote_v4.octets());
+        ptb4[16..20].copy_from_slice(&local_v4.octets());
+        ptb4[20] = 3;
+        ptb4[21] = 4;
+        ptb4[26..28].copy_from_slice(&1220u16.to_be_bytes());
+        ptb4[28..].copy_from_slice(&orig_v4[..28]);
+
+        assert_eq!(extract_icmp_ptb_mtu(&ptb4, Some(local_v4), None), Some(1220));
+        // Wrong local IP (spoofed/unrelated destination) must be ignored.
+        assert_eq!(
+            extract_icmp_ptb_mtu(&ptb4, Some(Ipv4Addr::new(172, 16, 0, 99)), None),
+            None
+        );
+        // Undersized MTU below 576 must be ignored.
+        let mut tiny4 = ptb4.clone();
+        tiny4[26..28].copy_from_slice(&200u16.to_be_bytes());
+        assert_eq!(extract_icmp_ptb_mtu(&tiny4, Some(local_v4), None), None);
+
+        let local_v6: Ipv6Addr = "fd00::2".parse().unwrap();
+        let remote_v6: Ipv6Addr = "2606:4700::1".parse().unwrap();
+        let mut orig_v6 = vec![0u8; 48];
+        orig_v6[0] = 0x60;
+        orig_v6[6] = 6;
+        orig_v6[8..24].copy_from_slice(&local_v6.octets());
+        orig_v6[24..40].copy_from_slice(&remote_v6.octets());
+
+        let mut ptb6 = vec![0u8; 40 + 8 + 48];
+        ptb6[0] = 0x60;
+        ptb6[6] = 58;
+        ptb6[8..24].copy_from_slice(&remote_v6.octets());
+        ptb6[24..40].copy_from_slice(&local_v6.octets());
+        ptb6[40] = 2;
+        ptb6[41] = 0;
+        ptb6[44..48].copy_from_slice(&1280u32.to_be_bytes());
+        ptb6[48..].copy_from_slice(&orig_v6);
+
+        assert_eq!(extract_icmp_ptb_mtu(&ptb6, None, Some(local_v6)), Some(1280));
+        let mut tiny6 = ptb6.clone();
+        tiny6[44..48].copy_from_slice(&1200u32.to_be_bytes());
+        assert_eq!(extract_icmp_ptb_mtu(&tiny6, None, Some(local_v6)), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn icmp_ptb_dynamically_clamps_established_tcp_segment_size() {
+        let local = Ipv4Addr::new(198, 18, 0, 1);
+        let remote = Ipv4Addr::new(93, 184, 216, 34);
+        let remote_port = 443u16;
+
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(512);
+
+        let stack = spawn("198.18.0.1", "fc00::1", 1400, inbound_rx, outbound_tx)
+            .expect("netstack should start");
+
+        let dst = SocketAddr::new(IpAddr::V4(remote), remote_port);
+        let connect = {
+            let stack = stack.clone();
+            tokio::spawn(async move {
+                stack
+                    .open_tcp_sized(dst, Some(64 * 1024), Some(64 * 1024))
+                    .await
+            })
+        };
+
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(5);
+        let (client_port, client_seq) = loop {
+            let pkt = tokio::time::timeout_at(deadline, outbound_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(seg) = parse_tcp(&pkt) {
+                if seg.dst_port == remote_port && seg.flags & 0x02 != 0 && seg.flags & 0x10 == 0 {
+                    break (seg.src_port, seg.seq);
+                }
+            }
+        };
+
+        // Build a SYN-ACK advertising MSS=1460 so effective_mss is bounded by our local interface MTU.
+        let syn_ack = {
+            let mut tcp = vec![0u8; 24];
+            tcp[0..2].copy_from_slice(&remote_port.to_be_bytes());
+            tcp[2..4].copy_from_slice(&client_port.to_be_bytes());
+            tcp[4..8].copy_from_slice(&5000u32.to_be_bytes());
+            tcp[8..12].copy_from_slice(&client_seq.wrapping_add(1).to_be_bytes());
+            tcp[12] = 6 << 4; // 24-byte header (20 + 4-byte MSS option)
+            tcp[13] = 0x12; // SYN+ACK
+            tcp[14..16].copy_from_slice(&64240u16.to_be_bytes());
+            tcp[20..24].copy_from_slice(&[2, 4, 0x05, 0xb4]); // MSS = 1460
+            let mut pseudo = Vec::new();
+            pseudo.extend_from_slice(&remote.octets());
+            pseudo.extend_from_slice(&local.octets());
+            pseudo.push(0);
+            pseudo.push(6);
+            pseudo.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+            pseudo.extend_from_slice(&tcp);
+            let tcp_sum = checksum16(&pseudo, 0);
+            tcp[16..18].copy_from_slice(&tcp_sum.to_be_bytes());
+            let total = 20 + tcp.len();
+            let mut ip = vec![0u8; 20];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            ip[8] = 64;
+            ip[9] = 6;
+            ip[12..16].copy_from_slice(&remote.octets());
+            ip[16..20].copy_from_slice(&local.octets());
+            let ip_sum = checksum16(&ip, 0);
+            ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+            ip.extend_from_slice(&tcp);
+            ip
+        };
+        inbound_tx.send(syn_ack).await.unwrap();
+
+        let tcp_conn = tokio::time::timeout(StdDuration::from_secs(5), connect)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Helper: drain `len` TCP payload bytes while ACKing each segment like a real TCP peer,
+        // returning the maximum IP packet length emitted for data segments in this phase.
+        async fn pump_and_ack(
+            inbound_tx: &mpsc::Sender<Vec<u8>>,
+            outbound_rx: &mut mpsc::Receiver<Vec<u8>>,
+            local: (Ipv4Addr, u16),
+            remote: (Ipv4Addr, u16),
+            seq_end: &mut u32,
+            target_bytes: u32,
+        ) -> usize {
+            let target = seq_end.wrapping_add(target_bytes);
+            let mut max_len = 0usize;
+            let dl = tokio::time::Instant::now() + StdDuration::from_secs(3);
+            while *seq_end != target {
+                let pkt = tokio::time::timeout_at(dl, outbound_rx.recv())
+                    .await
+                    .expect("expected TCP data segment before timeout")
+                    .unwrap();
+                if pkt.len() > 40 && pkt[0] >> 4 == 4 && pkt[9] == 6 {
+                    if let Some(seg) = parse_tcp(&pkt) {
+                        let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                        let tcp_hdr_len = ((pkt[ihl + 12] >> 4) as usize) * 4;
+                        let payload_len = pkt.len().saturating_sub(ihl + tcp_hdr_len) as u32;
+                        if payload_len > 0 {
+                            max_len = max_len.max(pkt.len());
+                            let end = seg.seq.wrapping_add(payload_len);
+                            if end.wrapping_sub(*seq_end) < 0x8000_0000 {
+                                *seq_end = end;
+                            }
+                            inbound_tx
+                                .send(build_tcp(remote, local, 5001, *seq_end, 0x10))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+            max_len
+        }
+
+        let mut seq_end = client_seq.wrapping_add(1);
+
+        // Phase 1: Baseline MTU=1400 emits full 1400B IP packets (> 1180B).
+        tcp_conn.send(vec![0x11; 4096]).await.unwrap();
+        let max_phase1 = pump_and_ack(
+            &inbound_tx,
+            &mut outbound_rx,
+            (local, client_port),
+            (remote, remote_port),
+            &mut seq_end,
+            4096,
+        )
+        .await;
+        assert!(
+            max_phase1 > 1180 && max_phase1 <= 1400,
+            "baseline 1400B MTU should emit segments > 1180B (got max {max_phase1}B)"
+        );
+
+        // Phase 2: Inject an RFC 1191 ICMPv4 PTB lowering MTU from 1400 -> 1180 while live.
+        let mut ptb = vec![0u8; 20 + 8 + 28];
+        let ptb_len = ptb.len() as u16;
+        ptb[0] = 0x45;
+        ptb[2..4].copy_from_slice(&ptb_len.to_be_bytes());
+        ptb[8] = 64;
+        ptb[9] = 1;
+        ptb[12..16].copy_from_slice(&remote.octets());
+        ptb[16..20].copy_from_slice(&local.octets());
+        ptb[20] = 3;
+        ptb[21] = 4;
+        ptb[26..28].copy_from_slice(&1180u16.to_be_bytes());
+        ptb[28] = 0x45;
+        ptb[37] = 6;
+        ptb[40..44].copy_from_slice(&local.octets());
+        ptb[44..48].copy_from_slice(&remote.octets());
+        inbound_tx.send(ptb).await.unwrap();
+        // Barrier: biased select drains inbound_rx before cmd_rx, so open_udp returns only after PTB ran.
+        let _barrier1 = stack.open_udp().await.unwrap();
+
+        tcp_conn.send(vec![0x5a; 4096]).await.unwrap();
+        let max_phase2 = pump_and_ack(
+            &inbound_tx,
+            &mut outbound_rx,
+            (local, client_port),
+            (remote, remote_port),
+            &mut seq_end,
+            4096,
+        )
+        .await;
+        assert!(
+            max_phase2 <= 1180 && max_phase2 > 1000,
+            "PTB-clamped MTU 1180B must bound every TCP segment <= 1180B (got max {max_phase2}B)"
+        );
+
+        // Phase 3: Explicit SetMtu(1340) grows segments on the same live TCP socket.
+        stack.set_mtu(1340).await.unwrap();
+        let _barrier2 = stack.open_udp().await.unwrap();
+        tcp_conn.send(vec![0x7b; 4096]).await.unwrap();
+        let max_phase3 = pump_and_ack(
+            &inbound_tx,
+            &mut outbound_rx,
+            (local, client_port),
+            (remote, remote_port),
+            &mut seq_end,
+            4096,
+        )
+        .await;
+        assert!(
+            max_phase3 > 1180 && max_phase3 <= 1340,
+            "TCP segment should grow up to new 1340B MTU after SetMtu (got max {max_phase3}B)"
+        );
     }
 }
