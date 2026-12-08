@@ -987,6 +987,7 @@ fn cached_windows_roots() -> &'static [Vec<u8>] {
     const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000;
     const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
     const OID_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+    const OID_ANY_EKU: &str = "2.5.29.37.0";
 
     #[repr(C)]
     struct CertContext {
@@ -1038,7 +1039,7 @@ fn cached_windows_roots() -> &'static [Vec<u8>] {
             return unsafe { GetLastError() } == CRYPT_E_NOT_FOUND;
         }
         if needed < std::mem::size_of::<CertEnhkeyUsage>() as u32 {
-            return true;
+            return false;
         }
         let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
         let mut buf = vec![0usize; words];
@@ -1064,7 +1065,7 @@ fn cached_windows_roots() -> &'static [Vec<u8>] {
             !p.is_null()
                 && unsafe { CStr::from_ptr(p) }
                     .to_str()
-                    .is_ok_and(|s| s == OID_SERVER_AUTH)
+                    .is_ok_and(|s| s == OID_SERVER_AUTH || s == OID_ANY_EKU)
         })
     }
 
