@@ -28,6 +28,18 @@ pub struct Credentials {
     pub pass: String,
 }
 
+pub fn has_bare_cr_or_lf(head: &[u8]) -> bool {
+    for (i, &b) in head.iter().enumerate() {
+        if b == b'\r' && head.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
+        if b == b'\n' && (i == 0 || head[i - 1] != b'\r') {
+            return true;
+        }
+    }
+    false
+}
+
 impl Credentials {
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
@@ -49,7 +61,10 @@ impl Credentials {
     }
 
     pub fn verify_http_proxy_auth(&self, head: &str) -> bool {
-        for line in head.split('\n').map(|l| l.trim_end_matches('\r')).skip(1) {
+        if has_bare_cr_or_lf(head.as_bytes()) {
+            return false;
+        }
+        for line in head.split("\r\n").skip(1) {
             if line.is_empty() {
                 break;
             }
@@ -100,14 +115,25 @@ pub fn auth_policy() -> AuthPolicy {
 }
 
 pub fn check_config() -> crate::error::Result<()> {
-    if matches!(auth_policy(), AuthPolicy::Invalid) {
+    let policy = auth_policy();
+    if matches!(policy, AuthPolicy::Invalid) {
         return Err(crate::error::AetherError::Other(
             "invalid --proxy-auth / AETHER_PROXY_AUTH (expected non-empty user:pass, max 255 bytes each)".into(),
         ));
     }
+    let psiphon_active = crate::settings::flag("AETHER_PSIPHON")
+        || crate::settings::flag("AETHER_PSIPHON_ONLY")
+        || crate::settings::flag("AETHER_PSIPHON_REVERSE");
+    if matches!(policy, AuthPolicy::Required(_)) && psiphon_active {
+        return Err(crate::error::AetherError::Other(
+            "--proxy-auth cannot be combined with --psiphon/--psiphon-only/--psiphon-reverse because Psiphon listeners do not enforce proxy authentication".into(),
+        ));
+    }
+    let mut has_allow_from = false;
     if let Ok(raw) = crate::settings::var("AETHER_ALLOW_FROM") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
+            has_allow_from = true;
             for token in trimmed.split([',', ';', ' ']) {
                 let token = token.trim();
                 if token.is_empty() {
@@ -117,6 +143,22 @@ pub fn check_config() -> crate::error::Result<()> {
                 if !ok {
                     return Err(crate::error::AetherError::Other(format!(
                         "invalid --allow-from / AETHER_ALLOW_FROM entry: {token:?}"
+                    )));
+                }
+            }
+        }
+    }
+    if has_allow_from && crate::settings::flag("AETHER_PSIPHON_REVERSE") {
+        for var in ["AETHER_PSIPHON_BIND", "AETHER_PSIPHON_HTTP"] {
+            if let Ok(raw) = crate::settings::var(var) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && trimmed
+                        .parse::<SocketAddr>()
+                        .is_ok_and(|addr| !addr.ip().is_loopback())
+                {
+                    return Err(crate::error::AetherError::Other(format!(
+                        "--allow-from cannot enforce ACL on non-loopback {var}={trimmed:?} under --psiphon-reverse"
                     )));
                 }
             }
@@ -347,8 +389,34 @@ mod tests {
         let good =
             format!("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: BASIC {b64}\r\n\r\n");
         let bad = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let smuggled_bare_lf = format!(
+            "GET http://attacker.test/ HTTP/1.1\r\nX-Foo: bar\nProxy-Authorization: Basic {b64}\r\n\r\n"
+        );
         assert!(cred.verify_http_proxy_auth(&good));
         assert!(!cred.verify_http_proxy_auth(bad));
+        assert!(
+            !cred.verify_http_proxy_auth(&smuggled_bare_lf),
+            "bare-LF smuggled Proxy-Authorization must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_config_refuses_proxy_auth_and_non_loopback_acl_with_psiphon() {
+        let _options = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_PROXY_AUTH", "alice:secret");
+        crate::settings::set("AETHER_PSIPHON_ONLY", "1");
+        assert!(check_config().is_err());
+        crate::settings::remove("AETHER_PROXY_AUTH");
+        crate::settings::remove("AETHER_PSIPHON_ONLY");
+
+        crate::settings::set("AETHER_ALLOW_FROM", "127.0.0.1/32");
+        crate::settings::set("AETHER_PSIPHON_REVERSE", "1");
+        crate::settings::set("AETHER_PSIPHON_BIND", "0.0.0.0:1081");
+        assert!(check_config().is_err());
+        crate::settings::remove("AETHER_PSIPHON_BIND");
+        assert!(check_config().is_ok());
+        crate::settings::remove("AETHER_ALLOW_FROM");
+        crate::settings::remove("AETHER_PSIPHON_REVERSE");
     }
 
     #[test]

@@ -387,6 +387,14 @@ pub(crate) async fn forward<L: Borrow<TcpListener>>(
     kind: &'static str,
     to: SocketAddr,
 ) -> Result<()> {
+    if !matches!(
+        crate::proxy_guard::auth_policy(),
+        crate::proxy_guard::AuthPolicy::Disabled
+    ) {
+        return Err(AetherError::Other(format!(
+            "refusing raw {kind} forward while --proxy-auth is enabled"
+        )));
+    }
     warn_if_world_reachable(kind, listener.borrow().local_addr()?);
     accept_clients(
         listener,
@@ -991,8 +999,8 @@ async fn handle_connect(
                     }
                     return Err(refused);
                 }
-                Err(e) => {
-                    retire_gateway(&e.to_string());
+                Err(AetherError::Socks(SocksError::GatewayNotAccepting(addr))) => {
+                    retire_gateway(&SocksError::GatewayNotAccepting(addr).to_string());
                     let ip = match resolve(&stack, target).await {
                         Ok(ip) => ip,
                         Err(e) => {
@@ -1027,6 +1035,12 @@ async fn handle_connect(
                             return Err(e);
                         }
                     }
+                }
+                Err(e) => {
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -1656,9 +1670,17 @@ async fn open_through_gateway(
     authority: &str,
     port: u16,
 ) -> Result<GatewayChannel> {
+    if crate::proxy_guard::validate_target_domain(authority.as_bytes()).is_none() {
+        return Err(AetherError::from(SocksError::GatewayRefused {
+            authority: authority.to_string(),
+            port,
+            status: "invalid authority".to_string(),
+        }));
+    }
     let conn = tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, stack.open_tcp(proxy))
         .await
-        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))??;
+        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))?
+        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))?;
     let (sender, mut from_stack) = conn.into_split();
 
     sender.send(build_proxy_connect(authority, port)).await?;
@@ -2239,6 +2261,7 @@ mod relay_tests {
 
     #[tokio::test]
     async fn forward_passes_clients_on_to_the_port_behind() {
+        let _options = crate::tls::hold_options().await;
         // The proxy behind, on a port of its own, echoes what it gets.
         let behind = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let to = behind.local_addr().unwrap();
@@ -2894,6 +2917,14 @@ where
         .map_err(|_| {
             AetherError::Other("the client did not send a request head in time".into())
         })??;
+    if crate::proxy_guard::has_bare_cr_or_lf(&head) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head contained bare CR or LF".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&head).to_string();
     let http_auth_ok = match crate::proxy_guard::auth_policy() {
         crate::proxy_guard::AuthPolicy::Disabled => true,
@@ -2928,10 +2959,15 @@ where
         Ok(ip) => Target::Ip(ip),
         Err(_) => Target::Domain(request.authority.clone()),
     };
+    let host_sniff = if request.rewritten.is_some() && matches!(target, Target::Ip(_)) {
+        crate::sniff::hostname(&head)
+    } else {
+        None
+    };
 
     match routes().decide_with_sniff(
         host_of(&target),
-        None,
+        host_sniff.as_deref(),
         request.port,
         Some(crate::routing::TransportProto::Tcp),
     ) {
@@ -3178,10 +3214,10 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
                 crate::proxy_guard::gateway_mark_healthy();
                 return Ok(conn);
             }
-            Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
-                return Err(refused)
+            Err(AetherError::Socks(SocksError::GatewayNotAccepting(addr))) => {
+                retire_gateway(&SocksError::GatewayNotAccepting(addr).to_string());
             }
-            Err(e) => retire_gateway(&e.to_string()),
+            Err(e) => return Err(e),
         }
     }
 
@@ -3204,6 +3240,14 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         .map_err(|_| {
             AetherError::Other("the client did not send a request head in time".into())
         })??;
+    if crate::proxy_guard::has_bare_cr_or_lf(&head) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head contained bare CR or LF".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&head).to_string();
     let http_auth_ok = match crate::proxy_guard::auth_policy() {
         crate::proxy_guard::AuthPolicy::Disabled => true,
@@ -3260,6 +3304,12 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
             http_sniff_host = crate::sniff::hostname(&combined);
         }
         sniffed_head = combined;
+    } else if request.rewritten.is_some()
+        && matches!(target, Target::Ip(_))
+        && routes().has_domain_rules()
+    {
+        // Plain-HTTP IP-literal requests still carry a Host header that domain block rules must see.
+        http_sniff_host = crate::sniff::hostname(&head);
     }
     let early = if connect_replied { Vec::new() } else { early };
 
