@@ -106,12 +106,11 @@ pub fn extract_jwt_from_html(html: &str) -> Option<String> {
 
 pub fn extract_jwt_from_cookie(header: &str) -> Option<String> {
     for part in header.split(';') {
-        let entry = part.trim();
-        let value = entry
-            .strip_prefix("CF_Authorization=")
-            .or_else(|| entry.strip_prefix("cf_authorization="))?;
-        if looks_like_jwt(value) {
-            return Some(value.to_string());
+        let Some((name, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("cf_authorization") && looks_like_jwt(value.trim()) {
+            return Some(value.trim().to_string());
         }
     }
     None
@@ -402,13 +401,16 @@ async fn sign_in(settings: &TeamSettings) -> Result<String> {
     )))
 }
 
-fn access_client() -> Result<reqwest::Client> {
+fn allow_insecure_access() -> bool {
+    crate::settings::flag("AETHER_INSECURE")
+}
+
+fn access_client_with(insecure: bool) -> Result<reqwest::Client> {
     through_upstream(
         reqwest::Client::builder()
             .user_agent(crate::consts::UA_REGISTER)
             .timeout(AUTH_TIMEOUT)
-            // TLS server-certificate verification disabled (unconditional).
-            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_certs(insecure)
             .cookie_store(true)
             // Each request over a connection of its own, as the WARP API calls go: no connection
             // is kept for the next one, over HTTP/1.1 or HTTP/2. The cookies stay with the client.
@@ -416,6 +418,10 @@ fn access_client() -> Result<reqwest::Client> {
     )?
     .build()
     .map_err(|e| AetherError::Api(format!("access client: {e}")))
+}
+
+fn access_client() -> Result<reqwest::Client> {
+    access_client_with(allow_insecure_access())
 }
 
 fn through_upstream(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
@@ -675,6 +681,36 @@ async fn prompt_login_code(email: &str, attempt: u32) -> Result<String> {
     }
 }
 
+async fn send_service_token_request(
+    client: &reqwest::Client,
+    url: &str,
+    client_id: &str,
+    client_secret: &str,
+    backoff_base: Duration,
+) -> Result<reqwest::Response> {
+    let mut attempt = 0u32;
+    loop {
+        match client
+            .get(url)
+            .header("CF-Access-Client-Id", client_id)
+            .header("CF-Access-Client-Secret", client_secret)
+            .send()
+            .await
+        {
+            Ok(resp)
+                if attempt < 2
+                    && (resp.status().is_server_error()
+                        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || resp.status() == reqwest::StatusCode::REQUEST_TIMEOUT) => {}
+            Ok(resp) => return Ok(resp),
+            Err(_) if attempt < 2 => {}
+            Err(e) => return Err(AetherError::Api(format!("access request: {e}"))),
+        }
+        tokio::time::sleep(backoff_base * (1u32 << attempt)).await;
+        attempt += 1;
+    }
+}
+
 async fn fetch_token_with_service_token(settings: &TeamSettings) -> Result<String> {
     let client_id = settings
         .client_id
@@ -695,20 +731,20 @@ async fn fetch_token_with_service_token(settings: &TeamSettings) -> Result<Strin
         reqwest::Client::builder()
             .user_agent(crate::consts::UA_REGISTER)
             .timeout(AUTH_TIMEOUT)
-            // TLS server-certificate verification disabled (unconditional).
-            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_certs(allow_insecure_access())
             .redirect(reqwest::redirect::Policy::none()),
     )?
     .build()
     .map_err(|e| AetherError::Api(format!("access client: {e}")))?;
 
-    let response = client
-        .get(&url)
-        .header("CF-Access-Client-Id", client_id)
-        .header("CF-Access-Client-Secret", client_secret)
-        .send()
-        .await
-        .map_err(|e| AetherError::Api(format!("access request: {e}")))?;
+    let response = send_service_token_request(
+        &client,
+        &url,
+        client_id,
+        client_secret,
+        Duration::from_millis(500),
+    )
+    .await?;
 
     let status = response.status();
 
@@ -1062,7 +1098,7 @@ mod tests {
             }
         });
 
-        let client = access_client().expect("the sign-in client");
+        let client = access_client_with(true).expect("the sign-in client");
         for _ in 0..3 {
             let answer = client
                 .get(format!("https://127.0.0.1:{}/", address.port()))
@@ -1072,5 +1108,82 @@ mod tests {
             assert_eq!(answer.status(), reqwest::StatusCode::OK);
         }
         assert_eq!(*counts.lock().expect("the counts"), [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn access_client_rejects_self_signed_certificate_by_default() {
+        let _upstream = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_INSECURE");
+
+        let (address, listener, acceptor) = crate::https::test_server(b"\x02h2").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+
+        let client = access_client().expect("the sign-in client");
+        let err = client
+            .get(format!("https://127.0.0.1:{}/", address.port()))
+            .send()
+            .await
+            .expect_err("default access_client must reject self-signed certificates");
+        assert!(err.is_connect() || err.is_request(), "unexpected error: {err}");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn service_token_request_retries_on_server_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _upstream = crate::upstream::hold_setting().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = if i < 2 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .as_slice()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .as_slice()
+                };
+                let _ = sock.write_all(reply).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client");
+        let resp = send_service_token_request(
+            &client,
+            &format!("http://{addr}/warp"),
+            "id.access",
+            "secret",
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("third attempt should succeed");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        server.await.expect("server task");
+    }
+
+    #[test]
+    fn cookie_parser_skips_preceding_attributes_before_cf_authorization() {
+        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.signature1234567890";
+        let header = format!("theme=dark; Path=/; CF_Authorization={jwt}; HttpOnly");
+        assert_eq!(extract_jwt_from_cookie(&header).as_deref(), Some(jwt));
     }
 }

@@ -159,13 +159,23 @@ async fn exchange(
 fn configuration(fingerprint: &Fingerprint) -> Result<ConnectConfiguration> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
-    // TLS server-certificate verification disabled (unconditional), as the fingerprint has it:
-    // the server name may be neither the HTTP host nor the address.
     fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
+    let verify = crate::tls::verify_enabled();
+    if verify {
+        if crate::tls::load_os_roots(&mut builder) == 0 {
+            return Err(AetherError::Tls(
+                "TLS verification enabled but no OS root CA certificates could be loaded".into(),
+            ));
+        }
+        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+    }
     let mut config = builder
         .build()
         .configure()
         .map_err(|e| AetherError::Tls(e.to_string()))?;
+    if verify {
+        config.set_verify_hostname(true);
+    }
     fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
     Ok(config)
 }
@@ -263,10 +273,37 @@ where
     outcome
 }
 
+fn validate_http1_request(request: &Request<'_>) -> Result<()> {
+    let has_ctl_or_space = |s: &str| s.bytes().any(|b| b <= b' ' || b == 0x7f);
+    if request.method.is_empty()
+        || has_ctl_or_space(request.method)
+        || request.path.is_empty()
+        || has_ctl_or_space(request.path)
+        || request.host.is_empty()
+        || has_ctl_or_space(request.host)
+    {
+        return Err(AetherError::Api(
+            "invalid control character or whitespace in HTTP/1.1 request line".into(),
+        ));
+    }
+    for (name, value) in request.headers {
+        if name.is_empty()
+            || name.bytes().any(|b| b <= b' ' || b == 0x7f || b == b':')
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(AetherError::Api(
+                "invalid control character in HTTP/1.1 header".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn over_http1<S>(mut tls: S, request: &Request<'_>) -> Result<Response>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    validate_http1_request(request)?;
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n",
         request.method,
@@ -448,24 +485,34 @@ fn framing(status: u16, fields: &[(String, String)]) -> Result<Framing> {
     if status == 204 || status == 304 {
         return Ok(Framing::Length(0));
     }
-    let field = |wanted: &str| {
-        fields
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-            .map(|(_, value)| value)
-    };
-    if field("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
-    {
+    if fields.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    }) {
         return Ok(Framing::Chunked(Dechunker::default()));
     }
-    match field("content-length") {
-        Some(value) => value
-            .parse::<usize>()
-            .map(Framing::Length)
-            .map_err(|_| AetherError::Api(format!("bad Content-Length: {value}"))),
-        None => Ok(Framing::Close),
+    let mut content_length: Option<usize> = None;
+    for (name, value) in fields {
+        if !name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        for part in value.split(',') {
+            let parsed = part
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| AetherError::Api(format!("bad Content-Length: {value}")))?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(AetherError::Api(format!(
+                        "conflicting Content-Length values: {prev} vs {parsed}"
+                    )));
+                }
+            } else {
+                content_length = Some(parsed);
+            }
+        }
     }
+    Ok(content_length.map_or(Framing::Close, Framing::Length))
 }
 
 /// A chunked body (RFC 9112, 7.1), joined as it comes in, each byte looked at about once.
@@ -1201,5 +1248,114 @@ mod tests {
         assert_eq!(authority("1.1.1.1", 8443), "1.1.1.1:8443");
         assert_eq!(authority("2606:4700::1111", 443), "[2606:4700::1111]");
         assert_eq!(authority("::1", 853), "[::1]:853");
+    }
+
+    #[tokio::test]
+    async fn tls_verify_rejects_self_signed_cert_and_chrome_pq_populates_configured_fingerprint() {
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for key in [
+                    "AETHER_TLS_CHROME_PQ",
+                    "AETHER_TEAM",
+                    "AETHER_TLS_VERIFY",
+                    "AETHER_INSECURE",
+                ] {
+                    crate::settings::remove(key);
+                }
+            }
+        }
+
+        let _setting = crate::upstream::hold_setting().await;
+        let _options = crate::tls::hold_options().await;
+        let _cleanup = EnvGuard;
+        for key in [
+            "AETHER_TLS_CHROME_PQ",
+            "AETHER_TEAM",
+            "AETHER_TLS_VERIFY",
+            "AETHER_INSECURE",
+        ] {
+            crate::settings::remove(key);
+        }
+
+        crate::settings::set("AETHER_TLS_CHROME_PQ", "1");
+        let pq_fp = Fingerprint::configured();
+        assert!(pq_fp.groups.contains("X25519MLKEM768"), "{}", pq_fp.groups);
+        assert_eq!(pq_fp.cert_compression.as_deref(), Some("brotli"));
+        assert_eq!(pq_fp.alps.as_deref(), Some("new"));
+        assert!(pq_fp.ech_grease);
+        assert!(pq_fp.grease_sigalgs);
+        crate::settings::remove("AETHER_TLS_CHROME_PQ");
+
+        // AETHER_TLS_VERIFY=0 must override --team default verification.
+        crate::settings::set("AETHER_TEAM", "acme");
+        assert!(crate::tls::verify_enabled());
+        crate::settings::set("AETHER_TLS_VERIFY", "0");
+        assert!(!crate::tls::verify_enabled());
+        crate::settings::remove("AETHER_TEAM");
+
+        // AETHER_TLS_VERIFY=1 must reject a self-signed loopback server certificate.
+        crate::settings::set("AETHER_TLS_VERIFY", "1");
+        let (addr, listener, acceptor) = test_server(b"\x02h2").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+        let hdrs = headers();
+        let req = Request {
+            method: "GET",
+            host: "api.example.test",
+            port: addr.port(),
+            address: Some(("127.0.0.1", addr.port())),
+            sni: None,
+            path: "/",
+            headers: &hdrs,
+            body: None,
+        };
+        let err = send(&req, &Fingerprint::default(), None, Duration::from_secs(5))
+            .await
+            .expect_err("self-signed cert must be rejected when AETHER_TLS_VERIFY=1");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CERTIFICATE_VERIFY_FAILED") || msg.contains("verify"),
+            "unexpected error: {msg}"
+        );
+        let _ = server.await;
+    }
+
+    #[test]
+    fn http1_request_validation_rejects_crlf_and_framing_rejects_conflicting_lengths() {
+        let bad_headers = vec![("X-Test".to_string(), "ok\r\nEvil: 1".to_string())];
+        let req = Request {
+            method: "GET",
+            host: "example.com",
+            port: 443,
+            address: None,
+            sni: None,
+            path: "/",
+            headers: &bad_headers,
+            body: None,
+        };
+        assert!(validate_http1_request(&req).is_err());
+
+        let bad_path = Request {
+            path: "/ok HTTP/1.1\r\nHost: evil",
+            headers: &[],
+            ..req
+        };
+        assert!(validate_http1_request(&bad_path).is_err());
+
+        let same = vec![
+            ("Content-Length".to_string(), "5".to_string()),
+            ("content-length".to_string(), "5, 5".to_string()),
+        ];
+        assert!(matches!(framing(200, &same), Ok(Framing::Length(5))));
+
+        let conflicting = vec![
+            ("Content-Length".to_string(), "5".to_string()),
+            ("Content-Length".to_string(), "10".to_string()),
+        ];
+        assert!(framing(200, &conflicting).is_err());
     }
 }

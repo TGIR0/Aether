@@ -729,10 +729,116 @@ struct Notice {
     data: serde_json::Value,
 }
 
+#[cfg(windows)]
+mod job_object {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFO: u32 = 9;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub(super) struct JobGuard(*mut c_void);
+
+    unsafe impl Send for JobGuard {}
+    unsafe impl Sync for JobGuard {}
+
+    impl JobGuard {
+        pub(super) fn create() -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(null(), null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub(super) fn assign(&self, process_handle: *mut c_void) -> bool {
+            if process_handle.is_null() || self.0.is_null() {
+                return false;
+            }
+            unsafe { AssignProcessToJobObject(self.0, process_handle) != 0 }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+}
+
 pub struct Running {
     child: Child,
     pub socks: SocketAddr,
     pub http: Option<SocketAddr>,
+    _tasks: crate::relay::TaskGuard,
+    #[cfg(windows)]
+    _job: Option<job_object::JobGuard>,
 }
 
 impl Running {
@@ -766,6 +872,14 @@ fn note(kind: &str, data: &serde_json::Value) {
                 if !named.is_empty() {
                     log::info!("[*] psiphon can leave from: {}", named.join(" "));
                 }
+            }
+        }
+        "Tunnels" => {
+            let count = data.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+            if count == 0 {
+                log::warn!("[-] psiphon lost its tunnel; it is reconnecting");
+            } else {
+                log::info!("[+] psiphon active tunnels: {count}");
             }
         }
         "ConnectingServer" | "ActiveTunnel" | "Homepage" => {
@@ -815,13 +929,9 @@ pub async fn start(
 
     let config = build_config(state, socks, http, upstream, placement)?;
     let config_path = state.join("aether-psiphon.json");
-    std::fs::write(&config_path, config).map_err(PsiphonError::ConfigNotSaved)?;
     // The config can carry the password of the upstream proxy.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::config::write_private_file(&config_path, &config)
+        .map_err(PsiphonError::ConfigNotSaved)?;
 
     log::info!("[*] starting psiphon from {}", exe.display());
     let entries = server_entries();
@@ -839,21 +949,53 @@ pub async fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let parent_pid = std::process::id();
+        command.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGTERM as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Close the fork-to-prctl race if the parent already exited.
+            if libc::getppid() as u32 != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
     if let Some((key, value)) = ca_store_env() {
         log::info!("[*] psiphon trusts the ca store at {value}");
         command.env(key, value);
     }
     let mut child = command.spawn().map_err(PsiphonError::NotStarted)?;
 
+    #[cfg(windows)]
+    let _job = {
+        let guard = job_object::JobGuard::create();
+        if let (Some(job), Some(handle)) = (&guard, child.raw_handle()) {
+            let _ = job.assign(handle);
+        }
+        guard
+    };
+
     let notices = child.stderr.take().ok_or(PsiphonError::NoNotices)?;
+    let mut tasks = crate::relay::TaskGuard::new();
 
     if let Some(out) = child.stdout.take() {
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 log::debug!("[psiphon] {line}");
             }
         });
+        tasks.push(reader.abort_handle());
     }
 
     let mut lines = BufReader::new(notices).lines();
@@ -919,7 +1061,7 @@ pub async fn start(
     let socks = SocketAddr::new(bound, socks_port.unwrap_or(socks.port()));
     let http = http.map(|address| SocketAddr::new(bound, http_port.unwrap_or(address.port())));
 
-    tokio::spawn(async move {
+    let notice_task = tokio::spawn(async move {
         while let Ok(Some(line)) = lines.next_line().await {
             match serde_json::from_str::<Notice>(&line) {
                 Ok(notice) => note(&notice.kind, &notice.data),
@@ -927,8 +1069,16 @@ pub async fn start(
             }
         }
     });
+    tasks.push(notice_task.abort_handle());
 
-    Ok(Running { child, socks, http })
+    Ok(Running {
+        child,
+        socks,
+        http,
+        _tasks: tasks,
+        #[cfg(windows)]
+        _job,
+    })
 }
 
 fn announce(proxy: SocketAddr, what: &'static str) {
@@ -1630,5 +1780,12 @@ mod tests {
         assert!(http_listen_address().is_none());
 
         clear();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_creates_cleanly() {
+        let guard = job_object::JobGuard::create();
+        assert!(guard.is_some());
     }
 }
