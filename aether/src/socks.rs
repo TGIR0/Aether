@@ -480,6 +480,14 @@ pub(crate) async fn forward<L: Borrow<TcpListener>>(
     kind: &'static str,
     to: SocketAddr,
 ) -> Result<()> {
+    if !matches!(
+        crate::proxy_guard::auth_policy(),
+        crate::proxy_guard::AuthPolicy::Disabled
+    ) {
+        return Err(AetherError::Other(format!(
+            "refusing raw {kind} forward while --proxy-auth is enabled"
+        )));
+    }
     warn_if_world_reachable(kind, listener.borrow().local_addr()?);
     accept_clients(
         listener,
@@ -2387,6 +2395,7 @@ mod relay_tests {
 
     #[tokio::test]
     async fn forward_passes_clients_on_to_the_port_behind() {
+        let _options = crate::tls::hold_options().await;
         // The proxy behind, on a port of its own, echoes what it gets.
         let behind = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let to = behind.local_addr().unwrap();
@@ -3136,10 +3145,15 @@ where
         },
         Err(_) => Target::Domain(request.authority.clone()),
     };
+    let host_sniff = if request.rewritten.is_some() && matches!(target, Target::Ip(_)) {
+        crate::sniff::hostname(&head)
+    } else {
+        None
+    };
 
     match routes().decide_with_sniff(
         host_of(&target),
-        None,
+        host_sniff.as_deref(),
         request.port,
         Some(crate::routing::TransportProto::Tcp),
     ) {
@@ -3502,6 +3516,12 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
             http_sniff_host = crate::sniff::hostname(&combined);
         }
         sniffed_head = combined;
+    } else if request.rewritten.is_some()
+        && matches!(target, Target::Ip(_))
+        && routes().has_domain_rules()
+    {
+        // Plain-HTTP IP-literal requests still carry a Host header that domain block rules must see.
+        http_sniff_host = crate::sniff::hostname(&head);
     }
     let early = if connect_replied { Vec::new() } else { early };
 

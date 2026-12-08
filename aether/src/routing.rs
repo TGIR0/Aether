@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use ipnet::IpNet;
 use regex::{Regex, RegexSet};
@@ -505,10 +505,21 @@ pub struct RuleSet {
     proxy: CompiledBucket,
 }
 
-static GLOBAL_ROUTES: LazyLock<Arc<RuleSet>> = LazyLock::new(|| Arc::new(RuleSet::from_env()));
+static GLOBAL_ROUTES: LazyLock<RwLock<Arc<RuleSet>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(RuleSet::from_env())));
 
 pub fn global() -> Arc<RuleSet> {
-    Arc::clone(&GLOBAL_ROUTES)
+    Arc::clone(
+        &GLOBAL_ROUTES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner),
+    )
+}
+
+pub fn reload() {
+    *GLOBAL_ROUTES
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Arc::new(RuleSet::from_env());
 }
 
 impl RuleSet {
@@ -647,14 +658,35 @@ impl RuleSet {
                 port,
                 proto,
             };
-            if self.proxy.matches_query(target_q) || self.proxy.matches_query(sniff_q) {
+            // Target proxy carve-outs and target IP blocks always precede client-controlled sniffed names.
+            if self.proxy.matches_query(target_q) {
                 return Action::Proxy;
             }
-            if self.block.matches_query(target_q) || self.block.matches_query(sniff_q) {
+            if self.block.matches_query(target_q) {
                 return Action::Block;
             }
-            if self.direct.matches_query(target_q) || self.direct.matches_query(sniff_q) {
+            if self.proxy.matches_query(sniff_q) {
+                return Action::Proxy;
+            }
+            if self.block.matches_query(sniff_q) {
+                return Action::Block;
+            }
+            if self.direct.matches_query(target_q) {
                 return Action::Direct;
+            }
+            if self.direct.matches_query(sniff_q) {
+                // Never let a spoofed SNI/Host escalate loopback, link-local, or cloud metadata IPs to Direct.
+                let sensitive_ip = matches!(
+                    target,
+                    Host::Ip(ip)
+                        if ip.is_loopback()
+                            || ip.is_unspecified()
+                            || ip.is_multicast()
+                            || crate::proxy_guard::is_link_local_or_metadata(ip)
+                );
+                if !sensitive_ip {
+                    return Action::Direct;
+                }
             }
             return Action::Proxy;
         }
@@ -1119,5 +1151,55 @@ mod tests {
         assert!(!is_private(IpAddr::V6(Ipv6Addr::new(
             0x2606, 0x4700, 0, 0, 0, 0, 0, 1
         ))));
+    }
+
+    #[test]
+    fn spoofed_sni_cannot_bypass_ip_block_or_escalate_private_ip_to_direct() {
+        let rules = RuleSet::parse_full("10.0.0.0/8", "allowed.example", "proxied.example");
+
+        // Spoofed SNI matching --route-proxy must not bypass --route-block on the target IP.
+        assert_eq!(
+            rules.decide_with_sniff(
+                Host::Ip("10.1.2.3".parse().unwrap()),
+                Some("proxied.example"),
+                443,
+                Some(TransportProto::Tcp),
+            ),
+            Action::Block
+        );
+
+        // Spoofed SNI matching --route-direct must not escalate loopback/metadata/link-local IPs to Direct.
+        for sensitive in [
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.1",
+            "fe80::1",
+            "fd00:ec2::254",
+            "64:ff9b::169.254.169.254",
+        ] {
+            assert_eq!(
+                rules.decide_with_sniff(
+                    Host::Ip(sensitive.parse().unwrap()),
+                    Some("allowed.example"),
+                    443,
+                    Some(TransportProto::Tcp),
+                ),
+                Action::Proxy,
+                "spoofed SNI must not escalate {sensitive} to Direct"
+            );
+        }
+
+        // Public IP with sniffed --route-direct domain still routes Direct.
+        assert_eq!(
+            rules.decide_with_sniff(
+                Host::Ip("93.184.216.34".parse().unwrap()),
+                Some("allowed.example"),
+                443,
+                Some(TransportProto::Tcp),
+            ),
+            Action::Direct
+        );
     }
 }
