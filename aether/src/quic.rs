@@ -850,10 +850,99 @@ fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
     }
 }
 
-fn random_scid() -> [u8; 16] {
-    let mut scid = [0u8; 16];
+fn random_scid() -> [u8; 8] {
+    let mut scid = [0u8; 8];
     rand::rng().fill_bytes(&mut scid);
     scid
+}
+
+const MAX_INITIAL_PAD_LEN: usize = 1280;
+
+fn read_quic_varint(buf: &[u8]) -> Option<(usize, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut v = (first & 0x3f) as u64;
+    for &b in &buf[1..len] {
+        v = (v << 8) | (b as u64);
+    }
+    usize::try_from(v).ok().map(|n| (n, len))
+}
+
+/// True when `pkt` begins with a QUIC v1 Initial Long Header and contains only Long Header
+/// packets (plus optional trailing zero padding), never a coalesced 1-RTT Short Header packet.
+fn is_paddable_client_initial(pkt: &[u8]) -> bool {
+    if pkt.len() < 7
+        || (pkt[0] & 0x80) == 0
+        || (pkt[0] & 0x30) != 0x00
+        || pkt[1..5] != [0, 0, 0, 1]
+    {
+        return false;
+    }
+    let mut pos = 0;
+    while pos < pkt.len() {
+        if pkt[pos..].iter().all(|&b| b == 0) {
+            return true;
+        }
+        let b0 = pkt[pos];
+        if (b0 & 0x80) == 0 || pos + 6 > pkt.len() || pkt[pos + 1..pos + 5] != [0, 0, 0, 1] {
+            return false;
+        }
+        let ty = (b0 & 0x30) >> 4;
+        if ty == 3 {
+            return false;
+        }
+        pos += 5;
+        let dcid_len = pkt[pos] as usize;
+        let Some(next) = pos.checked_add(1 + dcid_len) else {
+            return false;
+        };
+        pos = next;
+        if pos >= pkt.len() {
+            return false;
+        }
+        let scid_len = pkt[pos] as usize;
+        let Some(next) = pos.checked_add(1 + scid_len) else {
+            return false;
+        };
+        pos = next;
+        if ty == 0 {
+            let Some((tok_len, consumed)) = pkt.get(pos..).and_then(read_quic_varint) else {
+                return false;
+            };
+            let Some(next) = pos.checked_add(consumed).and_then(|p| p.checked_add(tok_len)) else {
+                return false;
+            };
+            pos = next;
+        }
+        let Some((payload_len, consumed)) = pkt.get(pos..).and_then(read_quic_varint) else {
+            return false;
+        };
+        let Some(next) = pos.checked_add(consumed).and_then(|p| p.checked_add(payload_len)) else {
+            return false;
+        };
+        pos = next;
+        if pos > pkt.len() {
+            return false;
+        }
+    }
+    pos == pkt.len()
+}
+
+/// Appends random RFC 9000 zero padding up to `budget.min(MAX_INITIAL_PAD_LEN)` on Client
+/// Initial datagrams so they do not share quiche's fixed 1242-byte length fingerprint.
+fn pad_client_initial(buf: &mut [u8], written: usize, budget: usize) -> usize {
+    let cap = budget.min(MAX_INITIAL_PAD_LEN).min(buf.len());
+    if written >= cap || !is_paddable_client_initial(&buf[..written]) {
+        return written;
+    }
+    let extra = rand::rng().random_range(0..=(cap - written));
+    if extra > 0 {
+        buf[written..written + extra].fill(0);
+    }
+    written + extra
 }
 
 /// A QUIC connection to `peer`, named `sni` in its ClientHello, ready for its first packet: on it
@@ -2088,7 +2177,12 @@ impl PacedTx {
 
         loop {
             match conn.send(&mut self.scratch) {
-                Ok((write, send_info)) => {
+                Ok((raw_write, send_info)) => {
+                    let write = if !conn.is_established() {
+                        pad_client_initial(&mut self.scratch, raw_write, self.datagram)
+                    } else {
+                        raw_write
+                    };
                     let to = crate::upstream::relay_target(active_local, send_info.to);
                     let now = Instant::now();
                     if send_info.at > now + PACING_COALESCE {
@@ -2497,8 +2591,14 @@ async fn flush_connected(
     out: &mut [u8],
 ) -> Result<()> {
     loop {
+        let budget = out.len();
         match conn.send(out) {
-            Ok((write, _info)) => {
+            Ok((raw_write, _info)) => {
+                let write = if !conn.is_established() {
+                    pad_client_initial(out, raw_write, budget)
+                } else {
+                    raw_write
+                };
                 if let Err(e) = sock.send(&out[..write]).await {
                     if is_emsgsize(&e) {
                         log::trace!("ignoring EMSGSIZE on {write}-byte connected UDP send");
@@ -2529,7 +2629,10 @@ fn collect_initial_packets(
     let mut out = vec![0u8; datagram.max(1280)];
     for _ in 0..8 {
         match conn.send(&mut out) {
-            Ok((written, _info)) => packets.push(out[..written].to_vec()),
+            Ok((raw_written, _info)) => {
+                let written = pad_client_initial(&mut out, raw_written, datagram);
+                packets.push(out[..written].to_vec());
+            }
             Err(quiche::Error::Done) => break,
             Err(e) => return Err(AetherError::Quic(e)),
         }
@@ -4297,5 +4400,46 @@ mod quic_datapath_tests {
         assert!(wake <= Duration::from_millis(4) && wake >= Duration::from_millis(3));
         pacer.clear_deferred();
         assert_eq!(pacer.next_wakeup(now), None);
+    }
+
+    #[test]
+    fn client_initial_uses_8_byte_scid_and_safe_zero_padding_jitter() {
+        assert_eq!(random_scid().len(), 8);
+
+        // Construct a minimal valid QUIC v1 Initial packet padded to 1242 bytes.
+        let mut init = vec![0u8; MAX_DATAGRAM_SIZE];
+        init[0] = 0xc0; // Long Header, Initial
+        init[1..5].copy_from_slice(&[0, 0, 0, 1]); // QUIC v1
+        init[5] = 8; // dcid_len
+        init[14] = 8; // scid_len
+        init[23] = 0; // token_len = 0
+        init[24] = 0x40 | 0x01; // 2-byte varint payload length = 256
+        init[25] = 0x00;
+        let base_len = 1242;
+        assert!(is_paddable_client_initial(&init[..base_len]));
+
+        let mut saw_padded = false;
+        for _ in 0..32 {
+            let mut buf = init.clone();
+            let padded = pad_client_initial(&mut buf, base_len, MAX_DATAGRAM_SIZE);
+            assert!((base_len..=MAX_INITIAL_PAD_LEN).contains(&padded));
+            assert_eq!(&buf[..base_len], &init[..base_len]);
+            assert!(buf[base_len..padded].iter().all(|&b| b == 0));
+            if padded > base_len {
+                saw_padded = true;
+            }
+        }
+        assert!(saw_padded, "expected non-zero jitter within 32 samples");
+
+        // Never pad if a Short Header (1-RTT) packet is coalesced after the Initial packet.
+        let mut coalesced = init[..26 + 256 + 16].to_vec();
+        coalesced[26 + 256] = 0x40; // Short Header (Fixed Bit set)
+        assert!(!is_paddable_client_initial(&coalesced));
+        let orig_len = coalesced.len();
+        coalesced.resize(MAX_DATAGRAM_SIZE, 0xaa);
+        assert_eq!(
+            pad_client_initial(&mut coalesced, orig_len, MAX_DATAGRAM_SIZE),
+            orig_len
+        );
     }
 }
