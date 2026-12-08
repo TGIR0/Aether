@@ -118,7 +118,7 @@ pub extern "C" fn aether_register_protect_fd_cb(cb: Option<ProtectFdCallback>) {
     register_protect_fd_callback(cb);
 }
 
-fn apply_egress_protection(socket: SockRef<'_>) -> io::Result<()> {
+fn apply_egress_protection(socket: &SockRef<'_>) -> io::Result<()> {
     #[cfg(unix)]
     {
         let cb_ptr = PROTECT_FD_CB.load(Ordering::Acquire);
@@ -141,7 +141,7 @@ fn apply_egress_protection(socket: SockRef<'_>) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn bind_socket_to_interface(socket: SockRef<'_>, target: &EgressIface) -> io::Result<()> {
+fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::Result<()> {
     socket.bind_device(Some(target.name.as_bytes()))
 }
 
@@ -171,7 +171,7 @@ fn resolve_apple_if_index(iface: &str) -> io::Result<u32> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn bind_socket_to_interface(socket: SockRef<'_>, target: &EgressIface) -> io::Result<()> {
+fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
     let idx = target.index;
@@ -277,7 +277,7 @@ fn resolve_windows_if_index(iface: &str) -> io::Result<u32> {
 }
 
 #[cfg(windows)]
-fn bind_socket_to_interface(socket: SockRef<'_>, target: &EgressIface) -> io::Result<()> {
+fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
 
     const SOL_SOCKET: i32 = 0xffff;
@@ -371,7 +371,7 @@ fn bind_socket_to_interface(socket: SockRef<'_>, target: &EgressIface) -> io::Re
     target_os = "ios",
     windows
 )))]
-fn bind_socket_to_interface(_socket: SockRef<'_>, _target: &EgressIface) -> io::Result<()> {
+fn bind_socket_to_interface(_socket: &SockRef<'_>, _target: &EgressIface) -> io::Result<()> {
     Ok(())
 }
 
@@ -408,7 +408,7 @@ pub fn init() -> Result<()> {
                 }
             })?;
             let probe = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-            bind_socket_to_interface(SockRef::from(&probe), &target).map_err(|error| {
+            bind_socket_to_interface(&SockRef::from(&probe), &target).map_err(|error| {
                 EgressError::CannotBindInterface {
                     iface: name.clone(),
                     error,
@@ -468,7 +468,7 @@ pub fn mark() -> u32 {
 }
 
 pub fn apply(socket: SockRef<'_>) -> io::Result<()> {
-    apply_egress_protection(socket)?;
+    apply_egress_protection(&socket)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mark = MARK.load(Ordering::Relaxed);
@@ -783,14 +783,14 @@ mod tests {
         assert_eq!(target.index, best_idx);
 
         let v4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        bind_socket_to_interface(SockRef::from(&v4), &target).expect("bind ipv4 socket");
+        bind_socket_to_interface(&SockRef::from(&v4), &target).expect("bind ipv4 socket");
 
         let v6_only = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
         v6_only.set_only_v6(true).unwrap();
-        bind_socket_to_interface(SockRef::from(&v6_only), &target).expect("bind ipv6-only socket");
+        bind_socket_to_interface(&SockRef::from(&v6_only), &target).expect("bind ipv6-only socket");
 
         let dual = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
         dual.set_only_v6(false).unwrap();
-        bind_socket_to_interface(SockRef::from(&dual), &target).expect("bind dual-stack socket");
+        bind_socket_to_interface(&SockRef::from(&dual), &target).expect("bind dual-stack socket");
     }
 }
