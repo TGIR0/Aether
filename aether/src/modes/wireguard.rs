@@ -538,6 +538,13 @@ async fn run_wireguard_tunnel_saving(
         ipv4,
     );
 
+    let (outbound_tx, inbound_rx, _tun_guard) = listeners.attach_tun(
+        outbound_tx,
+        inbound_rx,
+        Some(ipv4),
+        identity.ipv6.split('/').next().and_then(|s| s.parse().ok()),
+    );
+
     let stack = netstack::spawn(
         &identity.ipv4,
         &identity.ipv6,
@@ -557,6 +564,10 @@ async fn run_wireguard_tunnel_saving(
             lastconn::CARRIER_WIREGUARD,
             Some(rtt.as_millis() as u64),
         );
+    }
+
+    if let Some(ref tun_guard) = _tun_guard {
+        tun_guard.activate_routes(peer.ip())?;
     }
 
     let tunnel_result = tokio::select! {
@@ -582,7 +593,12 @@ pub(crate) async fn establish_wg(
     obfuscate: bool,
     keepalive: u16,
     label: &'static str,
-) -> Result<(netstack::StackHandle, TunnelExit)> {
+    tun: Option<&crate::tun::TunRuntime>,
+) -> Result<(
+    netstack::StackHandle,
+    TunnelExit,
+    Option<crate::tun::TunAttachGuard>,
+)> {
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
 
@@ -625,6 +641,14 @@ pub(crate) async fn establish_wg(
         inbound_tx,
         ipv4,
     );
+    let (outbound_tx, inbound_rx, tun_guard) = match tun {
+        Some(rt) => {
+            let v6 = identity.ipv6.split('/').next().and_then(|s| s.parse().ok());
+            let (ns_out, ns_in, guard) = rt.attach(outbound_tx, inbound_rx, Some(ipv4), v6);
+            (ns_out, ns_in, Some(guard))
+        }
+        None => (outbound_tx, inbound_rx, None),
+    };
     let stack = netstack::spawn(&identity.ipv4, &identity.ipv6, mtu, inbound_rx, outbound_tx)?;
 
     let exit = tokio::spawn(async move {
@@ -643,5 +667,5 @@ pub(crate) async fn establish_wg(
         }
     });
 
-    Ok((stack, exit))
+    Ok((stack, exit, tun_guard))
 }

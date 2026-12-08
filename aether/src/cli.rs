@@ -59,6 +59,19 @@ Connection:
   --proxy-auth <user:pass> require SOCKS5 RFC 1929 / HTTP Basic proxy authentication
   --allow-from <cidrs>     allow proxy clients only from these IPs/CIDRs
   --udp-idle-secs <n>      close idle SOCKS5 UDP associations after n seconds (default 120)
+  --tun                    enable native L3 TUN mode (Windows WinTun, Linux
+                           /dev/net/tun, macOS utun; requires elevated privileges)
+  --tun-name <name>        TUN interface name (default aether0; kernel-assigned
+                           utunN on macOS)
+  --tun-mtu <n>            TUN interface MTU, 576..=9000 (default 1280)
+  --tun-ipv4 <cidr>        TUN IPv4 address/prefix (default 172.16.0.2/30)
+  --tun-ipv6 <cidr>        optional TUN IPv6 address/prefix (off by default)
+  --tun-no-route           configure the TUN interface without installing split
+                           default routes or a peer bypass route
+  --tun-bypass-private     drop RFC1918/link-local/multicast/loopback destinations
+                           at the TUN boundary (keeps 198.18.0.0/15 Fake-IP)
+  --wintun-dll <path>      absolute path to wintun.dll on Windows (default: next
+                           to aether.exe)
   --upstream <url>         dial out through a proxy already running here, e.g.
                            socks5://127.0.0.1:1080 or http://user:pass@host:8080;
                            tor and psiphon dial through it as well when no tunnel
@@ -479,6 +492,14 @@ Environment variables:
 
   AETHER_SOCKS                     --bind
   AETHER_HTTP_PROXY                --http-proxy
+  AETHER_TUN                       --tun
+  AETHER_TUN_NAME                  --tun-name
+  AETHER_TUN_MTU                   --tun-mtu
+  AETHER_TUN_IPV4                  --tun-ipv4
+  AETHER_TUN_IPV6                  --tun-ipv6
+  AETHER_TUN_NO_ROUTE              --tun-no-route
+  AETHER_TUN_BYPASS_PRIVATE        --tun-bypass-private
+  AETHER_WINTUN_DLL                --wintun-dll
   AETHER_UPSTREAM                  --upstream
   AETHER_MARK                      --mark
   AETHER_STATS                     --stats
@@ -705,6 +726,14 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--proxy-auth" => set("AETHER_PROXY_AUTH", next_value!()),
             "--allow-from" => set("AETHER_ALLOW_FROM", next_value!()),
             "--udp-idle-secs" => set("AETHER_UDP_IDLE_SECS", next_value!()),
+            "--tun" => set("AETHER_TUN", "1"),
+            "--tun-name" => set("AETHER_TUN_NAME", next_value!()),
+            "--tun-mtu" => set("AETHER_TUN_MTU", next_value!()),
+            "--tun-ipv4" => set("AETHER_TUN_IPV4", next_value!()),
+            "--tun-ipv6" => set("AETHER_TUN_IPV6", next_value!()),
+            "--tun-no-route" => set("AETHER_TUN_NO_ROUTE", "1"),
+            "--tun-bypass-private" => set("AETHER_TUN_BYPASS_PRIVATE", "1"),
+            "--wintun-dll" => set("AETHER_WINTUN_DLL", next_value!()),
             "--upstream" => set("AETHER_UPSTREAM", next_value!()),
             "--tor" => set("AETHER_TOR", "chain"),
             "--tor-reverse" => set("AETHER_TOR", "reverse"),
