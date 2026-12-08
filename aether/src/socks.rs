@@ -169,6 +169,26 @@ pub(crate) fn should_use_gateway(port: u16) -> bool {
     matches!(port, 80 | 443)
 }
 
+pub(crate) fn valid_gateway_authority(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 253
+        && !target
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+}
+
+pub(crate) fn has_bare_cr_or_lf(head: &[u8]) -> bool {
+    for (i, &b) in head.iter().enumerate() {
+        if b == b'\r' && head.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
+        if b == b'\n' && (i == 0 || head[i - 1] != b'\r') {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn build_proxy_connect(target: &str, port: u16) -> Vec<u8> {
     let authority = if target.contains(':') && !target.starts_with('[') {
         format!("[{target}]:{port}")
@@ -945,8 +965,8 @@ async fn handle_connect(
                     }
                     return Err(refused);
                 }
-                Err(e) => {
-                    retire_gateway(&e.to_string());
+                Err(AetherError::Socks(SocksError::GatewayNotAccepting(addr))) => {
+                    retire_gateway(&SocksError::GatewayNotAccepting(addr).to_string());
                     let ip = match resolve(&stack, target).await {
                         Ok(ip) => ip,
                         Err(e) => {
@@ -969,6 +989,13 @@ async fn handle_connect(
                             return Err(e);
                         }
                     }
+                }
+                // Per-target timeout/close must not disable --gateway globally or fail open.
+                Err(e) => {
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -1561,9 +1588,17 @@ async fn open_through_gateway(
     authority: &str,
     port: u16,
 ) -> Result<GatewayChannel> {
+    if !valid_gateway_authority(authority) {
+        return Err(AetherError::from(SocksError::GatewayRefused {
+            authority: authority.to_string(),
+            port,
+            status: "invalid authority".to_string(),
+        }));
+    }
     let conn = tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, stack.open_tcp(proxy))
         .await
-        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))??;
+        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))?
+        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))?;
     let (sender, mut from_stack) = conn.into_split();
 
     sender.send(build_proxy_connect(authority, port)).await?;
@@ -2739,8 +2774,16 @@ where
         .map_err(|_| {
             AetherError::Other("the client did not send a request head in time".into())
         })??;
+    if has_bare_cr_or_lf(&head) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head contained bare CR or LF".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&head).to_string();
-    let first_line = text.lines().next().unwrap_or_default();
+    let first_line = text.split("\r\n").next().unwrap_or_default();
 
     let request = match parse_request_line(first_line) {
         Some(value) => value,
@@ -2911,14 +2954,19 @@ fn forwarded_head(line: &str, head: &str) -> String {
             .map(|(name, _)| name.trim().to_string())
     };
     let mut connection_tokens: Vec<String> = Vec::new();
-    let mut upgrades = false;
+    let mut wants_upgrade = false;
+    let mut has_upgrade_header = false;
     for field in &fields {
         if let Some((name, value)) = field.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("connection") {
+            let trimmed = name.trim();
+            if trimmed.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty() {
+                has_upgrade_header = true;
+            }
+            if trimmed.eq_ignore_ascii_case("connection") {
                 for tok in value.split(',') {
                     let t = tok.trim().to_ascii_lowercase();
                     if t == "upgrade" {
-                        upgrades = true;
+                        wants_upgrade = true;
                     }
                     if !t.is_empty() {
                         connection_tokens.push(t);
@@ -2927,6 +2975,7 @@ fn forwarded_head(line: &str, head: &str) -> String {
             }
         }
     }
+    let upgrades = wants_upgrade && has_upgrade_header;
 
     let mut out = String::from(line);
     for field in fields {
@@ -3003,10 +3052,10 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
         };
         match open_through_gateway(stack, proxy, &authority, port).await {
             Ok(conn) => return Ok(conn),
-            Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
-                return Err(refused)
+            Err(AetherError::Socks(SocksError::GatewayNotAccepting(addr))) => {
+                retire_gateway(&SocksError::GatewayNotAccepting(addr).to_string());
             }
-            Err(e) => retire_gateway(&e.to_string()),
+            Err(e) => return Err(e),
         }
     }
 
@@ -3022,8 +3071,16 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         .map_err(|_| {
             AetherError::Other("the client did not send a request head in time".into())
         })??;
+    if has_bare_cr_or_lf(&head) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head contained bare CR or LF".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&head).to_string();
-    let first_line = text.lines().next().unwrap_or_default();
+    let first_line = text.split("\r\n").next().unwrap_or_default();
 
     let request = match parse_request_line(first_line) {
         Some(value) => value,
@@ -3510,6 +3567,38 @@ mod sniff_route_tests {
 
         let (mut server, _) = listener.accept().await.unwrap();
         assert_eq!(read_sniff_head(&mut server).await, None);
+    }
+
+    #[test]
+    fn http_head_rejects_bare_lf_cr_fake_upgrade_and_gateway_crlf_authority() {
+        assert!(!has_bare_cr_or_lf(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        ));
+        assert!(has_bare_cr_or_lf(
+            b"GET http://example.com/ HTTP/1.1\r\nX-Foo: a\nProxy-Authorization: Basic secret\r\n\r\n"
+        ));
+        assert!(has_bare_cr_or_lf(
+            b"GET http://example.com/ HTTP/1.1\r\nX-Foo: a\rProxy-Authorization: Basic secret\r\n\r\n"
+        ));
+
+        // Connection: Upgrade without an Upgrade header must still strip hop-by-hop headers.
+        let fake_upgrade = "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, Keep-Alive\r\nKeep-Alive: timeout=5\r\n\r\n";
+        let forwarded = forwarded_head("GET / HTTP/1.1\r\n", fake_upgrade);
+        assert!(forwarded.contains("Connection: close\r\n"), "{forwarded}");
+        assert!(!forwarded.contains("Keep-Alive:"), "{forwarded}");
+
+        // Genuine WebSocket upgrade preserves Upgrade + Connection: Upgrade.
+        let real_upgrade = "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let forwarded_ws = forwarded_head("GET /ws HTTP/1.1\r\n", real_upgrade);
+        assert!(forwarded_ws.contains("Upgrade: websocket\r\n"), "{forwarded_ws}");
+        assert!(forwarded_ws.contains("Connection: Upgrade\r\n"), "{forwarded_ws}");
+
+        assert!(valid_gateway_authority("example.com"));
+        assert!(valid_gateway_authority("2606:4700::1"));
+        assert!(!valid_gateway_authority(""));
+        assert!(!valid_gateway_authority("evil.com\r\nX-Inject: 1"));
+        assert!(!valid_gateway_authority("evil.com HTTP/1.1"));
+        assert!(!valid_gateway_authority("evil.com/admin"));
     }
 
     #[test]

@@ -412,8 +412,9 @@ impl Upstream {
             let request = encode_request(CMD_UDP_ASSOCIATE, unspecified);
             control.write_all(&request).await?;
             let bound = read_reply(&mut control).await?;
+            let control_peer = control.peer_addr().ok().map(|a| a.ip());
 
-            let relay = relay_address(bound, &self.host, self.port).await?;
+            let relay = relay_address(bound, &self.host, self.port, control_peer).await?;
             let local = if relay.is_ipv4() {
                 "0.0.0.0:0"
             } else {
@@ -1021,29 +1022,64 @@ async fn read_reply(stream: &mut TcpStream) -> Result<BoundAddr> {
     Ok(bound)
 }
 
-async fn relay_address(bound: BoundAddr, host: &str, port: u16) -> Result<SocketAddr> {
+fn is_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+async fn relay_address(
+    bound: BoundAddr,
+    host: &str,
+    port: u16,
+    control_peer: Option<IpAddr>,
+) -> Result<SocketAddr> {
+    let pin_if_unsafe = |addr: SocketAddr| -> SocketAddr {
+        // Never let a remote SOCKS5 proxy redirect UDP traffic to local loopback or link-local.
+        if let Some(peer_ip) = control_peer.filter(|ip| !ip.is_loopback()) {
+            if addr.ip().is_loopback() || addr.ip().is_unspecified() || is_link_local_ip(addr.ip())
+            {
+                return SocketAddr::new(peer_ip, addr.port());
+            }
+        }
+        addr
+    };
+
     let (lookup_host, relay_port) = match bound {
         BoundAddr::Ip(addr) if !addr.ip().is_unspecified() && addr.port() != 0 => {
-            return Ok(addr);
+            return Ok(pin_if_unsafe(addr));
         }
         BoundAddr::Ip(addr) => {
             let relay_port = if addr.port() == 0 { port } else { addr.port() };
+            if let Some(peer_ip) = control_peer {
+                return Ok(SocketAddr::new(peer_ip, relay_port));
+            }
             (host.to_string(), relay_port)
         }
         BoundAddr::Domain(domain, bound_port) => {
             let relay_port = if bound_port == 0 { port } else { bound_port };
+            // Avoid unproxied local DNS lookup of an attacker-supplied remote BND.ADDR domain.
+            if !domain.eq_ignore_ascii_case(host) {
+                if let Some(peer_ip) = control_peer {
+                    return Ok(SocketAddr::new(peer_ip, relay_port));
+                }
+                return Err(AetherError::from(UpstreamError::Unresolvable(domain)));
+            }
             (domain, relay_port)
         }
     };
 
     if let Ok(ip) = lookup_host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, relay_port));
+        return Ok(pin_if_unsafe(SocketAddr::new(ip, relay_port)));
     }
 
     let found = tokio::net::lookup_host((lookup_host.as_str(), relay_port))
         .await?
         .next();
-    found.ok_or_else(|| AetherError::from(UpstreamError::Unresolvable(lookup_host)))
+    found
+        .map(pin_if_unsafe)
+        .ok_or_else(|| AetherError::from(UpstreamError::Unresolvable(lookup_host)))
 }
 
 #[cfg(test)]
@@ -1771,16 +1807,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_address_resolves_atyp_domain_host() {
-        let resolved = relay_address(
+    async fn relay_address_blocks_unproxied_domain_leak_and_remote_loopback_redirect() {
+        let matching = relay_address(
             BoundAddr::Domain("localhost".to_string(), 1088),
-            "192.0.2.1",
+            "localhost",
             1080,
+            Some("127.0.0.1".parse().unwrap()),
         )
         .await
-        .expect("localhost resolves");
-        assert!(resolved.ip().is_loopback());
-        assert_eq!(resolved.port(), 1088);
+        .expect("matching configured host resolves");
+        assert!(matching.ip().is_loopback());
+        assert_eq!(matching.port(), 1088);
+
+        let remote_peer: IpAddr = "192.0.2.1".parse().unwrap();
+        let domain_pinned = relay_address(
+            BoundAddr::Domain("dns-leak.attacker.invalid".to_string(), 5555),
+            "192.0.2.1",
+            1080,
+            Some(remote_peer),
+        )
+        .await
+        .expect("mismatched BND.ADDR domain must pin to control peer without DNS lookup");
+        assert_eq!(domain_pinned, SocketAddr::new(remote_peer, 5555));
+
+        let loopback_pinned = relay_address(
+            BoundAddr::Ip("127.0.0.1:53".parse().unwrap()),
+            "192.0.2.1",
+            1080,
+            Some(remote_peer),
+        )
+        .await
+        .expect("remote loopback BND.ADDR must pin to control peer");
+        assert_eq!(loopback_pinned, SocketAddr::new(remote_peer, 53));
     }
 
     #[tokio::test]
