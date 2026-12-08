@@ -19,7 +19,7 @@ pub enum H2Error {
     #[error("h2 verify timeout")]
     VerifyTimeout,
 }
-use crate::fragment::{FragmentConfig, FragmentingStream};
+use crate::fragment::{FragmentConfig, FragmentMode, TcpFragmentStream};
 use crate::masque::{self, Capsule, CapsuleParser};
 use crate::quic::{AssignedAddr, Control, Internals};
 use crate::tls;
@@ -210,9 +210,12 @@ pub async fn dial(peer: std::net::SocketAddr) -> Result<TcpStream> {
 async fn connect_tls(
     cfg: &H2TunnelConfig,
     fragment: FragmentConfig,
-) -> Result<tokio_boring::SslStream<FragmentingStream<TcpStream>>> {
+) -> Result<tokio_boring::SslStream<TcpFragmentStream>> {
     let mut ech = cfg.ech_config_list.clone();
-    let mut retried = false;
+    let mut retried_ech = false;
+    let mut fallback_stage: u8 = 0;
+    let is_local = cfg.peer.ip().is_loopback();
+    let allow_oob = crate::upstream::configured().is_none() && !is_local;
     loop {
         let mut tls_config = build_tls(cfg)?;
         if let Some(list) = &ech {
@@ -224,7 +227,14 @@ async fn connect_tls(
         }
         let tcp = dial(cfg.peer).await?;
         let _ = tcp.set_nodelay(true);
-        let stream = FragmentingStream::new(tcp, fragment).with_ech_record_split(ech.is_some());
+        let active_fragment = match fallback_stage {
+            0 if ech.is_some() && !fragment.enabled => FragmentConfig::tcp_header_only(1),
+            0 => fragment,
+            1 if ech.is_some() => FragmentConfig::tls_record_byte1(),
+            1 => FragmentConfig::tcp_header_sni(),
+            _ => FragmentConfig::tcp_header_only(2),
+        };
+        let stream = TcpFragmentStream::new(tcp, active_fragment, allow_oob);
         match tokio_boring::connect(tls_config, &cfg.sni, stream).await {
             Ok(tls) => {
                 if ech.is_some() {
@@ -238,7 +248,7 @@ async fn connect_tls(
             }
             Err(e) => {
                 let message = e.to_string();
-                let retry = if !retried && ech.is_some() && rejected_ech(&message) {
+                let retry = if !retried_ech && ech.is_some() && rejected_ech(&message) {
                     e.ssl()
                         .and_then(|ssl| ssl.get_ech_retry_configs())
                         .filter(|configs| !configs.is_empty())
@@ -246,19 +256,37 @@ async fn connect_tls(
                 } else {
                     None
                 };
-                let Some(retry) = retry else {
-                    return Err(AetherError::Tls(format!("h2 tls handshake: {message}")));
-                };
-                log_or_debug(
-                    cfg.quiet,
-                    format!(
-                        "[h2] ech_required: retrying the handshake with the server's retry_configs ({} bytes)",
-                        retry.len()
-                    ),
-                );
-                tls::adopt_ech_retry(&retry);
-                ech = Some(retry);
-                retried = true;
+                if let Some(retry) = retry {
+                    log_or_debug(
+                        cfg.quiet,
+                        format!(
+                            "[h2] ech_required: retrying the handshake with the server's retry_configs ({} bytes)",
+                            retry.len()
+                        ),
+                    );
+                    tls::adopt_ech_retry(&retry);
+                    ech = Some(retry);
+                    retried_ech = true;
+                    continue;
+                }
+                let can_fallback = !is_local
+                    && fallback_stage < 2
+                    && crate::fragment::is_dpi_handshake_error(&message)
+                    && (fallback_stage > 0
+                        || ech.is_some()
+                        || !fragment.enabled
+                        || fragment.mode == FragmentMode::TlsRecord);
+                if can_fallback {
+                    fallback_stage += 1;
+                    log_or_debug(
+                        cfg.quiet,
+                        format!(
+                            "[h2] handshake failed ({message}); retrying with TCP header split stage {fallback_stage}"
+                        ),
+                    );
+                    continue;
+                }
+                return Err(AetherError::Tls(format!("h2 tls handshake: {message}")));
             }
         }
     }
