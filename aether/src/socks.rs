@@ -93,7 +93,7 @@ impl std::fmt::Display for Target {
     }
 }
 
-static GATEWAY_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static GATEWAY_PROXY: parking_lot::RwLock<Option<SocketAddr>> = parking_lot::RwLock::new(None);
 
 pub fn set_gateway_proxy(address: &str) {
     let trimmed = address.trim();
@@ -102,7 +102,11 @@ pub fn set_gateway_proxy(address: &str) {
     }
     match trimmed.parse::<SocketAddr>() {
         Ok(parsed) => {
-            if GATEWAY_PROXY.set(parsed).is_ok() {
+            let mut slot = GATEWAY_PROXY.write();
+            let changed = *slot != Some(parsed);
+            *slot = Some(parsed);
+            GATEWAY_HEALTHY.store(true, std::sync::atomic::Ordering::Relaxed);
+            if changed {
                 log::info!(
                     "[+] gateway filtering active: http and https will traverse {parsed} inside the tunnel"
                 );
@@ -112,10 +116,28 @@ pub fn set_gateway_proxy(address: &str) {
     }
 }
 
-static ROUTES: std::sync::OnceLock<RuleSet> = std::sync::OnceLock::new();
+pub fn clear_gateway_proxy() {
+    *GATEWAY_PROXY.write() = None;
+    GATEWAY_HEALTHY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
-fn routes() -> &'static RuleSet {
-    ROUTES.get_or_init(RuleSet::from_env)
+static ROUTES: parking_lot::RwLock<Option<Arc<RuleSet>>> = parking_lot::RwLock::new(None);
+
+fn routes() -> Arc<RuleSet> {
+    if let Some(cached) = ROUTES.read().as_ref() {
+        return Arc::clone(cached);
+    }
+    let mut slot = ROUTES.write();
+    if let Some(cached) = slot.as_ref() {
+        return Arc::clone(cached);
+    }
+    let loaded = Arc::new(RuleSet::from_env());
+    *slot = Some(Arc::clone(&loaded));
+    loaded
+}
+
+pub fn reload_routes() {
+    *ROUTES.write() = Some(Arc::new(RuleSet::from_env()));
 }
 
 fn host_of(target: &Target) -> Host<'_> {
@@ -131,7 +153,7 @@ fn gateway_proxy() -> Option<SocketAddr> {
     if !GATEWAY_HEALTHY.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    GATEWAY_PROXY.get().copied()
+    *GATEWAY_PROXY.read()
 }
 
 fn retire_gateway(reason: &str) {
@@ -202,7 +224,19 @@ pub fn dialable(bound: SocketAddr) -> SocketAddr {
 /// Binds the `kind` of listener on `listen`, which the option `flag` sets, as the hint of a failed
 /// bind says.
 pub async fn bind_listener(kind: &str, listen: SocketAddr, flag: &str) -> Result<TcpListener> {
-    TcpListener::bind(listen).await.map_err(|error| {
+    let bind_res = (|| -> std::io::Result<TcpListener> {
+        let domain = socket2::Domain::for_address(listen);
+        let sock =
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        #[cfg(unix)]
+        let _ = sock.set_reuse_address(true);
+        sock.set_nonblocking(true)?;
+        sock.bind(&listen.into())?;
+        sock.listen(1024)?;
+        let std_listener: std::net::TcpListener = sock.into();
+        TcpListener::from_std(std_listener)
+    })();
+    bind_res.map_err(|error| {
         AetherError::from(SocksError::Bind {
             kind: kind.to_string(),
             listen,
@@ -517,7 +551,7 @@ async fn read_request(sock: &mut TcpStream) -> Result<(u8, Target, u16)> {
 
     let mut head = [0u8; 4];
     sock.read_exact(&mut head).await?;
-    if head[0] != VER {
+    if head[0] != VER || head[2] != 0x00 {
         return Err(AetherError::from(SocksError::BadVersion));
     }
 
@@ -532,8 +566,16 @@ async fn handshake(sock: &mut TcpStream) -> Result<()> {
         return Err(AetherError::from(SocksError::BadGreeting));
     }
     let nmethods = prefix[1] as usize;
+    if nmethods == 0 {
+        let _ = sock.write_all(&[VER, 0xff]).await;
+        return Err(AetherError::from(SocksError::BadGreeting));
+    }
     let mut methods = vec![0u8; nmethods];
     sock.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        let _ = sock.write_all(&[VER, 0xff]).await;
+        return Err(AetherError::from(SocksError::BadGreeting));
+    }
     sock.write_all(&[VER, 0x00]).await?;
     Ok(())
 }
@@ -771,12 +813,12 @@ fn parse_dns_answer(resp: &[u8], qtype: u16) -> Option<IpAddr> {
     let mut pos = 12;
 
     for _ in 0..qd {
-        pos = skip_name(resp, pos)?;
+        pos = crate::dns::skip_name(resp, pos)?;
         pos = pos.checked_add(4)?;
     }
 
     for _ in 0..an {
-        pos = skip_name(resp, pos)?;
+        pos = crate::dns::skip_name(resp, pos)?;
         if pos + 10 > resp.len() {
             return None;
         }
@@ -802,19 +844,6 @@ fn parse_dns_answer(resp: &[u8], qtype: u16) -> Option<IpAddr> {
         pos += rdlen;
     }
     None
-}
-
-fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
-    loop {
-        let len = *buf.get(pos)?;
-        if len & 0xc0 == 0xc0 {
-            return Some(pos + 2);
-        }
-        if len == 0 {
-            return Some(pos + 1);
-        }
-        pos += 1 + len as usize;
-    }
 }
 
 fn decide_route(set: &RuleSet, target: &Target, sniffed: Option<&str>, port: u16) -> Action {
@@ -885,7 +914,7 @@ async fn handle_connect(
         }
     }
 
-    match decide_route(routes(), &target, named.as_deref(), port) {
+    match decide_route(&routes(), &target, named.as_deref(), port) {
         Action::Block => {
             log::debug!("[route] block tcp {target}:{port}");
             if !replied {
@@ -911,7 +940,9 @@ async fn handle_connect(
             match open_through_gateway(&stack, proxy, &authority, port).await {
                 Ok(conn) => conn,
                 Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
-                    let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    }
                     return Err(refused);
                 }
                 Err(e) => {
@@ -919,7 +950,9 @@ async fn handle_connect(
                     let ip = match resolve(&stack, target).await {
                         Ok(ip) => ip,
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            if !replied {
+                                let _ = reply(&mut sock, REP_GENERAL).await;
+                            }
                             return Err(e);
                         }
                     };
@@ -930,7 +963,9 @@ async fn handle_connect(
                             (sender, from_stack, Vec::new())
                         }
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            if !replied {
+                                let _ = reply(&mut sock, REP_GENERAL).await;
+                            }
                             return Err(e);
                         }
                     }
@@ -941,7 +976,9 @@ async fn handle_connect(
             let ip = match resolve(&stack, target).await {
                 Ok(ip) => ip,
                 Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
                     return Err(e);
                 }
             };
@@ -953,7 +990,9 @@ async fn handle_connect(
                     (sender, from_stack, Vec::new())
                 }
                 Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
                     return Err(e);
                 }
             }
@@ -1258,18 +1297,29 @@ where
     tokio::pin!(upload);
     tokio::pin!(download);
 
-    tokio::select! {
-        _ = &mut download => return,
-        _ = &mut upload => {}
-    }
+    let upload_done = tokio::select! {
+        _ = &mut download => false,
+        _ = &mut upload => true,
+    };
 
     activity.touch();
     loop {
-        tokio::select! {
-            _ = &mut download => return,
-            _ = tokio::time::sleep_until(activity.quiet_until(linger)) => {
-                if activity.quiet_until(linger) <= tokio::time::Instant::now() {
-                    return;
+        if upload_done {
+            tokio::select! {
+                _ = &mut download => return,
+                _ = tokio::time::sleep_until(activity.quiet_until(linger)) => {
+                    if activity.quiet_until(linger) <= tokio::time::Instant::now() {
+                        return;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = &mut upload => return,
+                _ = tokio::time::sleep_until(activity.quiet_until(linger)) => {
+                    if activity.quiet_until(linger) <= tokio::time::Instant::now() {
+                        return;
+                    }
                 }
             }
         }
@@ -2228,8 +2278,20 @@ mod tests {
 
     #[test]
     fn a_malformed_gateway_address_is_ignored_rather_than_fatal() {
+        let _guard = GATEWAY_TEST_LOCK.lock();
+        clear_gateway_proxy();
         set_gateway_proxy("not an address");
         set_gateway_proxy("   ");
+        assert!(gateway_proxy().is_none());
+
+        set_gateway_proxy("127.0.0.1:8080");
+        assert_eq!(gateway_proxy(), Some("127.0.0.1:8080".parse().unwrap()));
+        retire_gateway("test");
+        assert!(gateway_proxy().is_none());
+        // Updating the gateway on a new session restores health.
+        set_gateway_proxy("127.0.0.1:8081");
+        assert_eq!(gateway_proxy(), Some("127.0.0.1:8081".parse().unwrap()));
+        clear_gateway_proxy();
         assert!(gateway_proxy().is_none());
     }
 
@@ -2767,9 +2829,11 @@ pub fn parse_authority(raw: &str, default_port: u16) -> Option<(String, u16)> {
         if host.is_empty() {
             return None;
         }
-        let port = match tail.strip_prefix(':') {
-            Some(value) => value.parse().ok()?,
-            None => default_port,
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let value = tail.strip_prefix(':')?;
+            value.parse().ok()?
         };
         return Some((host.to_string(), port));
     }
@@ -2801,20 +2865,37 @@ pub fn parse_request_line(line: &str) -> Option<HttpRequestLine> {
         });
     }
 
-    let without_scheme = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("HTTP://"))?;
-    let (authority_part, path) = match without_scheme.find('/') {
+    if !target
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        return None;
+    }
+    let without_scheme = &target[7..];
+    let (authority_raw, tail) = match without_scheme.find(['/', '?', '#']) {
         Some(index) => (&without_scheme[..index], &without_scheme[index..]),
         None => (without_scheme, "/"),
     };
+    let authority_part = match authority_raw.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority_raw,
+    };
     let (authority, port) = parse_authority(authority_part, 80)?;
+    let path_without_frag = tail.split('#').next().unwrap_or(tail);
+    let rewritten_path = if path_without_frag.is_empty() {
+        "/".to_string()
+    } else if path_without_frag.starts_with('?') {
+        format!("/{path_without_frag}")
+    } else {
+        path_without_frag.to_string()
+    };
 
     Some(HttpRequestLine {
         method: method.clone(),
         authority,
         port,
-        rewritten: Some(format!("{method} {path} {version}\r\n")),
+        rewritten: Some(format!("{method} {rewritten_path} {version}\r\n")),
     })
 }
 
@@ -2829,29 +2910,60 @@ fn forwarded_head(line: &str, head: &str) -> String {
             .split_once(':')
             .map(|(name, _)| name.trim().to_string())
     };
-    let upgrades = fields.iter().any(|field| {
-        field.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("connection")
-                && value.to_ascii_lowercase().contains("upgrade")
-        })
-    });
-    if upgrades {
-        return format!("{line}{rest}");
+    let mut connection_tokens: Vec<String> = Vec::new();
+    let mut upgrades = false;
+    for field in &fields {
+        if let Some((name, value)) = field.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("connection") {
+                for tok in value.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if t == "upgrade" {
+                        upgrades = true;
+                    }
+                    if !t.is_empty() {
+                        connection_tokens.push(t);
+                    }
+                }
+            }
+        }
     }
 
     let mut out = String::from(line);
     for field in fields {
-        let hop = field_name(field).is_some_and(|name| {
-            ["connection", "proxy-connection", "keep-alive"]
+        let Some(name) = field_name(field) else {
+            continue;
+        };
+        let is_proxy_hdr = name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("proxy-authenticate")
+            || name.eq_ignore_ascii_case("proxy-connection");
+        if is_proxy_hdr {
+            continue;
+        }
+        if upgrades {
+            out.push_str(field);
+            out.push_str("\r\n");
+            continue;
+        }
+        let protected = name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("host");
+        let standard_hop = ["connection", "keep-alive", "te"]
+            .iter()
+            .any(|hop| name.eq_ignore_ascii_case(hop));
+        let listed_hop = !protected
+            && connection_tokens
                 .iter()
-                .any(|hop| name.eq_ignore_ascii_case(hop))
-        });
-        if !hop {
+                .any(|tok| name.eq_ignore_ascii_case(tok));
+        if !standard_hop && !listed_hop {
             out.push_str(field);
             out.push_str("\r\n");
         }
     }
-    out.push_str("Connection: close\r\n\r\n");
+    if upgrades {
+        out.push_str("\r\n");
+    } else {
+        out.push_str("Connection: close\r\n\r\n");
+    }
     out
 }
 
@@ -3182,8 +3294,127 @@ mod http_proxy_tests {
     fn a_malformed_line_is_rejected() {
         assert!(parse_request_line("").is_none());
         assert!(parse_request_line("CONNECT").is_none());
+        assert!(parse_authority("[2606:4700::1]garbage", 443).is_none());
+        assert!(parse_request_line("GET \u{FFFD}\u{FFFD}\u{FFFD} HTTP/1.1").is_none());
+    }
+
+    #[test]
+    fn mixed_case_userinfo_query_and_hop_headers_are_handled() {
+        let parsed = parse_request_line("GET HtTp://user:pass@example.com?a=1#frag HTTP/1.1")
+            .expect("parsed");
+        assert_eq!(parsed.authority, "example.com");
+        assert_eq!(parsed.port, 80);
+        assert_eq!(parsed.rewritten.as_deref(), Some("GET /?a=1 HTTP/1.1\r\n"));
+
+        let head = "GET http://example.com/u HTTP/1.1\r\nHost: example.com\r\n\
+                    Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
+                    Connection: X-Hop, Transfer-Encoding, Content-Length, Host\r\n\
+                    X-Hop: secret\r\nTE: trailers\r\nTransfer-Encoding: chunked\r\n\
+                    Content-Length: 5\r\n\r\n";
+        let clean = forwarded_head("GET /u HTTP/1.1\r\n", head);
+        assert!(!clean.contains("Proxy-Authorization"));
+        assert!(!clean.contains("X-Hop"));
+        assert!(!clean.contains("TE:"));
+        assert!(clean.contains("Transfer-Encoding: chunked"));
+        assert!(clean.contains("Content-Length: 5"));
+        assert!(clean.contains("Host: example.com"));
+
+        let upg = "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n\
+                   Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
+                   Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let clean_upg = forwarded_head("GET /ws HTTP/1.1\r\n", upg);
+        assert!(!clean_upg.contains("Proxy-Authorization"));
+        assert!(clean_upg.contains("Upgrade: websocket"));
+    }
+
+    #[tokio::test]
+    async fn socks5_greeting_rejects_unacceptable_methods_and_request_rejects_nonzero_rsv() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let client1 = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.expect("connect");
+            s.write_all(&[0x05, 0x01, 0x02]).await.expect("write");
+            let mut rep = [0u8; 2];
+            s.read_exact(&mut rep).await.expect("reply");
+            rep
+        });
+        let (mut server1, _) = listener.accept().await.expect("accept");
+        assert!(super::handshake(&mut server1).await.is_err());
+        assert_eq!(client1.await.expect("client1"), [0x05, 0xff]);
+
+        let client2 = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.expect("connect");
+            s.write_all(&[0x05, 0x01, 0x00]).await.expect("greet");
+            let mut rep = [0u8; 2];
+            s.read_exact(&mut rep).await.expect("reply");
+            assert_eq!(rep, [0x05, 0x00]);
+            s.write_all(&[0x05, 0x01, 0x01, 0x01, 1, 1, 1, 1, 0x00, 0x50])
+                .await
+                .expect("write");
+        });
+        let (mut server2, _) = listener.accept().await.expect("accept");
+        assert!(super::read_request(&mut server2).await.is_err());
+        client2.await.expect("client2");
+    }
+
+    #[tokio::test]
+    async fn handle_connect_does_not_double_reply_after_sniff_when_stack_fails() {
+        struct RouteGuard;
+        impl Drop for RouteGuard {
+            fn drop(&mut self) {
+                crate::settings::remove("AETHER_ROUTE_BLOCK");
+                super::reload_routes();
+            }
+        }
+
+        let _options = crate::tls::hold_options().await;
+        let _cleanup = RouteGuard;
+        crate::settings::set("AETHER_ROUTE_BLOCK", "blocked.example");
+        super::reload_routes();
+
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(1);
+        let (out_tx, _out_rx) = tokio::sync::mpsc::channel(1);
+        let stack = crate::netstack::spawn("172.16.0.2/32", "", 1280, in_rx, out_tx).unwrap();
+        // Closing inbound stops the netstack task so open_tcp fails deterministically.
+        drop(in_tx);
+        tokio::task::yield_now().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.expect("connect");
+            let mut first_reply = [0u8; 10];
+            s.read_exact(&mut first_reply).await.expect("initial reply");
+            assert_eq!(first_reply[0..2], [super::VER, super::REP_OK]);
+            // Send benign bytes so sniff finishes and routes to Action::Proxy -> stack.open_tcp fails.
+            s.write_all(b"GET / HTTP/1.1\r\nHost: ok.example\r\n\r\n")
+                .await
+                .expect("write");
+            let mut trailing = Vec::new();
+            s.read_to_end(&mut trailing).await.expect("eof");
+            trailing
+        });
+
+        let (server, _) = listener.accept().await.expect("accept");
+        let _ = super::handle_connect(
+            server,
+            stack,
+            super::Target::Ip("93.184.216.34".parse().unwrap()),
+            80,
+        )
+        .await;
+
+        let trailing = client.await.expect("client");
+        assert!(
+            trailing.is_empty(),
+            "must not inject a second SOCKS5 reply after sniff already replied: {trailing:?}"
+        );
     }
 }
+
+#[cfg(test)]
+static GATEWAY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[cfg(test)]
 mod sniff_route_tests {
