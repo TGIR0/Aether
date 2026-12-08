@@ -11,10 +11,37 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 const MAX_TLS_PLAINTEXT_LEN: usize = 16384;
 const ECH_SPLIT_GAP: Duration = Duration::from_millis(2);
 
+/// Classifies TLS handshake errors caused by on-path DPI (TCP RST, early EOF, handshake timeout)
+/// while explicitly excluding cryptographic verification failures (MITM / pin mismatch / ECH reject).
+pub(crate) fn is_dpi_handshake_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("certificate_verify_failed")
+        || lower.contains("certificate verify failed")
+        || lower.contains("ech_rejected")
+        || lower.contains("ech_required")
+        || lower.contains("unknown ca")
+        || lower.contains("self signed")
+        || lower.contains("hostname mismatch")
+    {
+        return false;
+    }
+    lower.contains("10054")
+        || lower.contains("forcibly closed")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+        || lower.contains("aborted")
+        || lower.contains("timed out")
+        || lower.contains("did not answer within")
+        || lower.contains("tls handshake failed")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FragmentMode {
     TlsRecord,
     Tcp,
+    Oob,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,6 +53,7 @@ pub struct FragmentConfig {
     pub delay_min_ms: u64,
     pub delay_max_ms: u64,
     pub sni_split: bool,
+    pub header_split: usize,
 }
 
 impl FragmentConfig {
@@ -38,23 +66,84 @@ impl FragmentConfig {
             delay_min_ms: 0,
             delay_max_ms: 0,
             sni_split: false,
+            header_split: 0,
+        }
+    }
+
+    /// Single unmodified TLS record split at TCP byte 1 (`0x16`) and then at the SNI midpoint.
+    /// Avoids emitting a truncated `0x16 0x03 ...` ClientHello header in segment 1, which
+    /// anti-fragmentation DPIs reset immediately, while still splitting the SNI across segments.
+    pub fn tcp_header_sni() -> Self {
+        Self {
+            enabled: true,
+            mode: FragmentMode::Tcp,
+            size_min: 8,
+            size_max: 16,
+            delay_min_ms: 2,
+            delay_max_ms: 4,
+            sni_split: true,
+            header_split: 1,
+        }
+    }
+
+    /// Single unmodified TLS record split strictly into 2 TCP segments: `[..bytes]` and `[bytes..]`.
+    pub fn tcp_header_only(bytes: usize) -> Self {
+        Self {
+            enabled: true,
+            mode: FragmentMode::Tcp,
+            size_min: usize::MAX,
+            size_max: usize::MAX,
+            delay_min_ms: 2,
+            delay_max_ms: 3,
+            sni_split: false,
+            header_split: bytes.clamp(1, 4),
+        }
+    }
+
+    /// Single TLS record split at byte 1 (`0x16`) with a 1-byte TCP `MSG_OOB` urgent marker.
+    pub fn tcp_oob_byte1() -> Self {
+        Self {
+            enabled: true,
+            mode: FragmentMode::Oob,
+            size_min: usize::MAX,
+            size_max: usize::MAX,
+            delay_min_ms: 2,
+            delay_max_ms: 3,
+            sni_split: false,
+            header_split: 1,
+        }
+    }
+
+    /// Multi-record TLS split at payload byte 1 (`0x16 0x03 0x01 0x00 0x01 0x01` + rest).
+    pub fn tls_record_byte1() -> Self {
+        Self {
+            enabled: true,
+            mode: FragmentMode::TlsRecord,
+            size_min: 1,
+            size_max: 1,
+            delay_min_ms: 2,
+            delay_max_ms: 3,
+            sni_split: false,
+            header_split: 1,
         }
     }
 
     pub fn from_env() -> Self {
         let enabled = crate::settings::flag("AETHER_MASQUE_H2_FRAGMENT");
-        let mode = if crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_MODE")
-            .map(|v| v.trim().eq_ignore_ascii_case("tcp"))
-            .unwrap_or(false)
+        let mode = match crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
         {
-            FragmentMode::Tcp
-        } else {
-            FragmentMode::TlsRecord
+            "tls" => FragmentMode::TlsRecord,
+            "oob" => FragmentMode::Oob,
+            _ => FragmentMode::Tcp,
         };
 
         let default_size = match mode {
             FragmentMode::TlsRecord => (64, 128),
-            FragmentMode::Tcp => (8, 16),
+            FragmentMode::Tcp | FragmentMode::Oob => (8, 16),
         };
         let (size_min, size_max) = parse_range(
             &crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_SIZE").unwrap_or_default(),
@@ -70,12 +159,17 @@ impl FragmentConfig {
         let delay_min_ms = delay_min_ms.min(60_000);
         let delay_max_ms = delay_max_ms.clamp(delay_min_ms, 60_000);
 
-        let sni_split = if enabled {
+        let sni_split = if enabled && mode != FragmentMode::Oob {
             crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_SNI")
                 .map(|v| crate::settings::is_truthy(&v))
                 .unwrap_or(true)
         } else {
             false
+        };
+        let header_split = if enabled && matches!(mode, FragmentMode::Tcp | FragmentMode::Oob) {
+            1
+        } else {
+            0
         };
 
         Self {
@@ -86,6 +180,7 @@ impl FragmentConfig {
             delay_min_ms,
             delay_max_ms,
             sni_split,
+            header_split,
         }
     }
 
@@ -324,6 +419,48 @@ pub fn split_tls_record_at_one(buf: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((first, second))
 }
 
+fn fragment_tcp_client_hello(buf: &[u8], cfg: &FragmentConfig) -> Option<Vec<Vec<u8>>> {
+    if cfg.header_split == 0 {
+        return None;
+    }
+    let (ch_start, ch_end) = find_client_hello_record(buf)?;
+    let ch_len = ch_end.checked_sub(ch_start)?;
+    if ch_len < 2 {
+        return None;
+    }
+    let hdr = cfg.header_split.min(ch_len - 1).max(1);
+    let mut chunks = Vec::new();
+    if ch_start > 0 {
+        chunks.push(buf[..ch_start].to_vec());
+    }
+    chunks.push(buf[ch_start..ch_start + hdr].to_vec());
+
+    let after_hdr = ch_start + hdr;
+    if cfg.sni_split {
+        let sni_mid = sni_host_range(&buf[ch_start..ch_end]).map(|(s, e)| ch_start + s + (e - s) / 2);
+        if let Some(mid) = sni_mid.filter(|&m| m > after_hdr && m < ch_end) {
+            chunks.push(buf[after_hdr..mid].to_vec());
+            chunks.push(buf[mid..ch_end].to_vec());
+        } else {
+            chunks.push(buf[after_hdr..ch_end].to_vec());
+        }
+    } else if cfg.size_max == usize::MAX {
+        chunks.push(buf[after_hdr..ch_end].to_vec());
+    } else {
+        let mut pos = after_hdr;
+        while pos < ch_end {
+            let step = cfg.pick_chunk_len(ch_end - pos);
+            chunks.push(buf[pos..pos + step].to_vec());
+            pos += step;
+        }
+    }
+
+    if ch_end < buf.len() {
+        chunks.push(buf[ch_end..].to_vec());
+    }
+    Some(chunks)
+}
+
 fn fragment_client_hello_at_one(buf: &[u8], cfg: &FragmentConfig) -> Option<Vec<Vec<u8>>> {
     let (ch_start, ch_end) = find_client_hello_record(buf)?;
     let (first, second) = split_tls_record_at_one(&buf[ch_start..ch_end])?;
@@ -551,7 +688,9 @@ where
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
 
-        if this.ech_record_split {
+        if this.ech_record_split
+            || (this.cfg.mode == FragmentMode::TlsRecord && this.cfg.header_split == 1)
+        {
             if let Some(records) = fragment_client_hello_at_one(buf, &this.cfg) {
                 this.note_client_hello();
                 this.fragmenting = false;
@@ -580,6 +719,28 @@ where
                 this.note_client_hello();
                 this.fragmenting = false;
                 this.queued.extend(records);
+                this.inflight_record_write = true;
+                return match this.poll_drain_queued(cx) {
+                    Poll::Ready(Ok(())) => {
+                        this.inflight_record_write = false;
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                    Poll::Ready(Err(e)) => {
+                        this.reset_inflight();
+                        Poll::Ready(Err(e))
+                    }
+                    Poll::Pending => Poll::Pending,
+                };
+            }
+        }
+
+        if matches!(this.cfg.mode, FragmentMode::Tcp | FragmentMode::Oob)
+            && this.cfg.header_split > 0
+        {
+            if let Some(chunks) = fragment_tcp_client_hello(buf, &this.cfg) {
+                this.note_client_hello();
+                this.fragmenting = false;
+                this.queued.extend(chunks);
                 this.inflight_record_write = true;
                 return match this.poll_drain_queued(cx) {
                     Poll::Ready(Ok(())) => {
@@ -728,6 +889,334 @@ where
             .map(|b| &**b)
             .unwrap_or(&[]);
         Pin::new(this).poll_write(cx, first)
+    }
+}
+
+#[cfg(windows)]
+fn send_oob_raw(stream: &tokio::net::TcpStream, byte: u8) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    const MSG_OOB: i32 = 1;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32;
+    }
+    let ret = unsafe { send(stream.as_raw_socket() as usize, &byte, 1, MSG_OOB) };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else if ret == 0 {
+        Err(io::Error::new(io::ErrorKind::WriteZero, "oob write zero"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn send_oob_raw(stream: &tokio::net::TcpStream, byte: u8) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let ret = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            (&byte as *const u8).cast(),
+            1,
+            libc::MSG_OOB,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else if ret == 0 {
+        Err(io::Error::new(io::ErrorKind::WriteZero, "oob write zero"))
+    } else {
+        Ok(())
+    }
+}
+
+enum OobState {
+    Ready {
+        sent_hellos: u8,
+    },
+    WritingFirst {
+        first: u8,
+        tail: Vec<u8>,
+        sent_hellos: u8,
+    },
+    SendingOob {
+        tail: Vec<u8>,
+        sent_hellos: u8,
+    },
+    Sleeping {
+        sleep: Pin<Box<tokio::time::Sleep>>,
+        tail: Vec<u8>,
+        sent_hellos: u8,
+    },
+    WritingTail {
+        tail: Vec<u8>,
+        off: usize,
+        sent_hellos: u8,
+    },
+    Done,
+}
+
+/// Sends byte 0 of a TLS ClientHello (`0x16`), inserts a 1-byte TCP `MSG_OOB` urgent byte
+/// (silently skipped by receivers without `SO_OOBINLINE`), waits briefly, then sends the tail.
+pub struct OobByte1Stream {
+    inner: tokio::net::TcpStream,
+    delay: Duration,
+    state: OobState,
+}
+
+impl OobByte1Stream {
+    pub fn new(inner: tokio::net::TcpStream, delay: Duration) -> Self {
+        Self {
+            inner,
+            delay,
+            state: OobState::Ready { sent_hellos: 0 },
+        }
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<usize>>> {
+        loop {
+            match &mut self.state {
+                OobState::Ready { .. } | OobState::Done => return Poll::Ready(Ok(None)),
+                OobState::WritingFirst { first, .. } => {
+                    let b = [*first];
+                    match Pin::new(&mut self.inner).poll_write(cx, &b) {
+                        Poll::Ready(Ok(0)) => {
+                            self.state = OobState::Done;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "oob first byte write zero",
+                            )));
+                        }
+                        Poll::Ready(Ok(_)) => {
+                            let prev = std::mem::replace(&mut self.state, OobState::Done);
+                            if let OobState::WritingFirst {
+                                tail, sent_hellos, ..
+                            } = prev
+                            {
+                                self.state = OobState::SendingOob { tail, sent_hellos };
+                            }
+                        }
+                        Poll::Ready(Err(e)) => {
+                            self.state = OobState::Done;
+                            return Poll::Ready(Err(e));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                OobState::SendingOob { .. } => {
+                    match self.inner.try_io(tokio::io::Interest::WRITABLE, || {
+                        send_oob_raw(&self.inner, b'X')
+                    }) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            match self.inner.poll_write_ready(cx) {
+                                Poll::Ready(Ok(())) => continue,
+                                Poll::Ready(Err(err)) => {
+                                    self.state = OobState::Done;
+                                    return Poll::Ready(Err(err));
+                                }
+                                Poll::Pending => return Poll::Pending,
+                            }
+                        }
+                        Err(e) => {
+                            log::debug!("[fragment] MSG_OOB send skipped ({e}); continuing byte-1 TCP split");
+                        }
+                    }
+                    let prev = std::mem::replace(&mut self.state, OobState::Done);
+                    if let OobState::SendingOob { tail, sent_hellos } = prev {
+                        if self.delay.is_zero() {
+                            self.state = OobState::WritingTail {
+                                tail,
+                                off: 0,
+                                sent_hellos,
+                            };
+                        } else {
+                            self.state = OobState::Sleeping {
+                                sleep: Box::pin(tokio::time::sleep(self.delay)),
+                                tail,
+                                sent_hellos,
+                            };
+                        }
+                    }
+                }
+                OobState::Sleeping { sleep, .. } => match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        let prev = std::mem::replace(&mut self.state, OobState::Done);
+                        if let OobState::Sleeping {
+                            tail, sent_hellos, ..
+                        } = prev
+                        {
+                            self.state = OobState::WritingTail {
+                                tail,
+                                off: 0,
+                                sent_hellos,
+                            };
+                        }
+                    }
+                    Poll::Pending => return Poll::Pending,
+                },
+                OobState::WritingTail {
+                    tail,
+                    off,
+                    sent_hellos,
+                } => {
+                    while *off < tail.len() {
+                        match Pin::new(&mut self.inner).poll_write(cx, &tail[*off..]) {
+                            Poll::Ready(Ok(0)) => {
+                                self.state = OobState::Done;
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "oob tail write zero",
+                                )));
+                            }
+                            Poll::Ready(Ok(n)) => *off += n,
+                            Poll::Ready(Err(e)) => {
+                                self.state = OobState::Done;
+                                return Poll::Ready(Err(e));
+                            }
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+                    let total = 1 + tail.len();
+                    let next = sent_hellos.saturating_add(1);
+                    self.state = if next >= 2 {
+                        OobState::Done
+                    } else {
+                        OobState::Ready { sent_hellos: next }
+                    };
+                    return Poll::Ready(Ok(Some(total)));
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for OobByte1Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for OobByte1Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(done) = std::task::ready!(this.poll_drain(cx))? {
+            return Poll::Ready(Ok(done));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if let OobState::Ready { sent_hellos } = this.state {
+            if starts_with_app_data(buf) {
+                this.state = OobState::Done;
+            } else if buf.len() >= 2 && is_client_hello(buf) {
+                this.state = OobState::WritingFirst {
+                    first: buf[0],
+                    tail: buf[1..].to_vec(),
+                    sent_hellos,
+                };
+                if let Some(done) = std::task::ready!(this.poll_drain(cx))? {
+                    return Poll::Ready(Ok(done));
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(this.poll_drain(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(this.poll_drain(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+enum TcpFragmentInner {
+    Standard(FragmentingStream<tokio::net::TcpStream>),
+    Oob(OobByte1Stream),
+}
+
+pub struct TcpFragmentStream(TcpFragmentInner);
+
+impl TcpFragmentStream {
+    pub fn new(tcp: tokio::net::TcpStream, cfg: FragmentConfig, allow_oob: bool) -> Self {
+        if cfg.enabled && cfg.mode == FragmentMode::Oob && allow_oob {
+            Self(TcpFragmentInner::Oob(OobByte1Stream::new(
+                tcp,
+                cfg.pick_delay(),
+            )))
+        } else {
+            let effective = if cfg.enabled && cfg.mode == FragmentMode::Oob {
+                FragmentConfig::tcp_header_only(1)
+            } else {
+                cfg
+            };
+            Self(TcpFragmentInner::Standard(FragmentingStream::new(
+                tcp, effective,
+            )))
+        }
+    }
+
+    pub fn with_ech_record_split(self, enabled: bool) -> Self {
+        match self.0 {
+            TcpFragmentInner::Standard(s) => {
+                Self(TcpFragmentInner::Standard(s.with_ech_record_split(enabled)))
+            }
+            TcpFragmentInner::Oob(s) => Self(TcpFragmentInner::Oob(s)),
+        }
+    }
+}
+
+impl AsyncRead for TcpFragmentStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().0 {
+            TcpFragmentInner::Standard(s) => Pin::new(s).poll_read(cx, buf),
+            TcpFragmentInner::Oob(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for TcpFragmentStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.get_mut().0 {
+            TcpFragmentInner::Standard(s) => Pin::new(s).poll_write(cx, buf),
+            TcpFragmentInner::Oob(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().0 {
+            TcpFragmentInner::Standard(s) => Pin::new(s).poll_flush(cx),
+            TcpFragmentInner::Oob(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().0 {
+            TcpFragmentInner::Standard(s) => Pin::new(s).poll_shutdown(cx),
+            TcpFragmentInner::Oob(s) => Pin::new(s).poll_shutdown(cx),
+        }
     }
 }
 
@@ -922,13 +1411,21 @@ mod tests {
         let cfg = FragmentConfig::from_env();
         assert!(cfg.enabled);
         assert!(cfg.sni_split);
-        assert_eq!(cfg.mode, FragmentMode::TlsRecord);
+        assert_eq!(cfg.mode, FragmentMode::Tcp);
+        assert_eq!(cfg.header_split, 1);
 
         crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_SNI", "0");
-        crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_MODE", "tcp");
-        let tcp_cfg = FragmentConfig::from_env();
-        assert!(!tcp_cfg.sni_split);
-        assert_eq!(tcp_cfg.mode, FragmentMode::Tcp);
+        crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_MODE", "tls");
+        let tls_cfg = FragmentConfig::from_env();
+        assert!(!tls_cfg.sni_split);
+        assert_eq!(tls_cfg.mode, FragmentMode::TlsRecord);
+        assert_eq!(tls_cfg.header_split, 0);
+
+        crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_MODE", "oob");
+        let oob_cfg = FragmentConfig::from_env();
+        assert_eq!(oob_cfg.mode, FragmentMode::Oob);
+        assert_eq!(oob_cfg.header_split, 1);
+        assert!(!oob_cfg.sni_split);
         clear_fragment_settings();
     }
 
@@ -944,6 +1441,7 @@ mod tests {
             delay_min_ms: 0,
             delay_max_ms: 0,
             sni_split: true,
+            header_split: 0,
         };
         let records = fragment_tls_record(&hello, &cfg).expect("reframed");
         assert_eq!(records.len(), 3);
@@ -958,6 +1456,53 @@ mod tests {
             reassembled.extend_from_slice(&rec[5..]);
         }
         assert_eq!(reassembled, &hello[5..]);
+    }
+
+    #[tokio::test]
+    async fn tcp_header_sni_breaks_tls_header_first_and_splits_sni_without_multi_record() {
+        let host = "api.devices.cloudflare.com";
+        let hello = client_hello_with_tail(host, 1400);
+        let (writer, writes) = RecordingWriter::new(usize::MAX);
+        let cfg = FragmentConfig {
+            delay_min_ms: 0,
+            delay_max_ms: 0,
+            ..FragmentConfig::tcp_header_sni()
+        };
+        let mut stream = FragmentingStream::new(writer, cfg);
+        stream.write_all(&hello).await.unwrap();
+
+        let chunks = writes.lock().unwrap().clone();
+        assert_eq!(chunks.len(), 3, "expected [0..1], [1..sni_mid], [sni_mid..]");
+        assert_eq!(chunks[0], vec![0x16], "segment 1 must break 5-byte TLS header");
+        for chunk in &chunks {
+            assert!(
+                !chunk.windows(host.len()).any(|w| w == host.as_bytes()),
+                "full SNI must not appear in a single TCP segment"
+            );
+        }
+        let reassembled: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(reassembled, hello, "single unmodified TLS record preserved");
+    }
+
+    #[tokio::test]
+    async fn tcp_header_only_emits_two_segments_even_for_pq_sized_client_hello() {
+        let host = "cloudflare-ech.com";
+        let hello = client_hello_with_tail(host, 1500);
+        for split_bytes in [1usize, 2] {
+            let (writer, writes) = RecordingWriter::new(usize::MAX);
+            let cfg = FragmentConfig {
+                delay_min_ms: 0,
+                delay_max_ms: 0,
+                ..FragmentConfig::tcp_header_only(split_bytes)
+            };
+            let mut stream = FragmentingStream::new(writer, cfg);
+            stream.write_all(&hello).await.unwrap();
+
+            let chunks = writes.lock().unwrap().clone();
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0], &hello[..split_bytes]);
+            assert_eq!(chunks[1], &hello[split_bytes..]);
+        }
     }
 
     #[tokio::test]
@@ -976,6 +1521,7 @@ mod tests {
             delay_min_ms: 0,
             delay_max_ms: 0,
             sni_split: true,
+            header_split: 0,
         };
         let mut stream = FragmentingStream::new(writer, cfg);
         stream.write_all(&hello).await.unwrap();
@@ -1022,6 +1568,7 @@ mod tests {
             delay_min_ms: 5,
             delay_max_ms: 5,
             sni_split: true,
+            header_split: 0,
         };
         let mut stream = FragmentingStream::new(writer, cfg);
         stream.write_all(&hello).await.unwrap();
@@ -1070,6 +1617,9 @@ mod tests {
                 assert_eq!(&ping, b"ping");
                 tls.write_all(b"pong").await.unwrap();
                 tls.flush().await.unwrap();
+                // Wait for client close before dropping the Windows loopback socket
+                // (an unread OOB byte in Winsock causes RST on immediate socket close).
+                let _ = tls.read(&mut [0u8; 1]).await;
             });
 
             let mut connector =
@@ -1136,6 +1686,7 @@ mod tests {
                 delay_min_ms: 1,
                 delay_max_ms: 2,
                 sni_split: true,
+                header_split: 0,
             };
             let stream = FragmentingStream::new(
                 TapStream {
@@ -1153,6 +1704,7 @@ mod tests {
             let mut pong = [0u8; 4];
             tls.read_exact(&mut pong).await.unwrap();
             assert_eq!(&pong, b"pong");
+            drop(tls);
             server_task.await.unwrap();
 
             let writes = captured.lock().unwrap().clone();
@@ -1293,6 +1845,7 @@ mod tests {
             delay_min_ms: 0,
             delay_max_ms: 0,
             sni_split: true,
+            header_split: 0,
         };
         let mut stream = FragmentingStream::new(writer, cfg);
 
@@ -1307,5 +1860,63 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0], app_data);
         assert_eq!(recorded[1], ciphertext);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_boringssl_tls13_handshake_succeeds_with_tcp_header_sni_and_oob_byte1() {
+        let (cert, pkey) = self_signed_cert();
+        let host = "api.cloudflareclient.com";
+
+        for use_oob in [false, true] {
+            let mut acceptor =
+                boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls())
+                    .unwrap();
+            acceptor.set_certificate(&cert).unwrap();
+            acceptor.set_private_key(&pkey).unwrap();
+            let acceptor = acceptor.build();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = tokio_boring::accept(&acceptor, tcp).await.unwrap();
+                let mut ping = [0u8; 4];
+                tls.read_exact(&mut ping).await.unwrap();
+                assert_eq!(&ping, b"ping");
+                tls.write_all(b"pong").await.unwrap();
+                tls.flush().await.unwrap();
+                // Wait for client close before dropping the Windows loopback socket
+                // (an unread OOB byte in Winsock causes RST on immediate socket close).
+                let _ = tls.read(&mut [0u8; 1]).await;
+            });
+
+            let mut connector =
+                boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).unwrap();
+            connector.set_verify(boring::ssl::SslVerifyMode::NONE);
+            let mut config = connector.build().configure().unwrap();
+            config.set_verify_hostname(false);
+
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tcp.set_nodelay(true).unwrap();
+
+            let cfg = if use_oob {
+                FragmentConfig::tcp_oob_byte1()
+            } else {
+                FragmentConfig::tcp_header_sni()
+            };
+            let stream = TcpFragmentStream::new(tcp, cfg, true);
+            let mut tls = tokio_boring::connect(config, host, stream)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap();
+            tls.write_all(b"ping").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut pong = [0u8; 4];
+            tls.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"pong");
+            drop(tls);
+            server_task.await.unwrap();
+        }
     }
 }

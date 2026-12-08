@@ -11,7 +11,9 @@ use crate::tls::{Fingerprint, ALPN_H2_HTTP1};
 const TLS_EXT_ECH: u16 = 0xfe0d;
 const CLOUDFLARE_BOOTSTRAP_TARGETS: &[(&str, &str)] = &[
     ("162.159.143.174", "api.cloudflareclient.com"),
+    ("104.24.4.6", "api.cloudflareclient.com"),
     ("104.18.6.137", "crypto.cloudflare.com"),
+    ("104.16.132.229", "cloudflare.com"),
 ];
 
 pub const FALLBACK_DOH_ENDPOINTS: &[(&str, &str, &str)] = &[
@@ -279,46 +281,62 @@ async fn probe_tls_retry_on_port(
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     tokio::time::timeout(timeout, async {
-        let mut builder =
-            SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
-        fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
-        // RFC 9849 section 6.1.6 requires authenticating the client-facing server before trusting retry_configs.
-        load_os_roots(&mut builder)?;
-        builder.set_verify(SslVerifyMode::PEER);
-        let mut config = builder
-            .build()
-            .configure()
-            .map_err(|e| AetherError::Tls(e.to_string()))?;
-        config.set_verify_hostname(true);
-        fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
-        config
-            .set_ech_config_list(seed)
-            .map_err(|e| AetherError::Tls(e.to_string()))?;
+        let mut last_err = AetherError::Ech(format!("retry bootstrap via {address} failed"));
+        for frag in [
+            FragmentConfig::tcp_header_only(1),
+            FragmentConfig::tls_record_byte1(),
+        ] {
+            let mut builder = SslConnector::builder(SslMethod::tls())
+                .map_err(|e| AetherError::Tls(e.to_string()))?;
+            fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
+            // RFC 9849 section 6.1.6 requires authenticating the client-facing server before trusting retry_configs.
+            load_os_roots(&mut builder)?;
+            builder.set_verify(SslVerifyMode::PEER);
+            let mut config = builder
+                .build()
+                .configure()
+                .map_err(|e| AetherError::Tls(e.to_string()))?;
+            config.set_verify_hostname(true);
+            fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
+            config
+                .set_ech_config_list(seed)
+                .map_err(|e| AetherError::Tls(e.to_string()))?;
 
-        let tcp = dial_bootstrap(address, port).await?;
-        let _ = tcp.set_nodelay(true);
-        let stream = FragmentingStream::new(tcp, FragmentConfig::disabled()).with_ech_record_split(true);
-        match tokio_boring::connect(config, inner_host, stream).await {
-            Ok(_) => Err(AetherError::Ech(
-                "unexpectedly accepted dummy seed ECH config".into(),
-            )),
-            Err(e) => {
-                let message = e.to_string();
-                if message.contains("ECH_REJECTED") {
-                    if let Some(retry) = e
-                        .ssl()
-                        .and_then(|ssl| ssl.get_ech_retry_configs())
-                        .filter(|configs| !configs.is_empty())
-                        .and_then(crate::tls::usable_retry)
-                    {
-                        return Ok(retry);
-                    }
+            let tcp = dial_bootstrap(address, port).await?;
+            let _ = tcp.set_nodelay(true);
+            let stream = FragmentingStream::new(tcp, frag);
+            match tokio_boring::connect(config, inner_host, stream).await {
+                Ok(_) => {
+                    return Err(AetherError::Ech(
+                        "unexpectedly accepted dummy seed ECH config".into(),
+                    ));
                 }
-                Err(AetherError::Ech(format!(
-                    "retry bootstrap via {address} failed: {message}"
-                )))
+                Err(e) => {
+                    let message = e.to_string();
+                    if message.contains("ECH_REJECTED") {
+                        if let Some(retry) = e
+                            .ssl()
+                            .and_then(|ssl| ssl.get_ech_retry_configs())
+                            .filter(|configs| !configs.is_empty())
+                            .and_then(crate::tls::usable_retry)
+                        {
+                            return Ok(retry);
+                        }
+                        return Err(AetherError::Ech(format!(
+                            "retry bootstrap via {address} rejected without usable retry_configs"
+                        )));
+                    }
+                    let err = AetherError::Ech(format!(
+                        "retry bootstrap via {address} failed: {message}"
+                    ));
+                    if !crate::fragment::is_dpi_handshake_error(&message) {
+                        return Err(err);
+                    }
+                    last_err = err;
+                }
             }
         }
+        Err(last_err)
     })
     .await
     .map_err(|_| AetherError::Ech(format!("retry bootstrap via {address} timed out")))?

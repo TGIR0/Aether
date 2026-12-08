@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::error::{AetherError, Result};
-use crate::fragment::{FragmentConfig, FragmentingStream};
+use crate::fragment::{FragmentConfig, TcpFragmentStream};
 use crate::tls::{Fingerprint, ALPN_H2_HTTP1};
 
 /// The most of an answer that is read.
@@ -101,18 +101,33 @@ pub(crate) async fn send_record_split(
     fingerprint: &Fingerprint,
     timeout: Duration,
 ) -> Result<Response> {
-    tokio::time::timeout(
-        timeout,
-        exchange(request, fingerprint, None, FragmentConfig::disabled(), true),
+    let deadline = tokio::time::Instant::now() + timeout;
+    let first_budget = timeout.min(Duration::from_secs(4));
+    match send_fragmented(
+        request,
+        fingerprint,
+        None,
+        first_budget,
+        FragmentConfig::tcp_header_only(1),
     )
     .await
-    .map_err(|_| {
-        AetherError::Api(format!(
-            "{} did not answer within {}s",
-            authority(request.host, request.port),
-            timeout.as_secs()
-        ))
-    })?
+    {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining < Duration::from_millis(300) {
+                return Err(first_err);
+            }
+            send_fragmented(
+                request,
+                fingerprint,
+                None,
+                remaining,
+                FragmentConfig::tls_record_byte1(),
+            )
+            .await
+        }
+    }
 }
 
 async fn exchange(
@@ -120,11 +135,14 @@ async fn exchange(
     fingerprint: &Fingerprint,
     mut ech: Option<&mut Vec<u8>>,
     fragment: FragmentConfig,
-    mut force_record_split: bool,
+    force_record_split: bool,
 ) -> Result<Response> {
     let (address, port) = request.address.unwrap_or((request.host, request.port));
     let mut retried = false;
-    let mut retried_split = false;
+    // Auto-split stages when ECH is used without explicit fragmentation:
+    // 0 = configured/plain, 1 = TCP byte-1 split, 2 = TLS-record byte-1 fallback.
+    let mut split_stage: u8 = if force_record_split { 2 } else { 0 };
+    let allow_oob = crate::upstream::configured().is_none() && !crate::ech::is_loopback_host(address);
     let tls = loop {
         let mut config = configuration(fingerprint)?;
         if let Some(list) = ech.as_deref() {
@@ -136,11 +154,15 @@ async fn exchange(
         }
         let tcp = dial(address, port).await?;
         let _ = tcp.set_nodelay(true);
-        let use_ech_split = force_record_split || (ech.is_some() && fragment.enabled);
-        let stream = FragmentingStream::new(tcp, fragment).with_ech_record_split(use_ech_split);
+        let active_fragment = match split_stage {
+            1 => FragmentConfig::tcp_header_only(1),
+            2 => FragmentConfig::tls_record_byte1(),
+            _ => fragment,
+        };
+        let stream = TcpFragmentStream::new(tcp, active_fragment, allow_oob);
         let can_auto_split = ech.is_some()
-            && !use_ech_split
-            && !retried_split
+            && !fragment.enabled
+            && split_stage < 2
             && !crate::ech::is_loopback_host(address);
         let connect_fut =
             tokio_boring::connect(config, request.sni.unwrap_or(request.host), stream);
@@ -148,12 +170,11 @@ async fn exchange(
             match tokio::time::timeout(Duration::from_millis(2500), connect_fut).await {
                 Ok(res) => res,
                 Err(_) => {
+                    split_stage += 1;
                     log::debug!(
-                        "[https] ECH handshake with {} timed out; retrying with byte-1 record split",
+                        "[https] ECH handshake with {} timed out; escalating to split stage {split_stage}",
                         authority(address, port)
                     );
-                    force_record_split = true;
-                    retried_split = true;
                     continue;
                 }
             }
@@ -164,13 +185,12 @@ async fn exchange(
             Ok(tls) => break tls,
             Err(e) => {
                 let message = e.to_string();
-                if can_auto_split && !message.contains("ECH_REJECTED") {
+                if can_auto_split && crate::fragment::is_dpi_handshake_error(&message) {
+                    split_stage += 1;
                     log::debug!(
-                        "[https] ECH handshake with {} failed ({message}); retrying with byte-1 record split",
+                        "[https] ECH handshake with {} failed ({message}); escalating to split stage {split_stage}",
                         authority(address, port)
                     );
-                    force_record_split = true;
-                    retried_split = true;
                     continue;
                 }
                 // BoringSSL reports a key the server turned down as ECH_REJECTED, and only then
@@ -730,6 +750,7 @@ mod tests {
             delay_min_ms: 50,
             delay_max_ms: 50,
             sni_split: false,
+            header_split: 0,
         };
         for pieces in [Some(fragment), None] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1327,15 +1348,7 @@ mod tests {
             headers: &headers,
             body: None,
         };
-        let frag = FragmentConfig {
-            enabled: true,
-            mode: crate::fragment::FragmentMode::Tcp,
-            size_min: 16,
-            size_max: 24,
-            delay_min_ms: 0,
-            delay_max_ms: 0,
-            sni_split: false,
-        };
+        let frag = FragmentConfig::tls_record_byte1();
         let _ = send_fragmented(
             &request,
             &Fingerprint::default(),
