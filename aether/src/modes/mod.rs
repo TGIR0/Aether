@@ -88,6 +88,7 @@ fn tunnel_mtu(asked: Option<usize>, h2: bool) -> usize {
 pub(crate) struct Listeners {
     pub(crate) socks: tokio::net::TcpListener,
     http: Option<tokio::net::TcpListener>,
+    dns: Option<crate::local_dns::BoundDnsListener>,
     broken: tokio::sync::mpsc::UnboundedSender<AetherError>,
 }
 
@@ -112,6 +113,7 @@ impl Listeners {
         Ok(Self {
             socks,
             http,
+            dns: crate::local_dns::BoundDnsListener::bind_from_env().await?,
             broken,
         })
     }
@@ -127,9 +129,16 @@ impl Listeners {
                 None => std::future::pending().await,
             }
         };
+        let dns = async {
+            match &self.dns {
+                Some(listener) => crate::local_dns::serve(listener, stack.clone()).await,
+                None => std::future::pending().await,
+            }
+        };
         let (what, stopped) = tokio::select! {
             stopped = socks::serve(&self.socks, stack.clone()) => ("socks5 server", stopped),
             stopped = http => ("http proxy", stopped),
+            stopped = dns => ("local dns server", stopped),
         };
         let _ = self
             .broken
@@ -355,6 +364,7 @@ mod tests {
                     .await
                     .unwrap(),
             ),
+            dns: None,
             broken,
         };
         let socks_at = listeners.socks.local_addr().unwrap();
@@ -390,6 +400,7 @@ mod tests {
                     .await
                     .unwrap(),
             ),
+            dns: None,
             broken,
         };
         let socks_at = listeners.socks.local_addr().unwrap();
