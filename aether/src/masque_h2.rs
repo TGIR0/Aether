@@ -105,6 +105,7 @@ pub struct H2TunnelConfig {
     /// The ECHConfigList the handshake offers: the session's, see `tls::session_ech`, or
     /// none, as on the inner hop of masque-in-masque, which rides inside the outer one.
     pub ech_config_list: Option<Vec<u8>>,
+    pub fragment: bool,
 }
 
 fn log_or_debug(quiet: bool, msg: String) {
@@ -276,7 +277,7 @@ async fn connect_tls(
         }
         let tcp = dial(cfg.peer).await?;
         let _ = tcp.set_nodelay(true);
-        let stream = FragmentingStream::new(tcp, fragment);
+        let stream = FragmentingStream::new(tcp, fragment).with_ech_record_split(ech.is_some());
         match tokio_boring::connect(tls_config, &cfg.sni, stream).await {
             Ok(tls) => {
                 if ech.is_some() {
@@ -342,7 +343,12 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
     let data_check = masque::data_check_enabled();
 
     let attempt = async {
-        let tls = connect_tls(cfg, FragmentConfig::from_env()).await?;
+        let frag_cfg = if cfg.fragment {
+            FragmentConfig::from_env()
+        } else {
+            FragmentConfig::disabled()
+        };
+        let tls = connect_tls(cfg, frag_cfg).await?;
         let buffered = BufWriter::with_capacity(H2_PROBE_WRITE_BUF_BYTES, tls);
         let (h2, connection) = h2_probe_builder()
             .handshake(buffered)
@@ -510,7 +516,11 @@ pub async fn run(
 
     log_or_debug(quiet, format!("[h2] connecting tcp to {}", cfg.peer));
 
-    let frag_cfg = FragmentConfig::from_env();
+    let frag_cfg = if cfg.fragment {
+        FragmentConfig::from_env()
+    } else {
+        FragmentConfig::disabled()
+    };
     if frag_cfg.enabled {
         log_or_debug(
             quiet,
