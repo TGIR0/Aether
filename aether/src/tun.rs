@@ -144,9 +144,9 @@ impl TunConfig {
         }
         #[cfg(windows)]
         if let Some(ref dll) = self.wintun_dll {
-            if !std::path::Path::new(dll).is_absolute() {
+            if !is_local_drive_abs_path(dll) {
                 return Err(AetherError::Other(format!(
-                    "refusing relative --wintun-dll path '{dll}'; pass an absolute path to prevent DLL search hijacking"
+                    "refusing non-local or relative --wintun-dll path '{dll}'; pass a local absolute drive path to prevent DLL/UNC hijacking"
                 )));
             }
         }
@@ -163,6 +163,24 @@ impl TunConfig {
             .and_then(|raw| raw.parse::<Ipv6Net>().ok())
             .map(|net| net.addr())
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_local_drive_abs_path(raw: &str) -> bool {
+    use std::path::{Component, Path, Prefix};
+
+    if raw.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return false;
+    }
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
 }
 
 pub fn validate_tun_name(name: &str) -> Result<()> {
@@ -1134,8 +1152,24 @@ impl Drop for UnixDriver {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_unix_system_bin(prog: &str) -> std::path::PathBuf {
+    use std::path::Path;
+
+    if !prog.contains('/') {
+        for dir in ["/sbin", "/usr/sbin", "/bin", "/usr/bin"] {
+            let candidate = Path::new(dir).join(prog);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from(prog)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_cmd(prog: &str, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new(prog)
+    let bin = resolve_unix_system_bin(prog);
+    let out = std::process::Command::new(&bin)
         .args(args)
         .output()
         .map_err(AetherError::Io)?;
@@ -1817,11 +1851,11 @@ pub mod wintun {
             let (dll_path, flags): (PathBuf, u32) = match path {
                 Some(raw) => {
                     let candidate = Path::new(raw);
-                    if !candidate.is_absolute() {
+                    if !super::is_local_drive_abs_path(raw) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             format!(
-                                "refusing relative WinTun path '{raw}'; pass an absolute path to prevent DLL search hijacking"
+                                "refusing non-local or relative WinTun path '{raw}'; pass a local absolute drive path to prevent DLL/UNC hijacking"
                             ),
                         ));
                     }
@@ -2027,10 +2061,16 @@ pub mod wintun {
                         let mut size: u32 = 0;
                         let ptr = unsafe { (r_lib.receive_packet)(session, &mut size) };
                         if !ptr.is_null() {
-                            let slice = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
-                            let pkt = slice.to_vec();
+                            let pkt = if size > 0 && (size as usize) <= super::MAX_IP_PACKET {
+                                let slice = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
+                                Some(slice.to_vec())
+                            } else {
+                                None
+                            };
                             unsafe { (r_lib.release_receive_packet)(session, ptr) };
-                            let _ = from_os_tx.try_send(pkt);
+                            if let Some(pkt) = pkt {
+                                let _ = from_os_tx.try_send(pkt);
+                            }
                             continue;
                         }
                         let err = unsafe { GetLastError() };
@@ -2091,11 +2131,49 @@ struct WindowsRouteBackend {
 }
 
 #[cfg(windows)]
+fn windows_netsh_path() -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = if (len as usize) > buf.len() {
+        buf.resize(len as usize, 0);
+        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 || (n as usize) > buf.len() {
+            return Err(std::io::Error::last_os_error());
+        }
+        n as usize
+    } else {
+        len as usize
+    };
+    let sys_dir = OsString::from_wide(&buf[..len]);
+    let netsh_exe = std::path::PathBuf::from(sys_dir).join("netsh.exe");
+    if !netsh_exe.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("system netsh not found at {}", netsh_exe.display()),
+        ));
+    }
+    Ok(netsh_exe)
+}
+
+#[cfg(windows)]
 fn netsh(args: &[&str]) -> Result<String> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("netsh")
+    // Resolve System32\netsh.exe directly so elevated --tun cannot be CWD-hijacked.
+    let exe = windows_netsh_path().map_err(AetherError::Io)?;
+    let out = std::process::Command::new(&exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -3146,11 +3224,43 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn wintun_rejects_relative_dll_path() {
-        let err = wintun::WintunLib::load(Some("wintun.dll"))
-            .err()
-            .expect("relative dll path must fail");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    fn wintun_rejects_relative_unc_and_device_dll_paths() {
+        for bad in [
+            "wintun.dll",
+            "..\\wintun.dll",
+            "C:wintun.dll",
+            "\\\\attacker\\share\\wintun.dll",
+            "//attacker/share/wintun.dll",
+            "\\\\?\\UNC\\attacker\\share\\wintun.dll",
+            "\\\\.\\PhysicalDrive0",
+            "C:\\bad\0wintun.dll",
+        ] {
+            let err = wintun::WintunLib::load(Some(bad))
+                .err()
+                .expect("non-local dll path must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "path={bad:?}");
+
+            let cfg = TunConfig {
+                enabled: true,
+                wintun_dll: Some(bad.to_string()),
+                ..TunConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "validate must reject {bad:?}");
+        }
+        assert!(is_local_drive_abs_path("C:\\Program Files\\Aether\\wintun.dll"));
+        assert!(is_local_drive_abs_path("\\\\?\\C:\\Aether\\wintun.dll"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_netsh_resolves_absolute_system32_binary() {
+        let path = windows_netsh_path().expect("resolve System32\\netsh.exe");
+        assert!(is_local_drive_abs_path(&path.to_string_lossy()));
+        assert!(path.is_file());
+        assert!(path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("netsh.exe")));
     }
 
     #[cfg(windows)]
