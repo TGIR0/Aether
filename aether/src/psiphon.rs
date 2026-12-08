@@ -129,9 +129,7 @@ fn search_dirs() -> Vec<PathBuf> {
         }
     }
 
-    dirs.push(PathBuf::from("."));
-    dirs.push(PathBuf::from("pt"));
-
+    // Never search untrusted relative CWD directories before PATH.
     if let Ok(path) = crate::settings::var("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
@@ -620,32 +618,46 @@ fn build_config(
         }
     }
 
-    map.insert(
-        "DataRootDirectory".into(),
+    // Strip case-insensitive duplicates before writing Aether-managed keys because Go's
+    // encoding/json unmarshals struct fields case-insensitively in key order.
+    let set_managed = |map: &mut serde_json::Map<String, serde_json::Value>,
+                       key: &str,
+                       val: serde_json::Value| {
+        map.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        map.insert(key.into(), val);
+    };
+
+    set_managed(
+        &mut map,
+        "DataRootDirectory",
         serde_json::Value::from(state.to_string_lossy().to_string()),
     );
-    map.insert(
-        "LocalSocksProxyPort".into(),
+    set_managed(
+        &mut map,
+        "LocalSocksProxyPort",
         serde_json::Value::from(socks.port()),
     );
-    map.insert(
-        "EmitDiagnosticNotices".into(),
+    set_managed(
+        &mut map,
+        "EmitDiagnosticNotices",
         serde_json::Value::from(true),
     );
-    map.insert(
-        "EmitDiagnosticNetworkParameters".into(),
+    set_managed(
+        &mut map,
+        "EmitDiagnosticNetworkParameters",
         serde_json::Value::from(true),
     );
-    map.insert("EmitServerAlerts".into(), serde_json::Value::from(true));
-    map.insert(
-        "EmitBytesTransferred".into(),
+    set_managed(&mut map, "EmitServerAlerts", serde_json::Value::from(true));
+    set_managed(
+        &mut map,
+        "EmitBytesTransferred",
         serde_json::Value::from(false),
     );
 
     match placement {
         Placement::Dialled => {
             if let Some(name) = listen_interface(socks) {
-                map.insert("ListenInterface".into(), serde_json::Value::from(name));
+                set_managed(&mut map, "ListenInterface", serde_json::Value::from(name));
             }
         }
         // Not even one that a config of the user's own names, written in any case: Psiphon reads
@@ -669,18 +681,21 @@ fn build_config(
 
     match http {
         Some(address) => {
-            map.insert(
-                "LocalHttpProxyPort".into(),
+            set_managed(
+                &mut map,
+                "LocalHttpProxyPort",
                 serde_json::Value::from(address.port()),
             );
-            map.insert(
-                "DisableLocalHTTPProxy".into(),
+            set_managed(
+                &mut map,
+                "DisableLocalHTTPProxy",
                 serde_json::Value::from(false),
             );
         }
         None => {
-            map.insert(
-                "DisableLocalHTTPProxy".into(),
+            set_managed(
+                &mut map,
+                "DisableLocalHTTPProxy",
                 serde_json::Value::from(true),
             );
         }
@@ -688,12 +703,12 @@ fn build_config(
 
     if let Some(code) = region() {
         log::info!("[*] psiphon is asked to leave from {code}");
-        map.insert("EgressRegion".into(), serde_json::Value::from(code));
+        set_managed(&mut map, "EgressRegion", serde_json::Value::from(code));
     }
 
     let through_proxy = upstream.is_some();
     if let Some(url) = upstream {
-        map.insert("UpstreamProxyURL".into(), serde_json::Value::from(url));
+        set_managed(&mut map, "UpstreamProxyURL", serde_json::Value::from(url));
     }
 
     log::info!(
@@ -1769,6 +1784,45 @@ mod tests {
         crate::settings::remove("AETHER_PSIPHON_CONFIG");
         let _ = std::fs::remove_file(&path);
 
+        clear();
+    }
+
+    #[test]
+    fn search_dirs_excludes_relative_cwd_and_config_strips_case_shadowed_keys() {
+        let _held = hold();
+        clear();
+
+        let dirs = search_dirs();
+        assert!(!dirs.contains(&PathBuf::from(".")), "{dirs:?}");
+        assert!(!dirs.contains(&PathBuf::from("pt")), "{dirs:?}");
+
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("aether-psi-shadow-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"upstreamProxyURL": "", "localSocksProxyPort": 9999, "disableLocalHTTPProxy": false}"#,
+        )
+        .expect("write");
+        crate::settings::set("AETHER_PSIPHON_CONFIG", path.to_string_lossy());
+
+        let text = build_config(
+            &dir,
+            BEHIND_HELD,
+            None,
+            Some("socks5://127.0.0.1:1819".to_string()),
+            Placement::BehindHeld,
+        )
+        .expect("a config");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+        let obj = parsed.as_object().expect("an object");
+        assert_eq!(obj.get("UpstreamProxyURL").and_then(|v| v.as_str()), Some("socks5://127.0.0.1:1819"));
+        assert!(!obj.contains_key("upstreamProxyURL"), "case-shadowed key leaked: {parsed}");
+        assert!(!obj.contains_key("localSocksProxyPort"), "case-shadowed port leaked: {parsed}");
+        assert!(!obj.contains_key("disableLocalHTTPProxy"), "case-shadowed http flag leaked: {parsed}");
+        assert_eq!(obj.get("DisableLocalHTTPProxy").and_then(|v| v.as_bool()), Some(true));
+
+        crate::settings::remove("AETHER_PSIPHON_CONFIG");
+        let _ = std::fs::remove_file(&path);
         clear();
     }
 

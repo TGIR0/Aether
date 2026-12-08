@@ -322,8 +322,18 @@ fn ask(path: &Path) -> Option<Vec<String>> {
 
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let state = std::env::temp_dir().join(format!("aether-pt-probe-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&state).ok()?;
+    let state = std::env::temp_dir().join(format!(
+        "aether-pt-probe-{}-{seq}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    // Atomic mkdir prevents following an attacker-precreated directory or symlink in /tmp.
+    std::fs::create_dir(&state).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700));
+    }
     let _cleanup = TempDirGuard(state.clone());
 
     let mut child = Command::new(path)
@@ -565,20 +575,8 @@ fn write_cache(state: &Path, cached: &Cached) {
     let Ok(body) = serde_json::to_string_pretty(cached) else {
         return;
     };
-
     let path = state.join(CACHE_FILE);
-    let temporary = state.join(format!("{CACHE_FILE}.new"));
-    if std::fs::create_dir_all(state).is_err() || std::fs::write(&temporary, body).is_err() {
-        return;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
-    }
-
-    let _ = std::fs::rename(&temporary, &path);
+    let _ = crate::config::write_private_file(&path, &body);
 }
 
 fn dedup(lines: Vec<String>) -> Vec<String> {
