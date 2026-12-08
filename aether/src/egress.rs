@@ -511,10 +511,9 @@ pub(crate) fn enable_tcp_keepalive(socket: SockRef<'_>) -> io::Result<()> {
 fn tune_tcp_socket(socket: &TcpSocket) {
     let sock_ref = SockRef::from(socket);
     let _ = sock_ref.set_tcp_nodelay(true);
-    let _ = enable_tcp_keepalive(sock_ref);
-
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let _ = sock_ref.set_tcp_notsent_lowat(TCP_NOTSENT_LOWAT_BYTES);
+    let _ = enable_tcp_keepalive(sock_ref);
 }
 
 /// Suppresses WSAECONNRESET on Windows UDP sockets when a prior send elicits ICMP port unreachable.
