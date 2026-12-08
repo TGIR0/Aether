@@ -213,7 +213,10 @@ fn verified_scan_selected(settings: &Option<(String, prober::IpScan)>) -> bool {
         Some((mode, _)) => mode.clone(),
         None => crate::settings::var("AETHER_SCAN").unwrap_or_default(),
     };
-    prober::ScanMode::parse(&named) == prober::ScanMode::Verified
+    matches!(
+        prober::ScanMode::parse(&named),
+        prober::ScanMode::Verified | prober::ScanMode::Stealth
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
