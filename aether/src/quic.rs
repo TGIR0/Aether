@@ -35,6 +35,11 @@ const MAX_OUTBOUND_BATCH: usize = 64;
 const MAX_PENDING_OUTBOUND: usize = 256;
 const MAX_PENDING_INBOUND: usize = 512;
 const BACKPRESSURE_WAKE: Duration = Duration::from_millis(2);
+const PACING_COALESCE: Duration = Duration::from_millis(1);
+const MAX_PACING_WAIT: Duration = Duration::from_millis(5);
+const MAX_GSO_SEGMENTS: usize = 32;
+const MAX_GSO_BYTES: usize = 63 * 1024;
+const PTB_RATE_LIMIT: Duration = Duration::from_millis(50);
 const MIGRATE_DRAIN_WINDOW: Duration = Duration::from_millis(1500);
 const MAX_DRAINING_SOCKETS: usize = 4;
 const MIN_MIGRATE_SECS: u64 = 5;
@@ -278,6 +283,579 @@ impl Internals {
 }
 
 type NetPacket = (u64, SocketAddr, SocketAddr, Vec<u8>);
+type NetBatch = Vec<NetPacket>;
+
+/// Raises Windows timer resolution to 1ms for the lifetime of an active QUIC session so BBR2
+/// `send_info.at` pacing sleeps do not quantize to 15.6ms OS scheduler ticks.
+struct WinTimerGuard;
+
+impl WinTimerGuard {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeBeginPeriod(u_period: u32) -> u32;
+            }
+            unsafe {
+                timeBeginPeriod(1);
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for WinTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+mod udp_offload {
+    use std::io;
+
+    pub fn is_gso_unsupported(err: &io::Error) -> bool {
+        if err.kind() == io::ErrorKind::Unsupported {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            matches!(err.raw_os_error(), Some(10022 | 10042 | 10045))
+        }
+        #[cfg(unix)]
+        {
+            matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EIO)
+            )
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    mod platform {
+        use std::ffi::c_void;
+        use std::io;
+        use std::mem::{align_of, size_of};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::os::windows::io::AsRawSocket;
+        use std::sync::OnceLock;
+        use tokio::io::Interest;
+        use tokio::net::UdpSocket;
+
+        const IPPROTO_UDP: i32 = 17;
+        const UDP_SEND_MSG_SIZE: i32 = 2;
+        const UDP_RECV_MAX_COALESCED_SIZE: i32 = 3;
+        const UDP_COALESCED_INFO: i32 = 3;
+        const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Guid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+
+        const WSAID_WSARECVMSG: Guid = Guid {
+            data1: 0xf689_d7c8,
+            data2: 0x6f1f,
+            data3: 0x436b,
+            data4: [0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22],
+        };
+
+        const WSAID_WSASENDMSG: Guid = Guid {
+            data1: 0xa441_e712,
+            data2: 0x754f,
+            data3: 0x43ca,
+            data4: [0x84, 0xa7, 0x0d, 0xee, 0x44, 0xcf, 0x60, 0x6d],
+        };
+
+        #[repr(C)]
+        struct WsaBuf {
+            len: u32,
+            buf: *mut u8,
+        }
+
+        #[repr(C)]
+        struct WsaMsg {
+            name: *mut u8,
+            namelen: i32,
+            lp_buffers: *mut WsaBuf,
+            dw_buffer_count: u32,
+            control: WsaBuf,
+            dw_flags: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct WsaCmsgHdr {
+            cmsg_len: usize,
+            cmsg_level: i32,
+            cmsg_type: i32,
+        }
+
+        type WsaRecvMsgFn = unsafe extern "system" fn(
+            usize,
+            *mut WsaMsg,
+            *mut u32,
+            *mut c_void,
+            *mut c_void,
+        ) -> i32;
+
+        type WsaSendMsgFn = unsafe extern "system" fn(
+            usize,
+            *mut WsaMsg,
+            u32,
+            *mut u32,
+            *mut c_void,
+            *mut c_void,
+        ) -> i32;
+
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn WSAIoctl(
+                s: usize,
+                dw_io_control_code: u32,
+                lpv_in_buffer: *const c_void,
+                cb_in_buffer: u32,
+                lpv_out_buffer: *mut c_void,
+                cb_out_buffer: u32,
+                lpcb_bytes_returned: *mut u32,
+                lp_overlapped: *mut c_void,
+                lp_completion_routine: *mut c_void,
+            ) -> i32;
+            fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32)
+                -> i32;
+            fn WSAGetLastError() -> i32;
+        }
+
+        #[inline]
+        const fn align_up(n: usize, align: usize) -> usize {
+            (n + align - 1) & !(align - 1)
+        }
+
+        fn resolve_ext(sock: usize, guid: &Guid) -> Option<usize> {
+            let mut ptr: usize = 0;
+            let mut returned: u32 = 0;
+            let rc = unsafe {
+                WSAIoctl(
+                    sock,
+                    SIO_GET_EXTENSION_FUNCTION_POINTER,
+                    (guid as *const Guid).cast(),
+                    size_of::<Guid>() as u32,
+                    (&mut ptr as *mut usize).cast(),
+                    size_of::<usize>() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            (rc == 0 && ptr != 0).then_some(ptr)
+        }
+
+        fn wsarecvmsg_fn(sock: usize) -> Option<WsaRecvMsgFn> {
+            static FN: OnceLock<Option<usize>> = OnceLock::new();
+            let addr = (*FN.get_or_init(|| resolve_ext(sock, &WSAID_WSARECVMSG)))?;
+            Some(unsafe { std::mem::transmute::<usize, WsaRecvMsgFn>(addr) })
+        }
+
+        fn wsasendmsg_fn(sock: usize) -> Option<WsaSendMsgFn> {
+            static FN: OnceLock<Option<usize>> = OnceLock::new();
+            let addr = (*FN.get_or_init(|| resolve_ext(sock, &WSAID_WSASENDMSG)))?;
+            Some(unsafe { std::mem::transmute::<usize, WsaSendMsgFn>(addr) })
+        }
+
+        fn last_wsa_err() -> io::Error {
+            let code = unsafe { WSAGetLastError() };
+            if code == 10035 {
+                io::Error::from(io::ErrorKind::WouldBlock)
+            } else {
+                io::Error::from_raw_os_error(code)
+            }
+        }
+
+        pub fn enable_udp_gro(sock: &UdpSocket) -> bool {
+            let raw = sock.as_raw_socket() as usize;
+            if wsarecvmsg_fn(raw).is_none() {
+                return false;
+            }
+            let max_coalesced: u32 = 65_535;
+            let rc = unsafe {
+                setsockopt(
+                    raw,
+                    IPPROTO_UDP,
+                    UDP_RECV_MAX_COALESCED_SIZE,
+                    (&max_coalesced as *const u32).cast(),
+                    size_of::<u32>() as i32,
+                )
+            };
+            rc == 0
+        }
+
+        pub fn try_recv_gro(
+            sock: &UdpSocket,
+            buf: &mut [u8],
+            out: &mut Vec<(SocketAddr, Vec<u8>)>,
+        ) -> io::Result<()> {
+            let raw = sock.as_raw_socket() as usize;
+            let Some(recvmsg) = wsarecvmsg_fn(raw) else {
+                return Err(io::Error::from(io::ErrorKind::Unsupported));
+            };
+            let hdr_aligned = align_up(size_of::<WsaCmsgHdr>(), align_of::<usize>());
+            let (n, from, seg_size) = sock.try_io(Interest::READABLE, || {
+                let mut data_buf = WsaBuf {
+                    len: buf.len().min(u32::MAX as usize) as u32,
+                    buf: buf.as_mut_ptr(),
+                };
+                let mut ctrl_storage = [0usize; 16];
+                let ((bytes_recvd, seg_size), saddr) =
+                    unsafe {
+                        socket2::SockAddr::try_init(|storage, len_ptr| {
+                            let mut msg = WsaMsg {
+                                name: storage.cast(),
+                                namelen: *len_ptr,
+                                lp_buffers: &mut data_buf,
+                                dw_buffer_count: 1,
+                                control: WsaBuf {
+                                    len: size_of::<[usize; 16]>() as u32,
+                                    buf: ctrl_storage.as_mut_ptr().cast(),
+                                },
+                                dw_flags: 0,
+                            };
+                            let mut bytes_recvd: u32 = 0;
+                            let rc = recvmsg(
+                                raw,
+                                &mut msg,
+                                &mut bytes_recvd,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                            );
+                            if rc != 0 {
+                                return Err(last_wsa_err());
+                            }
+                            *len_ptr = msg.namelen;
+                            let ctrl_len =
+                                (msg.control.len as usize).min(size_of::<[usize; 16]>());
+                            let ctrl_bytes = std::slice::from_raw_parts(
+                                ctrl_storage.as_ptr().cast::<u8>(),
+                                ctrl_len,
+                            );
+                            let mut seg_size = 0usize;
+                            let mut off = 0usize;
+                            while off + size_of::<WsaCmsgHdr>() <= ctrl_bytes.len() {
+                                let hdr = std::ptr::read_unaligned(
+                                    ctrl_bytes.as_ptr().add(off).cast::<WsaCmsgHdr>(),
+                                );
+                                if hdr.cmsg_len < size_of::<WsaCmsgHdr>()
+                                    || off + hdr.cmsg_len > ctrl_bytes.len()
+                                {
+                                    break;
+                                }
+                                if hdr.cmsg_level == IPPROTO_UDP
+                                    && hdr.cmsg_type == UDP_COALESCED_INFO
+                                    && hdr.cmsg_len >= hdr_aligned + 4
+                                {
+                                    let d = &ctrl_bytes[off + hdr_aligned..off + hdr_aligned + 4];
+                                    seg_size = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]) as usize;
+                                    break;
+                                }
+                                let step = align_up(hdr.cmsg_len, align_of::<usize>());
+                                if step == 0 {
+                                    break;
+                                }
+                                off = off.saturating_add(step);
+                            }
+                            Ok((bytes_recvd as usize, seg_size))
+                        })?
+                    };
+                let from = saddr
+                    .as_socket()
+                    .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+                Ok((bytes_recvd, from, seg_size))
+            })?;
+
+            if n == 0 {
+                return Ok(());
+            }
+            if seg_size > 0 && seg_size < n {
+                for chunk in buf[..n].chunks(seg_size) {
+                    out.push((from, chunk.to_vec()));
+                }
+            } else {
+                out.push((from, buf[..n].to_vec()));
+            }
+            Ok(())
+        }
+
+        pub async fn send_gso(
+            sock: &UdpSocket,
+            buf: &[u8],
+            seg_size: usize,
+            to: SocketAddr,
+        ) -> io::Result<()> {
+            let raw = sock.as_raw_socket() as usize;
+            let Some(sendmsg) = wsasendmsg_fn(raw) else {
+                return Err(io::Error::from(io::ErrorKind::Unsupported));
+            };
+            let hdr_aligned = align_up(size_of::<WsaCmsgHdr>(), align_of::<usize>());
+            let cmsg_len = hdr_aligned + size_of::<u32>();
+            let cmsg_space = hdr_aligned + align_up(size_of::<u32>(), align_of::<usize>());
+            let mut ctrl_storage = [0usize; 8];
+            let hdr = WsaCmsgHdr {
+                cmsg_len,
+                cmsg_level: IPPROTO_UDP,
+                cmsg_type: UDP_SEND_MSG_SIZE,
+            };
+            unsafe {
+                let base = ctrl_storage.as_mut_ptr().cast::<u8>();
+                std::ptr::write(base.cast::<WsaCmsgHdr>(), hdr);
+                let val = (seg_size as u32).to_ne_bytes();
+                std::ptr::copy_nonoverlapping(val.as_ptr(), base.add(hdr_aligned), 4);
+            }
+            let connected = sock.peer_addr().is_ok();
+            let saddr = (!connected).then(|| socket2::SockAddr::from(to));
+
+            loop {
+                sock.writable().await?;
+                match sock.try_io(Interest::WRITABLE, || {
+                    let mut data_buf = WsaBuf {
+                        len: buf.len().min(u32::MAX as usize) as u32,
+                        buf: buf.as_ptr() as *mut u8,
+                    };
+                    let (name, namelen) = match saddr.as_ref() {
+                        Some(sa) => (sa.as_ptr() as *mut u8, sa.len()),
+                        None => (std::ptr::null_mut(), 0),
+                    };
+                    let mut msg = WsaMsg {
+                        name,
+                        namelen,
+                        lp_buffers: &mut data_buf,
+                        dw_buffer_count: 1,
+                        control: WsaBuf {
+                            len: cmsg_space as u32,
+                            buf: ctrl_storage.as_ptr() as *mut u8,
+                        },
+                        dw_flags: 0,
+                    };
+                    let mut sent: u32 = 0;
+                    let rc = unsafe {
+                        sendmsg(
+                            raw,
+                            &mut msg,
+                            0,
+                            &mut sent,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rc != 0 {
+                        Err(last_wsa_err())
+                    } else {
+                        Ok(())
+                    }
+                }) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod platform {
+        use std::io;
+        use std::mem::{size_of, zeroed};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::os::unix::io::AsRawFd;
+        use tokio::io::Interest;
+        use tokio::net::UdpSocket;
+
+        const UDP_SEGMENT: libc::c_int = 103;
+        const UDP_GRO: libc::c_int = 104;
+
+        pub fn enable_udp_gro(sock: &UdpSocket) -> bool {
+            let enable: libc::c_int = 1;
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_UDP,
+                    UDP_GRO,
+                    (&enable as *const libc::c_int).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            rc == 0
+        }
+
+        pub fn try_recv_gro(
+            sock: &UdpSocket,
+            buf: &mut [u8],
+            out: &mut Vec<(SocketAddr, Vec<u8>)>,
+        ) -> io::Result<()> {
+            let fd = sock.as_raw_fd();
+            let (n, from, seg_size) = sock.try_io(Interest::READABLE, || {
+                let mut iov = libc::iovec {
+                    iov_base: buf.as_mut_ptr().cast(),
+                    iov_len: buf.len(),
+                };
+                let mut cbuf = [0usize; 8];
+                let ((n, seg_size), saddr) =
+                    unsafe {
+                        socket2::SockAddr::try_init(|storage, len_ptr| {
+                            let mut msg: libc::msghdr = zeroed();
+                            msg.msg_name = storage.cast();
+                            msg.msg_namelen = *len_ptr;
+                            msg.msg_iov = &mut iov;
+                            msg.msg_iovlen = 1;
+                            msg.msg_control = cbuf.as_mut_ptr().cast();
+                            msg.msg_controllen = size_of::<[usize; 8]>() as _;
+
+                            let rc = libc::recvmsg(fd, &mut msg, 0);
+                            if rc < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            *len_ptr = msg.msg_namelen;
+                            let mut seg_size = 0usize;
+                            let min_len = libc::CMSG_LEN(size_of::<u16>() as u32) as _;
+                            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+                            while !cmsg.is_null() {
+                                let hdr = *cmsg;
+                                if hdr.cmsg_level == libc::SOL_UDP
+                                    && hdr.cmsg_type == UDP_GRO
+                                    && hdr.cmsg_len >= min_len
+                                {
+                                    let ptr = libc::CMSG_DATA(cmsg);
+                                    let val = std::ptr::read_unaligned(ptr.cast::<u16>());
+                                    seg_size = val as usize;
+                                    break;
+                                }
+                                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                            }
+                            Ok((rc as usize, seg_size))
+                        })?
+                    };
+                let from = saddr
+                    .as_socket()
+                    .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+                Ok((n, from, seg_size))
+            })?;
+
+            if n == 0 {
+                return Ok(());
+            }
+            if seg_size > 0 && seg_size < n {
+                for chunk in buf[..n].chunks(seg_size) {
+                    out.push((from, chunk.to_vec()));
+                }
+            } else {
+                out.push((from, buf[..n].to_vec()));
+            }
+            Ok(())
+        }
+
+        pub async fn send_gso(
+            sock: &UdpSocket,
+            buf: &[u8],
+            seg_size: usize,
+            to: SocketAddr,
+        ) -> io::Result<()> {
+            let fd = sock.as_raw_fd();
+            let connected = sock.peer_addr().is_ok();
+            let saddr = (!connected).then(|| socket2::SockAddr::from(to));
+            let mut cbuf = [0usize; 8];
+            let cspace = unsafe { libc::CMSG_SPACE(size_of::<u16>() as u32) as usize };
+            let clen = unsafe { libc::CMSG_LEN(size_of::<u16>() as u32) as usize };
+
+            loop {
+                sock.writable().await?;
+                match sock.try_io(Interest::WRITABLE, || {
+                    let mut iov = libc::iovec {
+                        iov_base: buf.as_ptr() as *mut libc::c_void,
+                        iov_len: buf.len(),
+                    };
+                    let mut msg: libc::msghdr = unsafe { zeroed() };
+                    if let Some(sa) = saddr.as_ref() {
+                        msg.msg_name = sa.as_ptr() as *mut libc::c_void;
+                        msg.msg_namelen = sa.len();
+                    }
+                    msg.msg_iov = &mut iov;
+                    msg.msg_iovlen = 1;
+                    msg.msg_control = cbuf.as_mut_ptr().cast();
+                    msg.msg_controllen = cspace as _;
+
+                    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+                    if cmsg.is_null() {
+                        return Err(io::Error::from(io::ErrorKind::Unsupported));
+                    }
+                    unsafe {
+                        (*cmsg).cmsg_level = libc::SOL_UDP;
+                        (*cmsg).cmsg_type = UDP_SEGMENT;
+                        (*cmsg).cmsg_len = clen as _;
+                        std::ptr::write_unaligned(
+                            libc::CMSG_DATA(cmsg).cast::<u16>(),
+                            seg_size.min(u16::MAX as usize) as u16,
+                        );
+                    }
+                    let rc = unsafe { libc::sendmsg(fd, &msg, 0) };
+                    if rc < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                }) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    mod platform {
+        use std::io;
+        use std::net::SocketAddr;
+        use tokio::net::UdpSocket;
+
+        pub fn enable_udp_gro(_sock: &UdpSocket) -> bool {
+            false
+        }
+
+        pub fn try_recv_gro(
+            _sock: &UdpSocket,
+            _buf: &mut [u8],
+            _out: &mut Vec<(SocketAddr, Vec<u8>)>,
+        ) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+
+        pub async fn send_gso(
+            _sock: &UdpSocket,
+            _buf: &[u8],
+            _seg_size: usize,
+            _to: SocketAddr,
+        ) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    pub use platform::{enable_udp_gro, send_gso, try_recv_gro};
+}
 
 pub(crate) fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
     if peer.ip().is_loopback() {
@@ -537,51 +1115,85 @@ fn spawn_reader(
     sock: Arc<UdpSocket>,
     actual_local: SocketAddr,
     logical_local: SocketAddr,
-    tx: mpsc::Sender<NetPacket>,
+    tx: mpsc::Sender<NetBatch>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         let mut transient_errors = 0u32;
+        let mut gro_enabled = udp_offload::enable_udp_gro(&sock);
+        let mut gro_pkts: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(MAX_NET_BATCH);
+        let mut batch: NetBatch = Vec::with_capacity(MAX_NET_BATCH);
         loop {
-            match sock.recv_from(&mut buf).await {
-                Ok((n, observed)) => {
-                    transient_errors = 0;
-                    let from = crate::upstream::real_source(actual_local, observed);
-                    if tx
-                        .send((gen, logical_local, from, buf[..n].to_vec()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let mut drained = 1usize;
-                    while drained < MAX_NET_BATCH {
-                        match sock.try_recv_from(&mut buf) {
-                            Ok((n2, obs2)) => {
-                                let from2 = crate::upstream::real_source(actual_local, obs2);
-                                if tx
-                                    .send((gen, logical_local, from2, buf[..n2].to_vec()))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                                drained += 1;
+            batch.clear();
+            if gro_enabled {
+                if sock.readable().await.is_err() {
+                    break;
+                }
+                while batch.len() < MAX_NET_BATCH {
+                    gro_pkts.clear();
+                    match udp_offload::try_recv_gro(&sock, &mut buf, &mut gro_pkts) {
+                        Ok(()) => {
+                            transient_errors = 0;
+                            for (obs, data) in gro_pkts.drain(..) {
+                                let from = crate::upstream::real_source(actual_local, obs);
+                                batch.push((gen, logical_local, from, data));
                             }
-                            Err(_) => break,
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if udp_offload::is_gso_unsupported(&e) => {
+                            log::debug!("udp gro unsupported ({e}); falling back to recv_from");
+                            gro_enabled = false;
+                            break;
+                        }
+                        Err(e)
+                            if crate::egress::is_transient_socket_error(&e)
+                                && transient_errors < crate::egress::MAX_TRANSIENT_RECV_ERRORS =>
+                        {
+                            transient_errors += 1;
+                            log::debug!("transient gro recv error: {e}; retrying");
+                            tokio::time::sleep(crate::egress::TRANSIENT_RECV_BACKOFF).await;
+                            break;
+                        }
+                        Err(e) => {
+                            log::debug!("gro recv error: {e}");
+                            return;
                         }
                     }
                 }
-                Err(e)
-                    if crate::egress::is_transient_socket_error(&e)
-                        && transient_errors < crate::egress::MAX_TRANSIENT_RECV_ERRORS =>
-                {
-                    transient_errors += 1;
-                    log::debug!("transient recv error: {e}; retrying");
-                    tokio::time::sleep(crate::egress::TRANSIENT_RECV_BACKOFF).await;
+            } else {
+                match sock.recv_from(&mut buf).await {
+                    Ok((n, observed)) => {
+                        transient_errors = 0;
+                        let from = crate::upstream::real_source(actual_local, observed);
+                        batch.push((gen, logical_local, from, buf[..n].to_vec()));
+                        while batch.len() < MAX_NET_BATCH {
+                            match sock.try_recv_from(&mut buf) {
+                                Ok((n2, obs2)) => {
+                                    let from2 = crate::upstream::real_source(actual_local, obs2);
+                                    batch.push((gen, logical_local, from2, buf[..n2].to_vec()));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(e)
+                        if crate::egress::is_transient_socket_error(&e)
+                            && transient_errors < crate::egress::MAX_TRANSIENT_RECV_ERRORS =>
+                    {
+                        transient_errors += 1;
+                        log::debug!("transient recv error: {e}; retrying");
+                        tokio::time::sleep(crate::egress::TRANSIENT_RECV_BACKOFF).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        log::debug!("recv error: {e}");
+                        break;
+                    }
                 }
-                Err(e) => {
-                    log::debug!("recv error: {e}");
+            }
+            if !batch.is_empty() {
+                let send_batch = std::mem::replace(&mut batch, Vec::with_capacity(MAX_NET_BATCH));
+                if tx.send(send_batch).await.is_err() {
                     break;
                 }
             }
@@ -647,23 +1259,47 @@ fn drain_pending_outbound(
     conn: &mut quiche::Connection,
     req_stream: Option<u64>,
     pending: &mut VecDeque<Vec<u8>>,
-    enc_buf: &mut Vec<u8>,
+    pending_inbound: &mut VecDeque<Vec<u8>>,
+    last_ptb_at: &mut Option<Instant>,
 ) {
     let Some(sid) = req_stream else {
         return;
     };
+    let qsid = masque::quarter_stream_id(sid);
+    let hdr_len = octets::varint_len(qsid) + octets::varint_len(consts::CONNECT_IP_CONTEXT_ID);
+
     while let Some(ip_packet) = pending.pop_front() {
-        if encode_ip_datagram_into(sid, &ip_packet, enc_buf).is_err() {
+        let Ok(encoded) = masque::encode_ip_datagram(sid, &ip_packet) else {
             continue;
-        }
-        match conn.dgram_send(enc_buf) {
+        };
+        match conn.dgram_send_buf(encoded) {
             Ok(()) => {}
             Err(quiche::Error::Done) => {
                 pending.push_front(ip_packet);
                 break;
             }
+            Err(quiche::Error::BufferTooShort) => {
+                let now = Instant::now();
+                let allow_ptb = last_ptb_at.is_none_or(|t| now.duration_since(t) >= PTB_RATE_LIMIT);
+                if allow_ptb && pending_inbound.len() < MAX_PENDING_INBOUND {
+                    if let Some(max_dgram) = conn.dgram_max_writable_len() {
+                        let max_ip = max_dgram
+                            .saturating_sub(hdr_len)
+                            .min(ip_packet.len().saturating_sub(1))
+                            .clamp(68, 1500) as u16;
+                        if let Some(ptb) = masque::synthesize_icmp_ptb(&ip_packet, max_ip) {
+                            pending_inbound.push_back(ptb);
+                            *last_ptb_at = Some(now);
+                            log::debug!(
+                                "[quic] oversized {}B IP packet exceeded QUIC PMTU; emitted ICMP PTB (mtu={max_ip})",
+                                ip_packet.len()
+                            );
+                        }
+                    }
+                }
+            }
             Err(e) => {
-                log::trace!("dgram_send: {e}");
+                log::trace!("dgram_send_buf: {e}");
             }
         }
     }
@@ -717,7 +1353,8 @@ pub async fn run(
     let target = crate::upstream::relay_target(logical_local, peer);
     send_primer(&init_sock, target, primer, QUIC_V2_BAIT_WAIT, 2).await;
 
-    let (net_tx, mut net_rx) = mpsc::channel::<NetPacket>(net_queue());
+    let _timer_guard = WinTimerGuard::acquire();
+    let (net_tx, mut net_rx) = mpsc::channel::<NetBatch>(net_queue().max(256));
 
     let mut next_gen = 1u64;
     let mut active_gen = 0u64;
@@ -770,14 +1407,16 @@ pub async fn run(
     noize::pre_handshake(active_sock.as_ref(), peer, &cfg.noize).await;
 
     let mut h3_body_buf = vec![0u8; 65535];
-    let mut out_buf = vec![0u8; 65535];
-    let mut tx_out_buf = vec![0u8; datagram];
     let mut enc_buf = Vec::with_capacity(datagram);
+    let mut tx_pacer = PacedTx::new(datagram);
+    let mut last_ptb_at: Option<Instant> = None;
     let mut pending_outbound: VecDeque<Vec<u8>> = VecDeque::new();
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
 
     flush_ooo_initial_to(&mut conn, active_sock.as_ref(), active_local, peer, datagram).await?;
-    flush_active(&mut conn, &active_sock, active_local, &mut tx_out_buf).await?;
+    tx_pacer
+        .flush(&mut conn, &active_sock, active_local, active_gen)
+        .await?;
 
     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -805,9 +1444,11 @@ pub async fn run(
                     active_reader = restored.reader;
                     active_gen = restored.gen;
                     active_gen_confirmed = true;
+                    tx_pacer.clear_deferred();
                     let _ = conn.send_ack_eliciting();
-                    let _ =
-                        flush_active(&mut conn, &active_sock, active_local, &mut tx_out_buf).await;
+                    let _ = tx_pacer
+                        .flush(&mut conn, &active_sock, active_local, active_gen)
+                        .await;
                     log::warn!(
                         "migration to {failed_local} unconfirmed after {}ms; rolled back to {active_local}",
                         MIGRATE_DRAIN_WINDOW.as_millis()
@@ -842,9 +1483,10 @@ pub async fn run(
                     {
                         log::warn!("periodic migration failed: {e}");
                     } else {
-                        let _ =
-                            flush_active(&mut conn, &active_sock, active_local, &mut tx_out_buf)
-                                .await;
+                        tx_pacer.clear_deferred();
+                        let _ = tx_pacer
+                            .flush(&mut conn, &active_sock, active_local, active_gen)
+                            .await;
                     }
                     next_migrate = migrate_every.map(next_migrate_at);
                 }
@@ -866,9 +1508,9 @@ pub async fn run(
         }
 
         let conn_timeout = conn.timeout();
-        let mut aux_timeout: Option<Duration> = None;
+        let mut aux_timeout: Option<Duration> = tx_pacer.next_wakeup(Instant::now());
         if !pending_inbound.is_empty() || !pending_outbound.is_empty() {
-            aux_timeout = Some(BACKPRESSURE_WAKE);
+            aux_timeout = Some(aux_timeout.map_or(BACKPRESSURE_WAKE, |d| d.min(BACKPRESSURE_WAKE)));
         }
         if let Some(oldest) = draining.first() {
             let rem = MIGRATE_DRAIN_WINDOW.saturating_sub(oldest.retired_at.elapsed());
@@ -900,17 +1542,19 @@ pub async fn run(
                 }
             }
 
-            Some((pkt_gen, to_local, from, data)) = net_rx.recv() => {
-                ingest_udp_packet(
-                    &mut conn,
-                    pkt_gen,
-                    active_gen,
-                    &mut active_gen_confirmed,
-                    &mut draining,
-                    to_local,
-                    from,
-                    data,
-                );
+            Some(batch) = net_rx.recv() => {
+                for (pkt_gen, to_local, from, data) in batch {
+                    ingest_udp_packet(
+                        &mut conn,
+                        pkt_gen,
+                        active_gen,
+                        &mut active_gen_confirmed,
+                        &mut draining,
+                        to_local,
+                        from,
+                        data,
+                    );
+                }
             }
 
             ctrl = internals.ctrl_rx.recv(), if ctrl_open => {
@@ -937,6 +1581,8 @@ pub async fn run(
                             &mut enc_buf,
                         ).await {
                             log::warn!("migration failed: {e}");
+                        } else {
+                            tx_pacer.clear_deferred();
                         }
                     }
                     Some(Control::Close) => {
@@ -972,18 +1618,20 @@ pub async fn run(
         let mut net_extra = 0usize;
         while net_extra < MAX_NET_BATCH {
             match net_rx.try_recv() {
-                Ok((pkt_gen2, to2, from2, data2)) => {
-                    ingest_udp_packet(
-                        &mut conn,
-                        pkt_gen2,
-                        active_gen,
-                        &mut active_gen_confirmed,
-                        &mut draining,
-                        to2,
-                        from2,
-                        data2,
-                    );
-                    net_extra += 1;
+                Ok(batch) => {
+                    for (pkt_gen2, to2, from2, data2) in batch {
+                        ingest_udp_packet(
+                            &mut conn,
+                            pkt_gen2,
+                            active_gen,
+                            &mut active_gen_confirmed,
+                            &mut draining,
+                            to2,
+                            from2,
+                            data2,
+                        );
+                        net_extra += 1;
+                    }
                 }
                 Err(_) => break,
             }
@@ -1054,14 +1702,19 @@ pub async fn run(
             )?;
         }
 
-        drain_pending_outbound(&mut conn, req_stream, &mut pending_outbound, &mut enc_buf);
+        drain_pending_outbound(
+            &mut conn,
+            req_stream,
+            &mut pending_outbound,
+            &mut pending_inbound,
+            &mut last_ptb_at,
+        );
 
         let got_data = drain_datagrams(
             &mut conn,
             req_stream,
             &internals.inbound_tx,
             &mut pending_inbound,
-            &mut out_buf,
         );
 
         if got_data && !ready_fired {
@@ -1085,7 +1738,9 @@ pub async fn run(
             }
         }
 
-        flush_active(&mut conn, &active_sock, active_local, &mut tx_out_buf).await?;
+        tx_pacer
+            .flush(&mut conn, &active_sock, active_local, active_gen)
+            .await?;
 
         // A handshake turned down for its ECH key is made again at once: the alert that
         // says so is final as soon as it is sent, and the connection need not drain first.
@@ -1118,7 +1773,10 @@ pub async fn run(
                 capsules = CapsuleParser::new();
                 flush_ooo_initial_to(&mut conn, active_sock.as_ref(), active_local, peer, datagram)
                     .await?;
-                flush_active(&mut conn, &active_sock, active_local, &mut tx_out_buf).await?;
+                tx_pacer.clear_deferred();
+                tx_pacer
+                    .flush(&mut conn, &active_sock, active_local, active_gen)
+                    .await?;
                 continue;
             }
         }
@@ -1274,7 +1932,6 @@ fn drain_datagrams(
     req_stream: Option<u64>,
     inbound_tx: &mpsc::Sender<Vec<u8>>,
     pending_inbound: &mut VecDeque<Vec<u8>>,
-    buf: &mut [u8],
 ) -> bool {
     let sid = match req_stream {
         Some(s) => s,
@@ -1285,8 +1942,8 @@ fn drain_datagrams(
     let mut backpressured = drain_pending_inbound(pending_inbound, inbound_tx);
 
     while pending_inbound.len() < MAX_PENDING_INBOUND {
-        match conn.dgram_recv(buf) {
-            Ok(n) => match masque::decode_ip_datagram(&buf[..n], sid) {
+        match conn.dgram_recv_buf() {
+            Ok(raw) => match masque::decode_ip_datagram_owned(raw, sid) {
                 Ok(Some(ip_packet)) => {
                     delivered = true;
                     if backpressured {
@@ -1307,7 +1964,7 @@ fn drain_datagrams(
             },
             Err(quiche::Error::Done) => break,
             Err(e) => {
-                log::trace!("dgram_recv: {e}");
+                log::trace!("dgram_recv_buf: {e}");
                 break;
             }
         }
@@ -1332,31 +1989,194 @@ fn is_emsgsize(err: &std::io::Error) -> bool {
     }
 }
 
-async fn flush_active(
-    conn: &mut quiche::Connection,
-    sock: &Arc<UdpSocket>,
-    active_local: SocketAddr,
-    out: &mut [u8],
-) -> Result<()> {
-    // shortcut: flush_active ignores send_info.at, pace writes if high-BDP bursts cause loss
-    loop {
-        match conn.send(out) {
-            Ok((write, send_info)) => {
-                let to = crate::upstream::relay_target(active_local, send_info.to);
-                if let Err(e) = sock.send_to(&out[..write], to).await {
-                    if is_emsgsize(&e) {
-                        log::trace!("ignoring EMSGSIZE on {write}-byte UDP send to {to}");
-                        continue;
-                    }
-                    return Err(AetherError::Io(e));
-                }
-            }
-            Err(quiche::Error::Done) => break,
-            Err(e) => return Err(AetherError::Quic(e)),
+struct DeferredTx {
+    at: Instant,
+    to: SocketAddr,
+    gen: u64,
+    pkt: Vec<u8>,
+}
+
+/// Paced, GSO/USO-batched QUIC egress engine.
+/// Honors `quiche::SendInfo::at` without blocking `tokio::select!` RX, coalescing packets due
+/// within `PACING_COALESCE` into UDP GSO/USO batches and falling back cleanly when unsupported.
+struct PacedTx {
+    datagram: usize,
+    scratch: Vec<u8>,
+    gso_buf: Vec<u8>,
+    gso_enabled: bool,
+    deferred: Option<DeferredTx>,
+}
+
+impl PacedTx {
+    fn new(datagram: usize) -> Self {
+        Self {
+            datagram,
+            scratch: vec![0u8; datagram],
+            gso_buf: Vec::with_capacity(MAX_GSO_BYTES),
+            gso_enabled: true,
+            deferred: None,
         }
     }
 
-    Ok(())
+    fn clear_deferred(&mut self) {
+        self.deferred = None;
+    }
+
+    fn next_wakeup(&self, now: Instant) -> Option<Duration> {
+        self.deferred
+            .as_ref()
+            .map(|d| d.at.saturating_duration_since(now))
+    }
+
+    async fn send_single(sock: &UdpSocket, pkt: &[u8], to: SocketAddr) -> Result<()> {
+        if let Err(e) = sock.send_to(pkt, to).await {
+            if is_emsgsize(&e) {
+                log::trace!("ignoring EMSGSIZE on {}-byte UDP send to {to}", pkt.len());
+                return Ok(());
+            }
+            return Err(AetherError::Io(e));
+        }
+        Ok(())
+    }
+
+    async fn flush_batch(
+        &mut self,
+        sock: &UdpSocket,
+        to: SocketAddr,
+        seg_size: usize,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 || self.gso_buf.is_empty() {
+            return Ok(());
+        }
+        if count == 1 || !self.gso_enabled || seg_size == 0 {
+            for chunk in self.gso_buf.chunks(seg_size.max(1)) {
+                Self::send_single(sock, chunk, to).await?;
+            }
+            self.gso_buf.clear();
+            return Ok(());
+        }
+
+        match udp_offload::send_gso(sock, &self.gso_buf, seg_size, to).await {
+            Ok(()) => {
+                self.gso_buf.clear();
+                Ok(())
+            }
+            Err(e) if udp_offload::is_gso_unsupported(&e) || is_emsgsize(&e) => {
+                if udp_offload::is_gso_unsupported(&e) {
+                    log::debug!(
+                        "[quic] UDP GSO/USO unavailable ({e}); falling back to per-packet send"
+                    );
+                    self.gso_enabled = false;
+                }
+                for chunk in self.gso_buf.chunks(seg_size) {
+                    Self::send_single(sock, chunk, to).await?;
+                }
+                self.gso_buf.clear();
+                Ok(())
+            }
+            Err(e) => {
+                self.gso_buf.clear();
+                Err(AetherError::Io(e))
+            }
+        }
+    }
+
+    async fn flush(
+        &mut self,
+        conn: &mut quiche::Connection,
+        sock: &Arc<UdpSocket>,
+        active_local: SocketAddr,
+        active_gen: u64,
+    ) -> Result<()> {
+        let now = Instant::now();
+        if let Some(ref d) = self.deferred {
+            if d.gen != active_gen {
+                self.deferred = None;
+            } else if d.at > now + PACING_COALESCE {
+                return Ok(());
+            }
+        }
+
+        let quantum = conn.send_quantum().clamp(self.datagram, MAX_GSO_BYTES);
+        self.gso_buf.clear();
+        let mut batch_to: Option<SocketAddr> = None;
+        let mut batch_seg: usize = 0;
+        let mut batch_count: usize = 0;
+        let mut burst_bytes: usize = 0;
+
+        if let Some(d) = self.deferred.take() {
+            batch_to = Some(d.to);
+            batch_seg = d.pkt.len();
+            batch_count = 1;
+            burst_bytes = d.pkt.len();
+            self.gso_buf.extend_from_slice(&d.pkt);
+        }
+
+        loop {
+            match conn.send(&mut self.scratch) {
+                Ok((write, send_info)) => {
+                    let to = crate::upstream::relay_target(active_local, send_info.to);
+                    let now = Instant::now();
+                    if send_info.at > now + PACING_COALESCE {
+                        if let Some(prev_to) = batch_to.take() {
+                            self.flush_batch(sock.as_ref(), prev_to, batch_seg, batch_count)
+                                .await?;
+                        }
+                        let capped_at = send_info.at.min(now + MAX_PACING_WAIT);
+                        self.deferred = Some(DeferredTx {
+                            at: capped_at,
+                            to,
+                            gen: active_gen,
+                            pkt: self.scratch[..write].to_vec(),
+                        });
+                        return Ok(());
+                    }
+
+                    let can_coalesce = batch_to == Some(to)
+                        && batch_count < MAX_GSO_SEGMENTS
+                        && write <= batch_seg
+                        && self.gso_buf.len() + write <= quantum;
+
+                    if !can_coalesce {
+                        if let Some(prev_to) = batch_to.take() {
+                            self.flush_batch(sock.as_ref(), prev_to, batch_seg, batch_count)
+                                .await?;
+                            batch_count = 0;
+                        }
+                        batch_to = Some(to);
+                        batch_seg = write;
+                    }
+
+                    self.gso_buf.extend_from_slice(&self.scratch[..write]);
+                    batch_count += 1;
+                    burst_bytes += write;
+
+                    // A shorter tail segment must end the GSO batch (UDP GSO/USO invariant).
+                    if write < batch_seg || batch_count >= MAX_GSO_SEGMENTS || burst_bytes >= quantum
+                    {
+                        if let Some(prev_to) = batch_to.take() {
+                            self.flush_batch(sock.as_ref(), prev_to, batch_seg, batch_count)
+                                .await?;
+                            batch_seg = 0;
+                            batch_count = 0;
+                        }
+                        if burst_bytes >= quantum {
+                            burst_bytes = 0;
+                        }
+                    }
+                }
+                Err(quiche::Error::Done) => break,
+                Err(e) => return Err(AetherError::Quic(e)),
+            }
+        }
+
+        if let Some(prev_to) = batch_to.take() {
+            self.flush_batch(sock.as_ref(), prev_to, batch_seg, batch_count)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1375,7 +2195,7 @@ async fn do_migrate(
     active_sock: &mut Arc<UdpSocket>,
     active_reader: &mut ReaderSlot,
     draining: &mut Vec<DrainingSocket>,
-    net_tx: &mpsc::Sender<NetPacket>,
+    net_tx: &mpsc::Sender<NetBatch>,
     enc_buf: &mut Vec<u8>,
 ) -> Result<()> {
     let new_sock = bind_udp_fast(bind_addr_for(&peer)).await?;
@@ -3414,5 +4234,95 @@ mod quic_datapath_tests {
         assert!(!is_emsgsize(&std::io::Error::from(
             std::io::ErrorKind::ConnectionReset
         )));
+    }
+
+    #[tokio::test]
+    async fn udp_gso_and_gro_loopback_roundtrip_delivers_all_segments_intact() {
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rx_addr = rx_sock.local_addr().unwrap();
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let gro_on = udp_offload::enable_udp_gro(&rx_sock);
+        let seg_size = 1200usize;
+        let tail_size = 512usize;
+        let full_count = 8usize;
+        let mut expected: Vec<Vec<u8>> = Vec::with_capacity(full_count + 1);
+        let mut coalesced = Vec::with_capacity(full_count * seg_size + tail_size);
+        for i in 0..full_count {
+            let pkt = vec![(i as u8).wrapping_add(1); seg_size];
+            coalesced.extend_from_slice(&pkt);
+            expected.push(pkt);
+        }
+        let tail = vec![0xeeu8; tail_size];
+        coalesced.extend_from_slice(&tail);
+        expected.push(tail);
+
+        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE);
+        pacer.gso_buf.extend_from_slice(&coalesced);
+        pacer
+            .flush_batch(&tx_sock, rx_addr, seg_size, expected.len())
+            .await
+            .expect("GSO batch or fallback send must succeed");
+
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        let mut buf = vec![0u8; 65535];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while received.len() < expected.len() {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for UDP segments (got {}/{})",
+                received.len(),
+                expected.len()
+            );
+            if gro_on {
+                tokio::time::timeout(rem, rx_sock.readable())
+                    .await
+                    .expect("readable")
+                    .expect("readable ok");
+                let mut pkts = Vec::new();
+                match udp_offload::try_recv_gro(&rx_sock, &mut buf, &mut pkts) {
+                    Ok(()) => {
+                        for (_, data) in pkts {
+                            received.push(data);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("try_recv_gro failed: {e}"),
+                }
+            } else {
+                let (n, _) = tokio::time::timeout(rem, rx_sock.recv_from(&mut buf))
+                    .await
+                    .expect("recv_from")
+                    .expect("recv_from ok");
+                received.push(buf[..n].to_vec());
+            }
+        }
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+        // When kernel GRO/URO is supported, GSO/USO must also succeed natively without fallback.
+        if gro_on {
+            assert!(
+                pacer.gso_enabled,
+                "kernel supports UDP GRO/URO, so UDP GSO/USO should succeed natively"
+            );
+        }
+    }
+
+    #[test]
+    fn paced_tx_schedules_future_wakeup_and_clears_on_migration() {
+        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE);
+        let now = Instant::now();
+        assert_eq!(pacer.next_wakeup(now), None);
+        pacer.deferred = Some(DeferredTx {
+            at: now + Duration::from_millis(4),
+            to: "127.0.0.1:443".parse().unwrap(),
+            gen: 1,
+            pkt: vec![0xaa; 64],
+        });
+        let wake = pacer.next_wakeup(now).expect("wakeup scheduled");
+        assert!(wake <= Duration::from_millis(4) && wake >= Duration::from_millis(3));
+        pacer.clear_deferred();
+        assert_eq!(pacer.next_wakeup(now), None);
     }
 }

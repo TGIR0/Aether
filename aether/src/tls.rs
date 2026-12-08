@@ -1326,9 +1326,9 @@ pub fn configured_cc() -> quiche::CongestionControlAlgorithm {
 
 pub(crate) fn quic_limits_for_tier(tier: crate::sysprofile::Tier) -> (u64, u64, u64, usize) {
     match tier {
-        crate::sysprofile::Tier::Low => (4_000_000, 2_000_000, 1_000_000, 2_048),
-        crate::sysprofile::Tier::Medium => (16_000_000, 4_000_000, 2_000_000, 8_192),
-        crate::sysprofile::Tier::High => (32_000_000, 8_000_000, 4_000_000, 65_536),
+        crate::sysprofile::Tier::Low => (4_000_000, 2_000_000, 1_000_000, 512),
+        crate::sysprofile::Tier::Medium => (16_000_000, 4_000_000, 2_000_000, 1_024),
+        crate::sysprofile::Tier::High => (32_000_000, 8_000_000, 4_000_000, 2_048),
     }
 }
 
@@ -1387,6 +1387,7 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     config.set_initial_max_streams_bidi(100);
     config.set_initial_max_streams_uni(100);
     config.set_cc_algorithm(configured_cc());
+    config.enable_pacing(true);
     config.grease(true);
     config.discover_pmtu(true);
     config.set_disable_active_migration(false);
@@ -3706,7 +3707,7 @@ mod cc_config_tests {
         assert!(low.1 < med.1 && med.1 < high.1);
         assert!(low.2 < med.2 && med.2 < high.2);
         assert!(low.3 < med.3 && med.3 < high.3);
-        assert!(low.3 <= 2_048);
-        assert_eq!(high, (32_000_000, 8_000_000, 4_000_000, 65_536));
+        assert!(low.3 <= 512);
+        assert_eq!(high, (32_000_000, 8_000_000, 4_000_000, 2_048));
     }
 }
