@@ -149,6 +149,10 @@ fn sibling_candidates(outer: SocketAddr, count: usize) -> Vec<SocketAddr> {
     out
 }
 
+fn mim_inner_h2(outer_h2: bool) -> bool {
+    outer_h2 && !crate::settings::flag("AETHER_MIM_INNER_H3")
+}
+
 async fn run_masque_in_masque(
     primary: &account::Identity,
     secondary: &account::Identity,
@@ -180,23 +184,24 @@ async fn run_masque_in_masque(
     .await?;
 
     let mut chosen: Option<(SocketAddr, MasqueHop, TaskGuard)> = None;
+    let inner_h2 = mim_inner_h2(h2);
 
     for inner_peer in inner_peers
         .iter()
         .copied()
         .filter(|candidate| candidate.ip() != peer.ip())
     {
-        let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, inner_peer, h2);
+        let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, inner_peer, inner_h2);
         let headers = if inner_peer.is_ipv4() { 28 } else { 48 };
 
-        if !h2 && inner_datagram + headers > outer_mtu {
+        if !inner_h2 && inner_datagram + headers > outer_mtu {
             log::warn!(
                 "[-] the outer link carries {outer_mtu} bytes, too little for an inner quic \
                  datagram; raise AETHER_MASQUE_MTU or use --h2 for both hops"
             );
         }
 
-        let (forwarder, forwarder_guard) = if h2 {
+        let (forwarder, forwarder_guard) = if inner_h2 {
             spawn_tcp_forwarder(&outer.stack, inner_peer).await?
         } else {
             spawn_udp_forwarder(&outer.stack, inner_peer).await?
@@ -211,7 +216,7 @@ async fn run_masque_in_masque(
                 peer: forwarder,
                 ech: None,
                 noize: crate::noize::NoizeConfig::off(),
-                h2,
+                h2: inner_h2,
                 mtu: inner_mtu,
                 datagram: inner_datagram,
                 version_bait: false,
@@ -513,5 +518,23 @@ mod tests {
         assert!(candidates
             .iter()
             .all(|candidate| candidate.ip() != outer.ip()));
+    }
+
+    #[tokio::test]
+    async fn mim_inner_h3_overrides_inner_hop_when_outer_is_h2() {
+        let _options = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_MIM_INNER_H3");
+        assert!(!mim_inner_h2(false));
+        assert!(mim_inner_h2(true));
+
+        crate::settings::set("AETHER_MIM_INNER_H3", "1");
+        assert!(!mim_inner_h2(false));
+        assert!(!mim_inner_h2(true));
+
+        let v4_peer: SocketAddr = "162.159.198.2:443".parse().unwrap();
+        let (dgram_h3, mtu_h3) = mim_inner_budget(1400, v4_peer, mim_inner_h2(true));
+        assert!(dgram_h3 + 28 <= 1400 && mtu_h3 < dgram_h3);
+
+        crate::settings::remove("AETHER_MIM_INNER_H3");
     }
 }
