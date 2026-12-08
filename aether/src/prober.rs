@@ -763,9 +763,19 @@ async fn verify_one(
         };
     }
 
-    if crate::masque_h2::enabled() {
+    if !crate::masque_h2::enabled() && crate::oob_quic::enabled() && ip.is_ipv6() {
+        return None;
+    }
+
+    if crate::masque_h2::enabled() || crate::oob_quic::enabled() {
+        let raw_peer = SocketAddr::new(ip, port);
+        let peer = if !crate::masque_h2::enabled() && crate::oob_quic::enabled() {
+            crate::oob_quic::oob_h2_peer(raw_peer)
+        } else {
+            raw_peer
+        };
         let cfg = crate::masque_h2::H2TunnelConfig {
-            peer: SocketAddr::new(ip, port),
+            peer,
             sni: probe.sni.clone(),
             authority: probe.authority.clone(),
             path: probe.path.clone(),
