@@ -87,7 +87,12 @@ fn decode_qname_uncompressed(buf: &[u8], start: usize) -> Option<(String, usize)
             if labels.is_empty() {
                 return None;
             }
-            return Some((labels.join(".").to_ascii_lowercase(), pos + 1));
+            let domain = labels.join(".").to_ascii_lowercase();
+            // Reject control chars, CRLF, whitespace, or >253-byte names before Fake-IP/gateway use.
+            if !crate::dns::valid_domain(&domain) {
+                return None;
+            }
+            return Some((domain, pos + 1));
         }
         let next = pos.checked_add(1 + len as usize)?;
         if next > buf.len() {
@@ -533,8 +538,37 @@ async fn handle_tcp_dns_client(
     }
 }
 
+fn dns_client_allowed(peer: IpAddr) -> bool {
+    let Ok(raw) = crate::settings::var("AETHER_ALLOW_FROM") else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let ip = match peer {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    };
+    for token in trimmed.split([',', ';', ' ']) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let net = token
+            .parse::<ipnet::IpNet>()
+            .ok()
+            .or_else(|| token.parse::<IpAddr>().ok().map(ipnet::IpNet::from));
+        if net.is_some_and(|n| n.contains(&ip)) {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()> {
     let use_fakeip = fakeip_enabled();
+    crate::socks::warn_if_world_reachable("local dns", listener.addr);
     log::info!(
         "[+] local dns server listening on {} (udp+tcp, fakeip={})",
         listener.addr,
@@ -563,7 +597,7 @@ pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()
                         continue;
                     }
                 };
-                if n < 12 {
+                if n < 12 || !dns_client_allowed(peer.ip()) {
                     continue;
                 }
                 let Ok(permit) = Arc::clone(&udp_limit).try_acquire_owned() else {
@@ -581,7 +615,7 @@ pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()
                 });
             }
             accepted = listener.tcp.accept() => {
-                let (stream, _) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(v) => v,
                     Err(e) => {
                         log::debug!("[dns] tcp accept error: {e}");
@@ -589,6 +623,10 @@ pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()
                         continue;
                     }
                 };
+                if !dns_client_allowed(peer.ip()) {
+                    drop(stream);
+                    continue;
+                }
                 let Ok(permit) = Arc::clone(&tcp_limit).try_acquire_owned() else {
                     continue;
                 };
@@ -667,6 +705,82 @@ mod tests {
         assert!(!is_poisoned_direct("intranet.example", "10.0.0.5".parse().unwrap()));
         assert!(is_poisoned_direct("blocked.example", "10.10.34.35".parse().unwrap()));
         assert!(is_poisoned_direct("blocked.example", "0.0.0.0".parse().unwrap()));
+
+        // QNAME labels with CRLF/HTTP injection or >253 total length must be rejected.
+        let bad_label = b"evil.com\r\nX-Injected: 1";
+        let mut crlf_q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        crlf_q.push(bad_label.len() as u8);
+        crlf_q.extend_from_slice(bad_label);
+        crlf_q.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+        assert!(
+            parse_question(&crlf_q).is_none(),
+            "CRLF-injected QNAME must be rejected before Fake-IP allocation"
+        );
+
+        let mut long_q = vec![0x12, 0x35, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for _ in 0..5 {
+            long_q.push(60);
+            long_q.extend_from_slice(&[b'a'; 60]);
+        }
+        long_q.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+        assert!(
+            parse_question(&long_q).is_none(),
+            "QNAME exceeding 253 bytes must be rejected"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_dns_enforces_allow_from_acl_on_udp_and_tcp() {
+        let _options = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_DNS_FAKEIP", "1");
+        crate::settings::set("AETHER_ALLOW_FROM", "10.99.0.0/16");
+
+        let (to_stack, stack_in) = tokio::sync::mpsc::channel(8);
+        let (stack_out, _from_stack) = tokio::sync::mpsc::channel(8);
+        let stack = crate::netstack::spawn(
+            "172.16.0.2",
+            "2606:4700:110:8a36::1",
+            1280,
+            stack_in,
+            stack_out,
+        )
+        .unwrap();
+        let _keep = to_stack;
+
+        let listener = BoundDnsListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.addr;
+        let server_task = tokio::spawn(async move {
+            let _ = serve(&listener, stack).await;
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (q, _) = crate::dns::build_query("denied.example.com", QTYPE_A);
+        client.send_to(&q, addr).await.unwrap();
+        let mut buf = [0u8; 256];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), client.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "unauthorized UDP client must be dropped by AETHER_ALLOW_FROM"
+        );
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let mut framed = Vec::with_capacity(2 + q.len());
+        framed.extend_from_slice(&(q.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&q);
+        let _ = tcp.write_all(&framed).await;
+        let mut rbuf = [0u8; 2];
+        let tcp_res = tokio::time::timeout(Duration::from_millis(300), tcp.read_exact(&mut rbuf)).await;
+        assert!(
+            matches!(tcp_res, Ok(Err(_)) | Err(_)),
+            "unauthorized TCP client must be closed by AETHER_ALLOW_FROM"
+        );
+
+        server_task.abort();
+        crate::settings::remove("AETHER_DNS_FAKEIP");
+        crate::settings::remove("AETHER_ALLOW_FROM");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
