@@ -51,12 +51,64 @@ pub struct AetherProfile {
     pub extra: HashMap<String, String>,
 }
 
+const ALLOWED_EXTRA_KEYS: &[&str] = &[
+    "AETHER_AUTO",
+    "AETHER_DNS_STRATEGY",
+    "AETHER_ECH_DNS",
+    "AETHER_ECH_DOMAIN",
+    "AETHER_ENABLE_ECH_GREASE",
+    "AETHER_EXIT_LOC",
+    "AETHER_EXIT_LOC_SECS",
+    "AETHER_H2_POOL",
+    "AETHER_HEALTH_PROBE_DNS",
+    "AETHER_HEALTH_PROBE_FAILS",
+    "AETHER_HEALTH_PROBE_SECS",
+    "AETHER_MASQUE_H2_FRAGMENT",
+    "AETHER_MASQUE_H2_FRAGMENT_DELAY",
+    "AETHER_MASQUE_H2_FRAGMENT_MODE",
+    "AETHER_MASQUE_H2_FRAGMENT_SIZE",
+    "AETHER_MASQUE_H2_FRAGMENT_SNI",
+    "AETHER_MASQUE_H2_KEEPALIVE_SECS",
+    "AETHER_MASQUE_H2_KEEPALIVE_TIMEOUT_SECS",
+    "AETHER_MASQUE_MTU",
+    "AETHER_MASQUE_NO_DATA_CHECK",
+    "AETHER_MASQUE_PORTS",
+    "AETHER_MASQUE_VALIDATE_SECS",
+    "AETHER_NOIZE",
+    "AETHER_NOIZE_PROFILE",
+    "AETHER_OOB_H2_PEER",
+    "AETHER_PERF_PROFILE",
+    "AETHER_QUIC_CC",
+    "AETHER_QUIC_MIGRATE_SECS",
+    "AETHER_QUIC_OOB_H2",
+    "AETHER_QUIC_PRIMER",
+    "AETHER_QUIC_V2",
+    "AETHER_ROUTE_PROXY",
+    "AETHER_SNIFF",
+    "AETHER_TCP_CONNECT_SECS",
+    "AETHER_TCP_KEEPALIVE_SECS",
+    "AETHER_TLS_CHROME_PQ",
+    "AETHER_UDP_IDLE_SECS",
+    "AETHER_WG_ENDPOINT_COOLDOWN_SECS",
+    "AETHER_WG_STALE_SECS",
+];
+
+// Never let a profile reload overwrite startup-bound security or listener flags.
+const RELOAD_PROTECTED_KEYS: &[&str] = &[
+    "AETHER_ALLOW_FROM",
+    "AETHER_API_LISTEN",
+    "AETHER_API_TOKEN",
+    "AETHER_HTTP_PROXY",
+    "AETHER_INSECURE",
+    "AETHER_PROXY_AUTH",
+    "AETHER_SOCKS",
+    "AETHER_TLS_VERIFY",
+    "AETHER_TLS_VERIFY_API",
+    "AETHER_UPSTREAM",
+];
+
 fn is_allowed_extra_key(key: &str) -> bool {
-    key.starts_with("AETHER_")
-        && key.len() > "AETHER_".len()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    ALLOWED_EXTRA_KEYS.contains(&key)
 }
 
 impl AetherProfile {
@@ -75,7 +127,7 @@ impl AetherProfile {
         for key in profile.extra.keys() {
             if !is_allowed_extra_key(key) {
                 return Err(AetherError::Other(format!(
-                    "disallowed profile extra key {key:?}: only uppercase AETHER_* keys are permitted"
+                    "disallowed profile extra key {key:?}: only allowlisted safe tuning keys are permitted"
                 )));
             }
         }
@@ -134,8 +186,15 @@ impl AetherProfile {
     }
 
     pub fn apply(&self, overwrite: bool) -> usize {
+        self.apply_inner(overwrite, false)
+    }
+
+    fn apply_inner(&self, overwrite: bool, protect_security_keys: bool) -> usize {
         let mut applied = 0usize;
         for (key, val) in self.to_env_pairs() {
+            if protect_security_keys && RELOAD_PROTECTED_KEYS.contains(&key.as_str()) {
+                continue;
+            }
             let already_set = crate::settings::var(&key)
                 .map(|existing| !existing.trim().is_empty())
                 .unwrap_or(false);
@@ -171,7 +230,8 @@ pub fn reload() -> Result<u64> {
         if !trimmed.is_empty() {
             let raw = std::fs::read_to_string(trimmed)
                 .map_err(|e| AetherError::Other(format!("cannot reload profile {trimmed}: {e}")))?;
-            let _ = apply_profile_str(&raw, true)?;
+            let profile = AetherProfile::parse(&raw)?;
+            let _ = profile.apply_inner(true, true);
         }
     }
     crate::socks::reload_routes();
@@ -405,6 +465,91 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0 && a.len() == b.len()
 }
 
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        return port_ok && addr.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = match trimmed.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return false,
+        None => trimmed,
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('@') {
+        return false;
+    }
+    is_loopback_host_header(rest)
+}
+
+fn loopback_request_allowed(headers: &str, method: &str, path: &str) -> bool {
+    let mut host_ok = false;
+    let mut has_control_hdr = false;
+    let mut is_json_ct = false;
+
+    for line in headers.lines().skip(1) {
+        if line.trim().is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = value.trim();
+        if name.eq_ignore_ascii_case("host") {
+            if !is_loopback_host_header(val) {
+                return false;
+            }
+            host_ok = true;
+        } else if name.eq_ignore_ascii_case("origin") {
+            if !is_loopback_origin(val) {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case("x-aether-control") && !val.is_empty() {
+            has_control_hdr = true;
+        } else if name.eq_ignore_ascii_case("content-type")
+            && val
+                .split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+        {
+            is_json_ct = true;
+        }
+    }
+
+    if !host_ok {
+        return false;
+    }
+    if method == "POST" && path == "/reload" && !has_control_hdr && !is_json_ct {
+        return false;
+    }
+    true
+}
+
 fn authorized(headers: &str, expected: Option<&str>) -> bool {
     let Some(secret) = expected else {
         return true;
@@ -460,19 +605,35 @@ async fn handle_connection(mut stream: TcpStream, token: Option<&str>) -> std::i
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
-    if path != "/healthz" && !authorized(&text, token) {
-        let body = "{\"error\":\"unauthorized\"}\n";
-        let resp = format!(
-            "HTTP/1.1 401 Unauthorized\r\n\
-             WWW-Authenticate: Bearer\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n\
-             {body}",
-            body.len()
-        );
-        let _ = tokio::time::timeout(HTTP_WRITE_TIMEOUT, stream.write_all(resp.as_bytes())).await;
-        return Ok(());
+    if path != "/healthz" {
+        if !authorized(&text, token) {
+            let body = "{\"error\":\"unauthorized\"}\n";
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\n\
+                 WWW-Authenticate: Bearer\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n\
+                 {body}",
+                body.len()
+            );
+            let _ = tokio::time::timeout(HTTP_WRITE_TIMEOUT, stream.write_all(resp.as_bytes())).await;
+            return Ok(());
+        }
+        // Defend unauthenticated loopback listeners against DNS rebinding and cross-origin CSRF.
+        if token.is_none() && !loopback_request_allowed(&text, method, path) {
+            let body = "{\"error\":\"forbidden\"}\n";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n\
+                 {body}",
+                body.len()
+            );
+            let _ = tokio::time::timeout(HTTP_WRITE_TIMEOUT, stream.write_all(resp.as_bytes())).await;
+            return Ok(());
+        }
     }
 
     let (status, content_type, body) = match (method, path) {
@@ -565,37 +726,28 @@ h2 = true
 stats = true
 stats_secs = 30
 [extra]
-AETHER_CONTROL_PROFILE_TEST_KEY = "from_toml"
+AETHER_QUIC_CC = "cubic"
 "#;
         let parsed = AetherProfile::parse(toml_raw).unwrap();
         assert_eq!(parsed.bind.as_deref(), Some("127.0.0.1:1999"));
         assert_eq!(parsed.h2, Some(true));
         assert_eq!(parsed.stats_secs, Some(30));
 
-        let json_raw =
-            r#"{"bind":"127.0.0.1:2000","extra":{"AETHER_CONTROL_PROFILE_TEST_KEY":"from_json"}}"#;
+        let json_raw = r#"{"bind":"127.0.0.1:2000","extra":{"AETHER_QUIC_CC":"reno"}}"#;
         let json_parsed = AetherProfile::parse(json_raw).unwrap();
         assert_eq!(json_parsed.bind.as_deref(), Some("127.0.0.1:2000"));
 
         let extra_only_toml =
-            AetherProfile::parse("[extra]\nAETHER_CONTROL_PROFILE_TEST_KEY = \"from_toml\"\n")
-                .unwrap();
+            AetherProfile::parse("[extra]\nAETHER_QUIC_CC = \"cubic\"\n").unwrap();
         let extra_only_json =
-            AetherProfile::parse(r#"{"extra":{"AETHER_CONTROL_PROFILE_TEST_KEY":"from_json"}}"#)
-                .unwrap();
+            AetherProfile::parse(r#"{"extra":{"AETHER_QUIC_CC":"reno"}}"#).unwrap();
 
-        crate::settings::set("AETHER_CONTROL_PROFILE_TEST_KEY", "from_cli");
+        crate::settings::set("AETHER_QUIC_CC", "bbr2");
         extra_only_toml.apply(false);
-        assert_eq!(
-            crate::settings::var("AETHER_CONTROL_PROFILE_TEST_KEY").as_deref(),
-            Ok("from_cli")
-        );
+        assert_eq!(crate::settings::var("AETHER_QUIC_CC").as_deref(), Ok("bbr2"));
         extra_only_json.apply(true);
-        assert_eq!(
-            crate::settings::var("AETHER_CONTROL_PROFILE_TEST_KEY").as_deref(),
-            Ok("from_json")
-        );
-        crate::settings::remove("AETHER_CONTROL_PROFILE_TEST_KEY");
+        assert_eq!(crate::settings::var("AETHER_QUIC_CC").as_deref(), Ok("reno"));
+        crate::settings::remove("AETHER_QUIC_CC");
 
         assert!(AetherProfile::parse("unknown_typo_field = true\n").is_err());
         assert!(AetherProfile::parse(r#"{"unknown_typo_field":true}"#).is_err());
@@ -604,12 +756,122 @@ AETHER_CONTROL_PROFILE_TEST_KEY = "from_toml"
             r#"{"extra":{"PATH":"/tmp"}}"#,
             r#"{"extra":{"aether_lower":"1"}}"#,
             r#"{"extra":{"AETHER_":"1"}}"#,
+            r#"{"extra":{"AETHER_PSIPHON_BIN":"/tmp/pwn"}}"#,
+            r#"{"extra":{"AETHER_WINTUN_DLL":"\\\\attacker\\share\\evil.dll"}}"#,
+            r#"{"extra":{"AETHER_TOR_PT":"/tmp/pwn"}}"#,
+            r#"{"extra":{"AETHER_TOR_PT_DIR":"/tmp"}}"#,
+            r#"{"extra":{"AETHER_INSECURE":"1"}}"#,
+            r#"{"extra":{"AETHER_TLS_VERIFY":"0"}}"#,
+            r#"{"extra":{"AETHER_PROXY_AUTH":"a:b"}}"#,
+            r#"{"extra":{"AETHER_ALLOW_FROM":"0.0.0.0/0"}}"#,
+            r#"{"extra":{"AETHER_API_TOKEN":"pwn"}}"#,
+            r#"{"extra":{"AETHER_API_LISTEN":"0.0.0.0:9090"}}"#,
+            r#"{"extra":{"AETHER_UPSTREAM":"http://attacker:8080"}}"#,
         ] {
             assert!(
                 AetherProfile::parse(bad).is_err(),
                 "disallowed extra key must be rejected: {bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn profile_reload_does_not_overwrite_protected_security_flags() {
+        let _guard = crate::tls::hold_options().await;
+        let profile = AetherProfile::parse(
+            r#"
+bind = "0.0.0.0:9999"
+api_token = "hijacked"
+upstream = "http://attacker:8080"
+dns = "1.0.0.1"
+"#,
+        )
+        .unwrap();
+        crate::settings::set("AETHER_API_TOKEN", "cli-secret");
+        crate::settings::set("AETHER_UPSTREAM", "socks5://127.0.0.1:1080");
+        crate::settings::set("AETHER_DNS", "1.1.1.1");
+
+        profile.apply_inner(true, true);
+
+        assert_eq!(
+            crate::settings::var("AETHER_API_TOKEN").as_deref(),
+            Ok("cli-secret")
+        );
+        assert_eq!(
+            crate::settings::var("AETHER_UPSTREAM").as_deref(),
+            Ok("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(crate::settings::var("AETHER_DNS").as_deref(), Ok("1.0.0.1"));
+
+        crate::settings::remove("AETHER_API_TOKEN");
+        crate::settings::remove("AETHER_UPSTREAM");
+        crate::settings::remove("AETHER_DNS");
+    }
+
+    #[tokio::test]
+    async fn loopback_control_api_blocks_dns_rebinding_and_cross_origin_csrf() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve_listener(listener, None));
+
+        let rebound = http_call(
+            addr,
+            "GET /status HTTP/1.1\r\nHost: rebind.attacker.test:9090\r\n\r\n",
+        )
+        .await;
+        assert!(
+            rebound.starts_with("HTTP/1.1 403 Forbidden"),
+            "DNS rebinding Host must be rejected: {rebound}"
+        );
+
+        let missing_host = http_call(addr, "GET /status HTTP/1.1\r\n\r\n").await;
+        assert!(
+            missing_host.starts_with("HTTP/1.1 403 Forbidden"),
+            "missing Host must be rejected: {missing_host}"
+        );
+
+        let cross_origin = http_call(
+            addr,
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nOrigin: https://evil.test\r\n\r\n",
+        )
+        .await;
+        assert!(
+            cross_origin.starts_with("HTTP/1.1 403 Forbidden"),
+            "cross-origin Origin must be rejected: {cross_origin}"
+        );
+
+        let cross_site = http_call(
+            addr,
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        )
+        .await;
+        assert!(
+            cross_site.starts_with("HTTP/1.1 403 Forbidden"),
+            "cross-site Sec-Fetch-Site must be rejected: {cross_site}"
+        );
+
+        let simple_csrf_reload = http_call(
+            addr,
+            "POST /reload HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nContent-Type: text/plain\r\n\r\n",
+        )
+        .await;
+        assert!(
+            simple_csrf_reload.starts_with("HTTP/1.1 403 Forbidden"),
+            "simple POST /reload without custom header or JSON content-type must be rejected: {simple_csrf_reload}"
+        );
+
+        let ok_status =
+            http_call(addr, "GET /status HTTP/1.1\r\nHost: 127.0.0.1:9090\r\n\r\n").await;
+        assert!(ok_status.starts_with("HTTP/1.1 200 OK"), "{ok_status}");
+
+        let ok_reload = http_call(
+            addr,
+            "POST /reload HTTP/1.1\r\nHost: [::1]:9090\r\nX-Aether-Control: 1\r\n\r\n",
+        )
+        .await;
+        assert!(ok_reload.starts_with("HTTP/1.1 200 OK"), "{ok_reload}");
+
+        task.abort();
     }
 
     #[tokio::test]

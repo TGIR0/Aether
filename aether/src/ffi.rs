@@ -776,23 +776,30 @@ mod tests {
         take(aether_job_free(id));
     }
 
-    #[test]
-    fn stats_snapshot_and_profile_apply_return_structured_json() {
+    #[tokio::test]
+    async fn stats_snapshot_and_profile_apply_return_structured_json() {
+        let _guard = crate::tls::hold_options().await;
         let stats = take(aether_stats_snapshot());
         assert_eq!(stats["ok"], json!(true));
         assert!(stats["version"].is_string());
         assert!(stats["bytes_up"].is_u64());
         assert!(stats["bytes_down"].is_u64());
 
-        let profile = text_of("{\"extra\":{\"AETHER_FFI_PROFILE_TEST\":\"applied_ok\"}}");
+        let profile = text_of("{\"extra\":{\"AETHER_PERF_PROFILE\":\"high-throughput\"}}");
         let applied = take(unsafe { aether_profile_apply(profile.as_ptr()) });
         assert_eq!(applied["ok"], json!(true));
         assert_eq!(applied["applied"], json!(1));
         assert_eq!(
-            crate::settings::var("AETHER_FFI_PROFILE_TEST").as_deref(),
-            Ok("applied_ok")
+            crate::settings::var("AETHER_PERF_PROFILE").as_deref(),
+            Ok("high-throughput")
         );
-        crate::settings::remove("AETHER_FFI_PROFILE_TEST");
+        crate::settings::remove("AETHER_PERF_PROFILE");
+
+        // Dangerous keys outside ALLOWED_EXTRA_KEYS must be rejected at the FFI boundary too.
+        let dangerous = text_of("{\"extra\":{\"AETHER_PSIPHON_BIN\":\"\\\\\\\\evil\\\\p.exe\"}}");
+        let rejected = take(unsafe { aether_profile_apply(dangerous.as_ptr()) });
+        assert_eq!(rejected["ok"], json!(false));
+        assert!(crate::settings::var("AETHER_PSIPHON_BIN").is_err());
     }
 
     #[test]
