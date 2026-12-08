@@ -644,6 +644,7 @@ enum HandshakeRung {
     TcpHeaderSni,
     TcpByte2,
     AutoEchTcpByte1,
+    CompactNonPqTcpByte1,
     TcpOobByte1,
     TlsRecordByte1,
 }
@@ -655,6 +656,7 @@ impl HandshakeRung {
             Self::TcpHeaderSni => "tcp-byte1-sni",
             Self::TcpByte2 => "tcp-byte2",
             Self::AutoEchTcpByte1 => "auto-ech-tcp-byte1",
+            Self::CompactNonPqTcpByte1 => "compact-non-pq-tcp-byte1",
             Self::TcpOobByte1 => "tcp-oob-byte1",
             Self::TlsRecordByte1 => "tls-record-byte1",
         }
@@ -663,13 +665,28 @@ impl HandshakeRung {
     fn fragment(self, configured: crate::fragment::FragmentConfig) -> crate::fragment::FragmentConfig {
         match self {
             Self::Configured => configured,
-            Self::TcpHeaderSni => crate::fragment::FragmentConfig::tcp_header_sni(),
+            Self::TcpHeaderSni | Self::CompactNonPqTcpByte1 => {
+                crate::fragment::FragmentConfig::tcp_header_sni()
+            }
             Self::TcpByte2 => crate::fragment::FragmentConfig::tcp_header_only(2),
             Self::AutoEchTcpByte1 => crate::fragment::FragmentConfig::tcp_header_only(1),
             Self::TcpOobByte1 => crate::fragment::FragmentConfig::tcp_oob_byte1(),
             Self::TlsRecordByte1 => crate::fragment::FragmentConfig::tls_record_byte1(),
         }
     }
+}
+
+fn is_pq_fingerprint(fp: &crate::tls::Fingerprint) -> bool {
+    let upper = fp.groups.to_ascii_uppercase();
+    upper.contains("MLKEM") || upper.contains("KYBER")
+}
+
+fn compact_non_pq_fingerprint(fp: &crate::tls::Fingerprint) -> crate::tls::Fingerprint {
+    let mut compact = fp.clone();
+    compact.groups = "P-256:X25519:P-384".to_string();
+    compact.key_shares = None;
+    compact.ech_grease = false;
+    compact
 }
 
 static API_RUNG_ANSWERED: std::sync::Mutex<Option<HandshakeRung>> = std::sync::Mutex::new(None);
@@ -692,15 +709,17 @@ fn next_handshake_rung(
     has_upstream: bool,
     explicit_ech: bool,
     is_loopback: bool,
+    has_pq: bool,
 ) -> HandshakeRung {
     use crate::fragment::FragmentMode;
     let mut candidate = current;
-    for _ in 0..6 {
+    for _ in 0..7 {
         candidate = match candidate {
             HandshakeRung::Configured => HandshakeRung::TcpHeaderSni,
             HandshakeRung::TcpHeaderSni => HandshakeRung::TcpByte2,
             HandshakeRung::TcpByte2 => HandshakeRung::AutoEchTcpByte1,
-            HandshakeRung::AutoEchTcpByte1 => HandshakeRung::TcpOobByte1,
+            HandshakeRung::AutoEchTcpByte1 => HandshakeRung::CompactNonPqTcpByte1,
+            HandshakeRung::CompactNonPqTcpByte1 => HandshakeRung::TcpOobByte1,
             HandshakeRung::TcpOobByte1 => HandshakeRung::TlsRecordByte1,
             HandshakeRung::TlsRecordByte1 => HandshakeRung::TcpHeaderSni,
         };
@@ -711,8 +730,9 @@ fn next_handshake_rung(
             && configured.sni_split;
         let skip_auto_ech =
             candidate == HandshakeRung::AutoEchTcpByte1 && (explicit_ech || is_loopback);
+        let skip_compact = candidate == HandshakeRung::CompactNonPqTcpByte1 && !has_pq;
         let skip_oob = candidate == HandshakeRung::TcpOobByte1 && (has_upstream || is_loopback);
-        if !redundant_tcp_header && !skip_auto_ech && !skip_oob {
+        if !redundant_tcp_header && !skip_auto_ech && !skip_compact && !skip_oob {
             return candidate;
         }
     }
@@ -782,6 +802,8 @@ async fn api_call_by(
     let explicit_ech = ech.is_some();
     let mut auto_ech: Option<Vec<u8>> = if explicit_ech { None } else { api_ech_in_use() };
     let fingerprint = crate::tls::Fingerprint::configured();
+    let has_pq = is_pq_fingerprint(&fingerprint);
+    let compact_fp = has_pq.then(|| compact_non_pq_fingerprint(&fingerprint));
     let configured_fragment = api_fragment();
     let has_upstream = crate::upstream::configured().is_some();
     let mut rung = answered_api_rung().unwrap_or(HandshakeRung::Configured);
@@ -823,7 +845,14 @@ async fn api_call_by(
 
         if rung == HandshakeRung::AutoEchTcpByte1 && ech.is_none() && auto_ech.is_none() {
             if is_loopback {
-                rung = next_handshake_rung(rung, &configured_fragment, has_upstream, explicit_ech, true);
+                rung = next_handshake_rung(
+                    rung,
+                    &configured_fragment,
+                    has_upstream,
+                    explicit_ech,
+                    true,
+                    has_pq,
+                );
             } else {
                 match crate::ech::bootstrap_via_tls_retry(
                     crate::dns::DEFAULT_ECH_DOMAIN,
@@ -847,6 +876,7 @@ async fn api_call_by(
                             has_upstream,
                             explicit_ech,
                             is_loopback,
+                            has_pq,
                         );
                     }
                 }
@@ -880,9 +910,14 @@ async fn api_call_by(
         } else {
             None
         };
+        let active_fingerprint = if rung == HandshakeRung::CompactNonPqTcpByte1 {
+            compact_fp.as_ref().unwrap_or(&fingerprint)
+        } else {
+            &fingerprint
+        };
         let sent = crate::https::send_fragmented(
             &request,
-            &fingerprint,
+            active_fingerprint,
             active_ech,
             API_TIMEOUT,
             active_fragment,
@@ -904,6 +939,7 @@ async fn api_call_by(
                         has_upstream,
                         explicit_ech,
                         is_loopback,
+                        has_pq,
                     );
                     escalated = true;
                 }
@@ -2492,19 +2528,36 @@ mod tests {
         // When configured is already TcpHeaderSni, ladder jumps straight to TcpByte2.
         let cfg_tcp_sni = FragmentConfig::tcp_header_sni();
         assert_eq!(
-            next_handshake_rung(HandshakeRung::Configured, &cfg_tcp_sni, false, false, false),
+            next_handshake_rung(HandshakeRung::Configured, &cfg_tcp_sni, false, false, false, false),
             HandshakeRung::TcpByte2
         );
-        // When an upstream proxy is configured, TcpOobByte1 is skipped so OOB never hits the proxy.
+        // When an upstream proxy is configured and PQ is off, CompactNonPq and TcpOobByte1 are skipped.
         assert_eq!(
-            next_handshake_rung(HandshakeRung::AutoEchTcpByte1, &FragmentConfig::disabled(), true, false, false),
+            next_handshake_rung(HandshakeRung::AutoEchTcpByte1, &FragmentConfig::disabled(), true, false, false, false),
             HandshakeRung::TlsRecordByte1
         );
-        // When explicit --ech is configured, AutoEchTcpByte1 is skipped.
+        // When PQ is active, CompactNonPqTcpByte1 is visited after AutoEchTcpByte1.
         assert_eq!(
-            next_handshake_rung(HandshakeRung::TcpByte2, &FragmentConfig::disabled(), false, true, false),
+            next_handshake_rung(HandshakeRung::AutoEchTcpByte1, &FragmentConfig::disabled(), true, false, false, true),
+            HandshakeRung::CompactNonPqTcpByte1
+        );
+        // When explicit --ech is configured and PQ is off, AutoEchTcpByte1 and CompactNonPq are skipped.
+        assert_eq!(
+            next_handshake_rung(HandshakeRung::TcpByte2, &FragmentConfig::disabled(), false, true, false, false),
             HandshakeRung::TcpOobByte1
         );
+        // Compact non-PQ helper strips MLKEM/key_shares/ech_grease cleanly.
+        let pq_fp = crate::tls::Fingerprint {
+            groups: "X25519MLKEM768:X25519:P-256".to_string(),
+            key_shares: Some("X25519MLKEM768:X25519".to_string()),
+            ech_grease: true,
+            ..crate::tls::Fingerprint::default()
+        };
+        assert!(is_pq_fingerprint(&pq_fp));
+        let compact = compact_non_pq_fingerprint(&pq_fp);
+        assert!(!is_pq_fingerprint(&compact));
+        assert!(compact.key_shares.is_none());
+        assert!(!compact.ech_grease);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
