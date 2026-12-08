@@ -82,15 +82,39 @@ pub async fn send_fragmented(
     timeout: Duration,
     fragment: FragmentConfig,
 ) -> Result<Response> {
-    tokio::time::timeout(timeout, exchange(request, fingerprint, ech, fragment))
-        .await
-        .map_err(|_| {
-            AetherError::Api(format!(
-                "{} did not answer within {}s",
-                authority(request.host, request.port),
-                timeout.as_secs()
-            ))
-        })?
+    send_with_verify(
+        request,
+        fingerprint,
+        ech,
+        timeout,
+        fragment,
+        crate::tls::verify_enabled(),
+    )
+    .await
+}
+
+/// Like `send_fragmented`, with explicit control over OS-root CA and hostname verification
+/// (used by Zero Trust sign-in so certificate checks stay on by default unless `--insecure`).
+pub async fn send_with_verify(
+    request: &Request<'_>,
+    fingerprint: &Fingerprint,
+    ech: Option<&mut Vec<u8>>,
+    timeout: Duration,
+    fragment: FragmentConfig,
+    verify: bool,
+) -> Result<Response> {
+    tokio::time::timeout(
+        timeout,
+        exchange(request, fingerprint, ech, fragment, verify),
+    )
+    .await
+    .map_err(|_| {
+        AetherError::Api(format!(
+            "{} did not answer within {}s",
+            authority(request.host, request.port),
+            timeout.as_secs()
+        ))
+    })?
 }
 
 async fn exchange(
@@ -98,11 +122,12 @@ async fn exchange(
     fingerprint: &Fingerprint,
     mut ech: Option<&mut Vec<u8>>,
     fragment: FragmentConfig,
+    verify: bool,
 ) -> Result<Response> {
     let (address, port) = request.address.unwrap_or((request.host, request.port));
     let mut retried = false;
     let tls = loop {
-        let mut config = configuration(fingerprint)?;
+        let mut config = configuration(fingerprint, verify)?;
         if let Some(list) = ech.as_deref() {
             // BoringSSL takes a key it offers nothing from, and the name would go in the clear.
             crate::tls::ensure_offerable(list)?;
@@ -156,11 +181,10 @@ async fn exchange(
 }
 
 /// The TLS of a request: the fingerprint, offering HTTP/2 then HTTP/1.1.
-fn configuration(fingerprint: &Fingerprint) -> Result<ConnectConfiguration> {
+fn configuration(fingerprint: &Fingerprint, verify: bool) -> Result<ConnectConfiguration> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
     fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
-    let verify = crate::tls::verify_enabled();
     if verify {
         if crate::tls::load_os_roots(&mut builder) == 0 {
             return Err(AetherError::Tls(
