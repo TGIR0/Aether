@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 static UP: AtomicU64 = AtomicU64::new(0);
 static DOWN: AtomicU64 = AtomicU64::new(0);
+static RX_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static START: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -16,7 +17,7 @@ pub struct Counters {
 }
 
 pub fn init() {
-    let on = crate::settings::flag("AETHER_STATS");
+    let on = crate::settings::flag("AETHER_STATS") || crate::control::api_configured();
 
     ENABLED.store(on, Ordering::Relaxed);
     UP.store(0, Ordering::Relaxed);
@@ -35,9 +36,14 @@ pub fn add_up(bytes: usize) {
 }
 
 pub fn add_down(bytes: usize) {
+    RX_PROGRESS.fetch_add(bytes as u64, Ordering::Relaxed);
     if enabled() {
         DOWN.fetch_add(bytes as u64, Ordering::Relaxed);
     }
+}
+
+pub fn rx_progress() -> u64 {
+    RX_PROGRESS.load(Ordering::Relaxed)
 }
 
 pub fn snapshot() -> Counters {
@@ -94,7 +100,7 @@ fn report_interval() -> Duration {
 }
 
 pub fn spawn_reporter() -> Option<tokio::task::AbortHandle> {
-    if !enabled() {
+    if !crate::settings::flag("AETHER_STATS") {
         return None;
     }
 

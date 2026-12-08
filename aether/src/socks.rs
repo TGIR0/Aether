@@ -394,8 +394,17 @@ where
                 };
                 let _ = sock.set_nodelay(true);
                 enable_keepalive(&sock);
+                struct ConnGuard;
+                impl Drop for ConnGuard {
+                    fn drop(&mut self) {
+                        crate::control::dec_active_conns();
+                    }
+                }
+                crate::control::inc_active_conns();
+                let conn_guard = ConnGuard;
                 let client = serve_one(sock, peer);
                 clients.spawn(async move {
+                    let _conn_guard = conn_guard;
                     client.await;
                     drop(permit);
                 });
@@ -1850,7 +1859,9 @@ async fn handle_udp_associate(
                                     }
                                     log::trace!("[route] direct udp {dst}:{dst_port}");
                                     nat.record_outbound(addr);
-                                    let _ = direct_relay.send_to(&payload.1, addr).await;
+                                    if direct_relay.send_to(&payload.1, addr).await.is_ok() {
+                                        crate::control::add_udp_up(1);
+                                    }
                                 }
                                 None => log::debug!("[route] direct udp {dst} did not resolve"),
                             }
@@ -1868,7 +1879,9 @@ async fn handle_udp_associate(
                                     map.insert(target_addr, fake_ip);
                                 }
                             }
-                            let _ = sender.send_to(target_addr, payload.1).await;
+                            if sender.send_to(target_addr, payload.1).await.is_ok() {
+                                crate::control::add_udp_up(1);
+                            }
                         }
                         Target::Domain(name) => {
                             if let Some(ip) = crate::resolver::lookup_cached_global(&stack, &name)
@@ -1890,7 +1903,9 @@ async fn handle_udp_associate(
                                         map.insert(target_addr, fake_ip);
                                     }
                                 }
-                                let _ = sender.send_to(target_addr, payload.1).await;
+                                if sender.send_to(target_addr, payload.1).await.is_ok() {
+                                    crate::control::add_udp_up(1);
+                                }
                             } else if let Ok(permit) = Arc::clone(&udp_dns_budget).try_acquire_owned()
                             {
                                 let st = stack.clone();
@@ -1920,7 +1935,9 @@ async fn handle_udp_associate(
                                                     map.insert(target_addr, fake_ip);
                                                 }
                                             }
-                                            let _ = tx.send_to(target_addr, body).await;
+                                            if tx.send_to(target_addr, body).await.is_ok() {
+                                                crate::control::add_udp_up(1);
+                                            }
                                         }
                                     };
                                     match mux {
@@ -1944,7 +1961,9 @@ async fn handle_udp_associate(
                         .map(|&fake_ip| SocketAddr::new(fake_ip, src.port()))
                         .unwrap_or(src);
                     let pkt = build_udp_reply(reply_src, &data);
-                    let _ = relay.send_to(&pkt, c).await;
+                    if relay.send_to(&pkt, c).await.is_ok() {
+                        crate::control::add_udp_down(1);
+                    }
                 }
             }
 
@@ -1961,7 +1980,9 @@ async fn handle_udp_associate(
                         .map(|&fake_ip| SocketAddr::new(fake_ip, from.port()))
                         .unwrap_or(from);
                     let pkt = build_udp_reply(reply_src, &dbuf[..n]);
-                    let _ = relay.send_to(&pkt, c).await;
+                    if relay.send_to(&pkt, c).await.is_ok() {
+                        crate::control::add_udp_down(1);
+                    }
                 }
             }
 

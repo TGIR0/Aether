@@ -123,6 +123,7 @@ impl Listeners {
     }
 
     async fn serve(&self, stack: &netstack::StackHandle) -> std::convert::Infallible {
+        let _ready = crate::control::ReadyGuard::acquire();
         let http = async {
             match &self.http {
                 Some(listener) => socks::serve_http(listener, stack.clone()).await,
@@ -231,9 +232,15 @@ async fn exit_policy_guard(
     stack: &netstack::StackHandle,
     policy: &Option<exitloc::Policy>,
 ) -> AetherError {
-    match policy {
-        Some(policy) => exitloc::watch(stack, policy).await,
-        None => std::future::pending().await,
+    let policy_fut = async {
+        match policy {
+            Some(policy) => exitloc::watch(stack, policy).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        reason = policy_fut => reason,
+        reason = crate::watchdog::watch_dataplane(stack) => reason,
     }
 }
 

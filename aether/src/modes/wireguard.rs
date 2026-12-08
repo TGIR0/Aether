@@ -465,6 +465,7 @@ pub(crate) async fn run_wireguard(
         }
         let lasted = started.elapsed();
         consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, lasted);
+        crate::control::inc_reconnects();
         if consecutive_fails_on_peer >= MAX_CONSECUTIVE_FAILS && forced.is_none() {
             lastconn::record_failure(
                 &lastconn_path,

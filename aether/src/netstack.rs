@@ -378,9 +378,18 @@ impl Drop for UdpSender {
 #[derive(Clone)]
 pub struct StackHandle {
     cmd_tx: mpsc::Sender<Cmd>,
+    has_v4: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    has_v6: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StackHandle {
+    pub fn has_v4(&self) -> bool {
+        self.has_v4.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn has_v6(&self) -> bool {
+        self.has_v6.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub async fn open_tcp(&self, dst: SocketAddr) -> Result<TcpConn> {
         self.open_tcp_sized(dst, None, None).await
     }
@@ -449,6 +458,10 @@ impl StackHandle {
         v4: Option<(Ipv4Addr, u8)>,
         v6: Option<(Ipv6Addr, u8)>,
     ) -> Result<()> {
+        self.has_v4
+            .store(v4.is_some(), std::sync::atomic::Ordering::Relaxed);
+        self.has_v6
+            .store(v6.is_some(), std::sync::atomic::Ordering::Relaxed);
         self.cmd_tx
             .send(Cmd::SetAddrs { v4, v6 })
             .await
@@ -703,7 +716,11 @@ fn spawn_with_limits(
 
     tokio::spawn(run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx));
 
-    Ok(StackHandle { cmd_tx })
+    Ok(StackHandle {
+        cmd_tx,
+        has_v4: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v4.is_some())),
+        has_v6: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v6.is_some())),
+    })
 }
 
 fn alloc_port(p: &mut u16) -> u16 {

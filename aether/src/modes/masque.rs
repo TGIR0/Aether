@@ -385,6 +385,7 @@ pub(crate) async fn run_masque(
         let lasted = started.elapsed();
         strikes.ended(lasted);
         sni_strikes.using(&active_sni);
+        crate::control::inc_reconnects();
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
             Err(e) => {

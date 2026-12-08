@@ -1121,6 +1121,7 @@ pub async fn run_only(
     .await?;
     log::info!("[+] psiphon is ready; {listen} leaves through psiphon");
     announce(running.socks, "psiphon");
+    let _ready = crate::control::ReadyGuard::acquire();
 
     relay_to(running, listen, listener, http).await
 }
