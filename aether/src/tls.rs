@@ -460,15 +460,140 @@ fn load_windows_root_store(builder: &mut SslContextBuilder) -> usize {
     loaded
 }
 
+const CHROME_PQ_SIGALGS: &str = "mldsa44:mldsa65:mldsa87:ecdsa_secp256r1_sha256:\
+    rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:\
+    rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
+
+const FIREFOX_TLS13_CIPHERS: &str =
+    "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384";
+
+const FIREFOX_TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+    ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:\
+    ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:\
+    ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:\
+    AES128-SHA:AES256-SHA";
+
+const FIREFOX_PROFILE_SIGALGS: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:\
+    ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:\
+    rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_sha1:rsa_pkcs1_sha1";
+
+const SAFARI_TLS13_CIPHERS: &str =
+    "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
+
+const SAFARI_TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:\
+    ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:\
+    ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:\
+    ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:AES256-GCM-SHA384:AES128-GCM-SHA256:\
+    AES256-SHA:AES128-SHA";
+
+const SAFARI_PROFILE_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:\
+    rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:ecdsa_sha1:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:\
+    rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1";
+
+/// Built-in browser TLS ClientHello profiles selectable via `--tls-profile` / `AETHER_TLS_PROFILE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsProfile {
+    Chrome,
+    ChromeLegacy,
+    Firefox,
+    Safari,
+    Random,
+}
+
+impl TlsProfile {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chrome-pq" => Ok(Self::Chrome),
+            "chrome-legacy" | "legacy" => Ok(Self::ChromeLegacy),
+            "firefox" => Ok(Self::Firefox),
+            "safari" | "ios" => Ok(Self::Safari),
+            "random" | "auto" => Ok(Self::Random),
+            other => Err(AetherError::Tls(format!(
+                "{other:?} is not a supported TLS profile (chrome, chrome-legacy, firefox, safari, random)"
+            ))),
+        }
+    }
+}
+
+fn session_random_profile() -> TlsProfile {
+    use rand::RngExt;
+    static PICKED: std::sync::OnceLock<TlsProfile> = std::sync::OnceLock::new();
+    *PICKED.get_or_init(|| match rand::rng().random_range(0..3) {
+        0 => TlsProfile::Chrome,
+        1 => TlsProfile::Firefox,
+        _ => TlsProfile::Safari,
+    })
+}
+
+fn configured_profile() -> Result<Option<TlsProfile>> {
+    match listed("AETHER_TLS_PROFILE") {
+        Some(raw) => Ok(Some(TlsProfile::parse(&raw)?)),
+        None => Ok(None),
+    }
+}
+
 impl Fingerprint {
     pub fn chrome_pq() -> Self {
         Fingerprint {
             groups: "X25519MLKEM768:X25519:P-256:P-384".to_string(),
             grease_sigalgs: true,
+            sigalgs: Some(CHROME_PQ_SIGALGS.to_string()),
             cert_compression: Some("brotli".to_string()),
             alps: Some("new".to_string()),
             ech_grease: true,
             ..Self::default()
+        }
+    }
+
+    pub fn firefox() -> Self {
+        Fingerprint {
+            ciphers: Some(FIREFOX_TLS12_CIPHERS.to_string()),
+            tls13_ciphers: Some(FIREFOX_TLS13_CIPHERS.to_string()),
+            groups: "X25519MLKEM768:X25519:P-256:P-384:P-521".to_string(),
+            key_shares: Some("X25519MLKEM768:X25519:P-256".to_string()),
+            grease: false,
+            grease_sigalgs: false,
+            sigalgs: Some(FIREFOX_PROFILE_SIGALGS.to_string()),
+            cert_compression: Some("zlib:brotli:zstd".to_string()),
+            alps: None,
+            trust_anchors: None,
+            server_padding: None,
+            ech_grease: true,
+            ocsp_stapling: true,
+            sct: true,
+            session_ticket: false,
+            permute_extensions: false,
+        }
+    }
+
+    pub fn safari() -> Self {
+        Fingerprint {
+            ciphers: Some(SAFARI_TLS12_CIPHERS.to_string()),
+            tls13_ciphers: Some(SAFARI_TLS13_CIPHERS.to_string()),
+            groups: "X25519:P-256:P-384:P-521".to_string(),
+            key_shares: Some("X25519".to_string()),
+            grease: true,
+            grease_sigalgs: false,
+            sigalgs: Some(SAFARI_PROFILE_SIGALGS.to_string()),
+            cert_compression: Some("zlib".to_string()),
+            alps: None,
+            trust_anchors: None,
+            server_padding: None,
+            ech_grease: false,
+            ocsp_stapling: true,
+            sct: true,
+            session_ticket: false,
+            permute_extensions: false,
+        }
+    }
+
+    pub fn for_profile(profile: TlsProfile) -> Self {
+        match profile {
+            TlsProfile::Chrome => Self::chrome_pq(),
+            TlsProfile::ChromeLegacy => Self::default(),
+            TlsProfile::Firefox => Self::firefox(),
+            TlsProfile::Safari => Self::safari(),
+            TlsProfile::Random => Self::for_profile(session_random_profile()),
         }
     }
 }
@@ -482,40 +607,38 @@ fn listed(variable: &str) -> Option<String> {
 }
 
 impl Fingerprint {
-    /// The fingerprint the options give: --tls-ciphers (AETHER_TLS_CIPHERS), --tls13-ciphers
-    /// (AETHER_TLS13_CIPHERS), --tls-groups (AETHER_TLS_GROUPS), --tls-key-shares
-    /// (AETHER_TLS_KEY_SHARES), --disable-grease (AETHER_DISABLE_GREASE),
-    /// --enable-grease-sigalgs (AETHER_ENABLE_GREASE_SIGALGS), --tls-sigalgs
-    /// (AETHER_TLS_SIGALGS), --tls-cert-compression (AETHER_TLS_CERT_COMPRESSION), --tls-alps
-    /// (AETHER_TLS_ALPS), --tls-trust-anchors (AETHER_TLS_TRUST_ANCHORS), --tls-server-padding
-    /// (AETHER_TLS_SERVER_PADDING), --enable-ech-grease (AETHER_ENABLE_ECH_GREASE),
-    /// --disable-ocsp-stapling (AETHER_DISABLE_OCSP_STAPLING), --disable-sct
-    /// (AETHER_DISABLE_SCT), --disable-session-ticket (AETHER_DISABLE_SESSION_TICKET) and
-    /// --disable-extension-permutation (AETHER_DISABLE_EXTENSION_PERMUTATION).
+    /// The fingerprint the options give, starting from `--tls-profile` (or `--tls-chrome-pq`,
+    /// else Chrome's baseline) with every finer `--tls-*` flag overriding the chosen base.
     pub fn configured() -> Self {
         let on = |variable: &str| crate::settings::flag(variable);
-        let base = if on("AETHER_TLS_CHROME_PQ") {
-            Self::chrome_pq()
-        } else {
-            Self::default()
+        let base = match configured_profile() {
+            Ok(Some(profile)) => Self::for_profile(profile),
+            Ok(None) if on("AETHER_TLS_CHROME_PQ") => Self::chrome_pq(),
+            _ => Self::default(),
+        };
+        let custom_groups = listed("AETHER_TLS_GROUPS");
+        let key_shares = match listed("AETHER_TLS_KEY_SHARES") {
+            Some(ks) => Some(ks),
+            None if custom_groups.is_some() => None,
+            None => base.key_shares,
         };
         Fingerprint {
-            ciphers: TLS_CIPHERS.configured(),
-            tls13_ciphers: listed("AETHER_TLS13_CIPHERS"),
-            groups: listed("AETHER_TLS_GROUPS").unwrap_or(base.groups),
-            key_shares: listed("AETHER_TLS_KEY_SHARES"),
-            grease: !on("AETHER_DISABLE_GREASE"),
+            ciphers: TLS_CIPHERS.configured().or(base.ciphers),
+            tls13_ciphers: listed("AETHER_TLS13_CIPHERS").or(base.tls13_ciphers),
+            groups: custom_groups.unwrap_or(base.groups),
+            key_shares,
+            grease: base.grease && !on("AETHER_DISABLE_GREASE"),
             grease_sigalgs: base.grease_sigalgs || on("AETHER_ENABLE_GREASE_SIGALGS"),
-            sigalgs: listed("AETHER_TLS_SIGALGS"),
+            sigalgs: listed("AETHER_TLS_SIGALGS").or(base.sigalgs),
             cert_compression: listed("AETHER_TLS_CERT_COMPRESSION").or(base.cert_compression),
             alps: listed("AETHER_TLS_ALPS").or(base.alps),
-            trust_anchors: listed("AETHER_TLS_TRUST_ANCHORS"),
-            server_padding: listed("AETHER_TLS_SERVER_PADDING"),
+            trust_anchors: listed("AETHER_TLS_TRUST_ANCHORS").or(base.trust_anchors),
+            server_padding: listed("AETHER_TLS_SERVER_PADDING").or(base.server_padding),
             ech_grease: base.ech_grease || on("AETHER_ENABLE_ECH_GREASE"),
-            ocsp_stapling: !on("AETHER_DISABLE_OCSP_STAPLING"),
-            sct: !on("AETHER_DISABLE_SCT"),
-            session_ticket: !on("AETHER_DISABLE_SESSION_TICKET"),
-            permute_extensions: !on("AETHER_DISABLE_EXTENSION_PERMUTATION"),
+            ocsp_stapling: base.ocsp_stapling && !on("AETHER_DISABLE_OCSP_STAPLING"),
+            sct: base.sct && !on("AETHER_DISABLE_SCT"),
+            session_ticket: base.session_ticket && !on("AETHER_DISABLE_SESSION_TICKET"),
+            permute_extensions: base.permute_extensions && !on("AETHER_DISABLE_EXTENSION_PERMUTATION"),
         }
     }
 
@@ -1051,6 +1174,7 @@ pub fn check_tls_options() -> Result<()> {
         AetherError::Tls(format!("{flag}: {reason}"))
     };
     let tls = |error: boring::error::ErrorStack| AetherError::Tls(error.to_string());
+    configured_profile().map_err(|e| named("--tls-profile", e))?;
     let fingerprint = Fingerprint::configured();
     if let Some(list) = &fingerprint.ciphers {
         tls12_ciphers(list).map_err(|e| named(TLS_CIPHERS.flag, e))?;
@@ -1097,7 +1221,9 @@ pub fn prepare_quic(conn: &mut quiche::Connection) -> Result<()> {
 /// The variables of the options the handshakes are made with: those of the fingerprint, and
 /// for MASQUE --masque-sni and the carrier.
 #[cfg(test)]
-const OPTION_VARIABLES: [&str; 18] = [
+const OPTION_VARIABLES: [&str; 20] = [
+    "AETHER_TLS_PROFILE",
+    "AETHER_TLS_CHROME_PQ",
     "AETHER_TLS_CIPHERS",
     "AETHER_TLS13_CIPHERS",
     "AETHER_TLS_GROUPS",
@@ -1805,6 +1931,70 @@ mod tests {
         let pq = Fingerprint::chrome_pq();
         assert!(pq.groups.contains("X25519MLKEM768"));
         assert!(pq.ech_grease);
+    }
+
+    #[tokio::test]
+    async fn browser_profiles_produce_valid_wire_client_hellos_and_reject_unknown() {
+        let _held = hold_options().await;
+
+        assert!(TlsProfile::parse("unknown-browser").is_err());
+        crate::settings::set("AETHER_TLS_PROFILE", "not-a-profile");
+        assert!(check_tls_options().is_err());
+
+        // Chrome 131+ PQ profile on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "chrome");
+        check_tls_options().expect("chrome profile must pass validation");
+        let chrome_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert!(chrome_hello.has_grease());
+        assert!(chrome_hello.has_grease_signature_algorithm());
+        assert_eq!(chrome_hello.groups(), [0x11ec, 0x001d, 0x0017, 0x0018]);
+        assert_eq!(chrome_hello.cert_compression(), [2]);
+        assert_eq!(chrome_hello.alps(0x44cd), Some(vec![b"h2".to_vec()]));
+        assert!(chrome_hello.offers_ech());
+
+        // Firefox 133+ PQ profile on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "firefox");
+        check_tls_options().expect("firefox profile must pass validation");
+        let ff_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert!(!ff_hello.has_grease());
+        assert_eq!(ff_hello.tls13_suites(), [0x1301, 0x1303, 0x1302]);
+        assert_eq!(ff_hello.groups(), [0x11ec, 0x001d, 0x0017, 0x0018, 0x0019]);
+        assert_eq!(ff_hello.key_shares(), [0x11ec, 0x001d, 0x0017]);
+        assert_eq!(ff_hello.cert_compression(), [1, 2, 3]);
+        assert_eq!(ff_hello.alps(0x44cd), None);
+        assert!(ff_hello.offers_ech());
+        assert!(!ff_hello.has_extension(35));
+
+        // Safari 18 profile on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "safari");
+        check_tls_options().expect("safari profile must pass validation");
+        let safari_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert!(safari_hello.has_grease());
+        assert!(!safari_hello.has_grease_signature_algorithm());
+        assert_eq!(safari_hello.tls13_suites(), [0x1301, 0x1302, 0x1303]);
+        assert_eq!(safari_hello.groups(), [0x001d, 0x0017, 0x0018, 0x0019]);
+        assert_eq!(safari_hello.key_shares(), [0x001d]);
+        assert_eq!(safari_hello.cert_compression(), [1]);
+        assert!(!safari_hello.offers_ech());
+
+        // Overriding --tls-groups on a profile with custom key_shares must not fail validation.
+        crate::settings::set("AETHER_TLS_PROFILE", "firefox");
+        crate::settings::set("AETHER_TLS_GROUPS", "P-256:X25519");
+        check_tls_options().expect("group override clears incompatible profile key_shares");
+        assert!(Fingerprint::configured().key_shares.is_none());
+        crate::settings::remove("AETHER_TLS_GROUPS");
+
+        // Random profile always resolves to a single consistent real browser profile per session.
+        crate::settings::set("AETHER_TLS_PROFILE", "random");
+        check_tls_options().expect("random profile must pass validation");
+        let first = Fingerprint::configured();
+        let second = Fingerprint::configured();
+        assert_eq!(first, second, "random profile must stay consistent between apply and prepare");
+        assert!(
+            first == Fingerprint::chrome_pq()
+                || first == Fingerprint::firefox()
+                || first == Fingerprint::safari()
+        );
     }
 
     #[tokio::test]
