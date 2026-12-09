@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::error::{AetherError, Result};
-use crate::modes::masque::{masque_reconnect_delay, quick_verify_masque_peer, run_masque_tunnel};
+use crate::modes::masque::{
+    h2_pool_extra_peers, masque_reconnect_delay, quick_verify_masque_peer_rtt,
+    run_masque_tunnel_with_peers,
+};
 use crate::modes::{Listeners, TunnelError};
 use crate::{account, lastconn, noize, prober, tls};
 
@@ -428,9 +431,8 @@ async fn probe_wave_step(
             let ech = tls::session_ech();
             let nz = noize_cfg.clone();
             async move {
-                let started = Instant::now();
-                let ok = quick_verify_masque_peer(&id, peer, ech, nz).await;
-                (peer, ok, started.elapsed().as_millis() as u64)
+                let rtt = quick_verify_masque_peer_rtt(&id, peer, ech, nz).await;
+                (peer, rtt.map(|d| d.as_millis() as u64))
             }
         })
         .buffer_unordered(limit);
@@ -447,12 +449,12 @@ async fn probe_wave_step(
             },
             None => probing.next().await,
         };
-        let Some((peer, ok, rtt_ms)) = next_item else {
+        let Some((peer, maybe_rtt)) = next_item else {
             break;
         };
-        if !ok {
+        let Some(rtt_ms) = maybe_rtt else {
             continue;
-        }
+        };
         hits += 1;
         if best.is_none_or(|(_, best_rtt)| rtt_ms < best_rtt) {
             best = Some((peer, rtt_ms));
@@ -570,11 +572,15 @@ pub(crate) async fn run(
                     saved.frag_mode
                 );
                 apply_profile_settings(&saved);
-                let verify_started = Instant::now();
-                if quick_verify_masque_peer(&identity, peer, tls::session_ech(), noize_cfg.clone())
-                    .await
+                if let Some(live_rtt_dur) = quick_verify_masque_peer_rtt(
+                    &identity,
+                    peer,
+                    tls::session_ech(),
+                    noize_cfg.clone(),
+                )
+                .await
                 {
-                    let live_rtt = verify_started.elapsed().as_millis() as u64;
+                    let live_rtt = live_rtt_dur.as_millis() as u64;
                     if cached_rtt_acceptable(live_rtt, forced_peer) {
                         log::info!(
                             "[+] auto: cached strategy verified ({live_rtt}ms); skipping scan"
@@ -654,9 +660,11 @@ pub(crate) async fn run(
         };
 
         let started = Instant::now();
-        let ended = run_masque_tunnel(
+        let extra_peers = h2_pool_extra_peers(&lastconn_path, peer, forced_peer.is_some());
+        let ended = run_masque_tunnel_with_peers(
             &identity,
             peer,
+            &extra_peers,
             tls::session_ech(),
             noize_cfg.clone(),
             &listeners,

@@ -980,6 +980,36 @@ fn pad_client_initial(buf: &mut [u8], written: usize, budget: usize) -> usize {
     written + extra
 }
 
+const QUIC_SESSION_CACHE_MAX: usize = 16;
+
+type QuicSessionMap = HashMap<(String, bool), Vec<u8>>;
+
+fn quic_session_cache() -> &'static parking_lot::Mutex<QuicSessionMap> {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<QuicSessionMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn load_quic_session(sni: &str, ech: bool) -> Option<Vec<u8>> {
+    quic_session_cache()
+        .lock()
+        .get(&(sni.to_string(), ech))
+        .cloned()
+}
+
+fn store_quic_session(sni: &str, ech: bool, ticket: &[u8]) {
+    if ticket.is_empty() || ticket.len() > 16 * 1024 {
+        return;
+    }
+    let mut guard = quic_session_cache().lock();
+    if guard.len() >= QUIC_SESSION_CACHE_MAX && !guard.contains_key(&(sni.to_string(), ech)) {
+        if let Some(oldest) = guard.keys().next().cloned() {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert((sni.to_string(), ech), ticket.to_vec());
+}
+
 /// A QUIC connection to `peer`, named `sni` in its ClientHello, ready for its first packet: on it
 /// what the fingerprint sets on each connection (see `tls::prepare_quic`), and the ECH key `ech`
 /// when there is one. A key that cannot be set fails the connection.
@@ -997,6 +1027,14 @@ fn connect(
     tls::prepare_quic(&mut conn)?;
     if let Some(ech) = ech {
         tls::inject_ech(&mut conn, ech)?;
+    }
+    if !peer.ip().is_loopback() && tls::Fingerprint::configured().session_ticket {
+        if let Some(ticket) = load_quic_session(sni, ech.is_some()) {
+            match conn.set_session(&ticket) {
+                Ok(()) => log::debug!("[quic] offering cached tls session ticket ({} bytes)", ticket.len()),
+                Err(e) => log::debug!("[quic] set_session rejected cached ticket: {e}"),
+            }
+        }
     }
     Ok(conn)
 }
@@ -1672,6 +1710,7 @@ pub async fn run(
     let mut capsules = CapsuleParser::new();
     let mut established_ever = false;
     let mut ech_retried = false;
+    let mut session_cached = false;
 
     noize::pre_handshake(active_sock.as_ref(), peer, &cfg.noize).await;
 
@@ -1830,7 +1869,8 @@ pub async fn run(
 
             _ = probe_interval.tick(), if data_check && !ready_fired => {
                 if let Some(sid) = req_stream {
-                    if encode_ip_datagram_into(sid, &probe_packet, &mut enc_buf).is_ok() {
+                    let probe = masque::build_dns_probe_packet(cfg.local_ipv4);
+                    if encode_ip_datagram_into(sid, &probe, &mut enc_buf).is_ok() {
                         if let Err(e) = conn.dgram_send(&enc_buf) {
                             log::trace!("data-plane probe send: {e}");
                         }
@@ -1953,6 +1993,18 @@ pub async fn run(
             }
         }
 
+        if conn.is_established() && !session_cached && !peer.ip().is_loopback() {
+            if let Some(ticket) = conn.session() {
+                store_quic_session(&cfg.sni, current_ech.is_some(), ticket);
+                session_cached = true;
+                log::debug!(
+                    "[quic] cached tls session ticket ({} bytes, resumed={})",
+                    ticket.len(),
+                    conn.is_resumed()
+                );
+            }
+        }
+
         if conn.is_established() && h3_conn.is_none() {
             // Nothing goes over a handshake that went without the key it was given.
             if current_ech.is_some() && !tls::ech_accepted(&mut conn) {
@@ -1962,8 +2014,9 @@ pub async fn run(
             log_or_debug(
                 quiet,
                 format!(
-                    "quic handshake established; alpn={}",
-                    String::from_utf8_lossy(conn.application_proto())
+                    "quic handshake established; alpn={} resumed={}",
+                    String::from_utf8_lossy(conn.application_proto()),
+                    conn.is_resumed()
                 ),
             );
             let mut h3c = h3::Connection::with_transport(&mut conn, &h3_config)?;
@@ -2013,12 +2066,11 @@ pub async fn run(
                 &mut h3_body_buf,
             )?;
             // Send first validation probe immediately upon connect-ip 200 instead of waiting 700ms.
-            if connect_ip_ready
-                && data_check
-                && !ready_fired
-                && encode_ip_datagram_into(sid, &probe_packet, &mut enc_buf).is_ok()
-            {
-                let _ = conn.dgram_send(&enc_buf);
+            if connect_ip_ready && data_check && !ready_fired {
+                let probe = masque::build_dns_probe_packet(cfg.local_ipv4);
+                if encode_ip_datagram_into(sid, &probe, &mut enc_buf).is_ok() {
+                    let _ = conn.dgram_send(&enc_buf);
+                }
             }
         }
 
@@ -2056,8 +2108,9 @@ pub async fn run(
                         .to_string(),
                 );
             } else if let Some(sid) = req_stream {
-                // Chain the next probe immediately upon reply (matching verify_masque) to cut bring-up by ~600ms.
-                if encode_ip_datagram_into(sid, &probe_packet, &mut enc_buf).is_ok() {
+                // Chain a fresh probe immediately upon reply so edge/1.1.1.1 never deduplicates it.
+                let probe = masque::build_dns_probe_packet(cfg.local_ipv4);
+                if encode_ip_datagram_into(sid, &probe, &mut enc_buf).is_ok() {
                     let _ = conn.dgram_send(&enc_buf);
                 }
             }
@@ -2815,11 +2868,11 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let mut req_stream: Option<u64> = None;
 
     let data_check = masque::data_check_enabled();
-    let probe_packet = masque::build_dns_probe_packet(p.local_ipv4);
     let mut connect_ip_ok = false;
     let mut last_probe = Instant::now();
     let mut dgram_buf = vec![0u8; 65535];
     let mut probe_successes: u32 = 0;
+    let mut session_cached = false;
 
     let start = Instant::now();
     let deadline = start + p.timeout;
@@ -2879,6 +2932,18 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
             }
         }
 
+        if conn.is_established() && !session_cached && !p.peer.ip().is_loopback() {
+            if let Some(ticket) = conn.session() {
+                store_quic_session(&p.sni, p.ech_config_list.is_some(), ticket);
+                session_cached = true;
+                log::debug!(
+                    "[quic] cached tls session ticket ({} bytes, resumed={})",
+                    ticket.len(),
+                    conn.is_resumed()
+                );
+            }
+        }
+
         if conn.is_established() && h3_conn.is_none() {
             // As in the tunnel: nothing goes over a handshake that went without its key.
             if p.ech_config_list.is_some() && !tls::ech_accepted(&mut conn) {
@@ -2899,12 +2964,19 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
                             if h.name() == b":status" {
                                 if h.value() == b"200" {
                                     if !data_check {
-                                        return Ok(start.elapsed());
+                                        let rtt = conn
+                                            .path_stats()
+                                            .next()
+                                            .map(|ps| ps.rtt)
+                                            .filter(|d| !d.is_zero())
+                                            .unwrap_or_else(|| start.elapsed());
+                                        return Ok(rtt);
                                     }
                                     connect_ip_ok = true;
                                     if let Some(sid) = req_stream {
+                                        let probe = masque::build_dns_probe_packet(p.local_ipv4);
                                         if let Ok(framed) =
-                                            masque::encode_ip_datagram(sid, &probe_packet)
+                                            masque::encode_ip_datagram(sid, &probe)
                                         {
                                             let _ = conn.dgram_send(&framed);
                                         }
@@ -2928,7 +3000,8 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
         if connect_ip_ok {
             if last_probe.elapsed() >= Duration::from_millis(700) {
                 if let Some(sid) = req_stream {
-                    if let Ok(framed) = masque::encode_ip_datagram(sid, &probe_packet) {
+                    let probe = masque::build_dns_probe_packet(p.local_ipv4);
+                    if let Ok(framed) = masque::encode_ip_datagram(sid, &probe) {
                         let _ = conn.dgram_send(&framed);
                     }
                 }
@@ -2942,9 +3015,25 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
                             if let Ok(Some(_)) = masque::decode_ip_datagram(&dgram_buf[..n], sid) {
                                 probe_successes += 1;
                                 if probe_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
-                                    return Ok(start.elapsed());
+                                    if !session_cached && !p.peer.ip().is_loopback() {
+                                        if let Some(ticket) = conn.session() {
+                                            store_quic_session(
+                                                &p.sni,
+                                                p.ech_config_list.is_some(),
+                                                ticket,
+                                            );
+                                        }
+                                    }
+                                    let rtt = conn
+                                        .path_stats()
+                                        .next()
+                                        .map(|ps| ps.rtt)
+                                        .filter(|d| !d.is_zero())
+                                        .unwrap_or_else(|| start.elapsed());
+                                    return Ok(rtt);
                                 }
-                                if let Ok(framed) = masque::encode_ip_datagram(sid, &probe_packet) {
+                                let probe = masque::build_dns_probe_packet(p.local_ipv4);
+                                if let Ok(framed) = masque::encode_ip_datagram(sid, &probe) {
                                     let _ = conn.dgram_send(&framed);
                                 }
                                 last_probe = Instant::now();
@@ -4891,5 +4980,24 @@ mod quic_datapath_tests {
             pad_client_initial(&mut coalesced, orig_len, MAX_DATAGRAM_SIZE),
             orig_len
         );
+    }
+
+    #[test]
+    fn quic_session_cache_stores_filters_and_bounds_entries() {
+        let sni = "unit-test-quic-session.example";
+        store_quic_session(sni, false, &[]);
+        assert!(load_quic_session(sni, false).is_none());
+        store_quic_session(sni, false, &vec![0x5a; 16 * 1024 + 1]);
+        assert!(load_quic_session(sni, false).is_none());
+
+        store_quic_session(sni, false, &[1, 2, 3, 4]);
+        store_quic_session(sni, true, &[5, 6, 7]);
+        assert_eq!(load_quic_session(sni, false).as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(load_quic_session(sni, true).as_deref(), Some(&[5, 6, 7][..]));
+
+        for i in 0..(QUIC_SESSION_CACHE_MAX + 4) {
+            store_quic_session(&format!("bound-{i}.example"), false, &[i as u8, 9]);
+        }
+        assert!(quic_session_cache().lock().len() <= QUIC_SESSION_CACHE_MAX);
     }
 }

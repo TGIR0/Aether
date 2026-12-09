@@ -96,17 +96,17 @@ fn masque_carrier() -> &'static str {
     }
 }
 
-pub(crate) async fn quick_verify_masque_peer(
+pub(crate) async fn quick_verify_masque_peer_rtt(
     identity: &account::Identity,
     peer: SocketAddr,
     ech: Option<Vec<u8>>,
     noize: noize::NoizeConfig,
-) -> bool {
+) -> Option<std::time::Duration> {
     let sni = match quic::masque_sni() {
         Ok(sni) => sni,
         Err(e) => {
             log::warn!("[-] {e}");
-            return false;
+            return None;
         }
     };
     let vp = quic::VerifyParams {
@@ -127,12 +127,12 @@ pub(crate) async fn quick_verify_masque_peer(
             masque_h2::h2_peer(peer)
         } else {
             if peer.is_ipv6() {
-                return false;
+                return None;
             }
             let target = crate::oob_quic::oob_h2_peer(peer);
             // Distinct --oob-h2-peer cannot verify reachability of a different cached QUIC IP.
             if target.ip() != peer.ip() {
-                return false;
+                return None;
             }
             target
         };
@@ -152,10 +152,21 @@ pub(crate) async fn quick_verify_masque_peer(
         };
         return masque_h2::verify_h2(&cfg, std::time::Duration::from_secs(5))
             .await
-            .is_ok();
+            .ok();
     }
 
-    quic::verify_masque(&vp).await.is_ok()
+    quic::verify_masque(&vp).await.ok()
+}
+
+pub(crate) async fn quick_verify_masque_peer(
+    identity: &account::Identity,
+    peer: SocketAddr,
+    ech: Option<Vec<u8>>,
+    noize: noize::NoizeConfig,
+) -> bool {
+    quick_verify_masque_peer_rtt(identity, peer, ech, noize)
+        .await
+        .is_some()
 }
 
 fn pinned_peer() -> Option<String> {
@@ -372,9 +383,11 @@ pub(crate) async fn run_masque(
                 run_gool_tunnel(&identity, peer, tls::session_ech(), &listeners, path).await
             }
             None => {
-                run_masque_tunnel(
+                let extra_peers = h2_pool_extra_peers(&lastconn_path, peer, forced.is_some());
+                run_masque_tunnel_with_peers(
                     &identity,
                     peer,
+                    &extra_peers,
                     tls::session_ech(),
                     noize_config(),
                     &listeners,
@@ -645,9 +658,61 @@ pub(crate) async fn establish_masque(
     })
 }
 
+pub(crate) fn h2_pool_extra_peers(
+    lastconn_path: &str,
+    primary: SocketAddr,
+    forced: bool,
+) -> Vec<SocketAddr> {
+    if forced
+        || !masque_h2::enabled()
+        || crate::h2_pool::configured_pool_size() <= 1
+        || primary.ip().is_loopback()
+        || crate::settings::var("AETHER_MASQUE_H2_PEER").is_ok()
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let family = if primary.is_ipv6() {
+        prober::IpScan::V6
+    } else {
+        prober::IpScan::V4
+    };
+    if let Some(cached) = lastconn::load(lastconn_path) {
+        out.extend(lastconn::usable_peers_for_family(
+            &cached,
+            lastconn::CARRIER_MASQUE_H2,
+            family,
+        ));
+    }
+    out
+}
+
+fn h2_pool_slot_peers(primary: SocketAddr, extra_peers: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut peers = vec![primary];
+    let mut seen = HashSet::new();
+    seen.insert(primary.ip());
+    for &cand in extra_peers {
+        if cand.is_ipv4() == primary.is_ipv4() && seen.insert(cand.ip()) {
+            peers.push(cand);
+        }
+    }
+    peers
+}
+
 pub(crate) async fn run_masque_tunnel(
     identity: &account::Identity,
     peer: SocketAddr,
+    ech: Option<Vec<u8>>,
+    noize: noize::NoizeConfig,
+    listeners: &Listeners,
+) -> Result<()> {
+    run_masque_tunnel_with_peers(identity, peer, &[], ech, noize, listeners).await
+}
+
+pub(crate) async fn run_masque_tunnel_with_peers(
+    identity: &account::Identity,
+    peer: SocketAddr,
+    extra_peers: &[SocketAddr],
     ech: Option<Vec<u8>>,
     noize: noize::NoizeConfig,
     listeners: &Listeners,
@@ -662,7 +727,7 @@ pub(crate) async fn run_masque_tunnel(
     }
 
     if h2 && crate::h2_pool::configured_pool_size() > 1 {
-        return run_masque_h2_pool(identity, dial, ech, noize, listeners).await;
+        return run_masque_h2_pool(identity, dial, extra_peers, ech, noize, listeners).await;
     }
 
     let mut hop = establish_masque(
@@ -739,6 +804,7 @@ fn h2_pool_respawn_backoff(consecutive_fails: u32) -> std::time::Duration {
 async fn run_masque_h2_pool(
     identity: &account::Identity,
     primary: SocketAddr,
+    extra_peers: &[SocketAddr],
     ech: Option<Vec<u8>>,
     noize: noize::NoizeConfig,
     listeners: &Listeners,
@@ -753,9 +819,11 @@ async fn run_masque_h2_pool(
     }
     let mtu = masque_tunnel_mtu();
     let startup = masque_startup_timeout();
+    let candidate_peers = h2_pool_slot_peers(primary, extra_peers);
 
     let mut futs = Vec::with_capacity(want);
     for idx in 0..want {
+        let target = candidate_peers[idx % candidate_peers.len()];
         let ech_i = ech.clone();
         let noize_i = noize.clone();
         futs.push(async move {
@@ -763,32 +831,69 @@ async fn run_masque_h2_pool(
                 tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 120)).await;
             }
             let label = format!("masque-h2-{idx}");
-            establish_masque(
+            // Bound secondary edge startup so a stale cached peer fails over to primary quickly.
+            let target_startup = if target != primary {
+                startup.min(std::time::Duration::from_secs(4))
+            } else {
+                startup
+            };
+            match establish_masque(
                 identity,
                 Hop {
-                    peer: primary,
-                    ech: ech_i,
-                    noize: noize_i,
+                    peer: target,
+                    ech: ech_i.clone(),
+                    noize: noize_i.clone(),
                     h2: true,
                     mtu,
                     datagram: quic::MAX_DATAGRAM_SIZE,
                     version_bait: false,
                     fragment: true,
-                    startup,
+                    startup: target_startup,
                     label: &label,
                     tun: None,
                 },
             )
             .await
+            {
+                Ok(hop) => Ok((target, hop)),
+                Err(e) if target != primary => {
+                    log::debug!(
+                        "[-] masque h2 pool slot {idx} edge {target} failed ({e}); falling back to {primary}"
+                    );
+                    establish_masque(
+                        identity,
+                        Hop {
+                            peer: primary,
+                            ech: ech_i,
+                            noize: noize_i,
+                            h2: true,
+                            mtu,
+                            datagram: quic::MAX_DATAGRAM_SIZE,
+                            version_bait: false,
+                            fragment: true,
+                            startup,
+                            label: &label,
+                            tun: None,
+                        },
+                    )
+                    .await
+                    .map(|hop| (primary, hop))
+                }
+                Err(e) => Err(e),
+            }
         });
     }
 
     let results = futures::future::join_all(futs).await;
     let mut hops = Vec::new();
+    let mut slot_peers = Vec::new();
     let mut first_err: Option<AetherError> = None;
     for res in results {
         match res {
-            Ok(hop) => hops.push(hop),
+            Ok((peer_used, hop)) => {
+                slot_peers.push(peer_used);
+                hops.push(hop);
+            }
             Err(e) => {
                 log::warn!("[-] masque h2 pool slot failed: {e}");
                 if first_err.is_none() {
@@ -803,8 +908,10 @@ async fn run_masque_h2_pool(
     }
 
     let pool_len = hops.len();
+    let distinct_edges: HashSet<IpAddr> = slot_peers.iter().map(SocketAddr::ip).collect();
     log::info!(
-        "[+] masque h2 pool: {pool_len}/{want} tunnels ready (flow-sharded)"
+        "[+] masque h2 pool: {pool_len}/{want} tunnels ready across {} edge(s) (flow-sharded)",
+        distinct_edges.len()
     );
 
     let stacks: Vec<netstack::StackHandle> = hops.iter().map(|h| h.stack.clone()).collect();
@@ -815,7 +922,7 @@ async fn run_masque_h2_pool(
     exitloc::settle(&primary_stack, &policy, "masque").await?;
 
     let make_exit = |idx: usize, exit: TunnelExit| async move { (idx, exit.await) };
-    let make_respawn = |idx: usize, delay: std::time::Duration| {
+    let make_respawn = |idx: usize, target: SocketAddr, delay: std::time::Duration| {
         let ech_i = ech.clone();
         let noize_i = noize.clone();
         async move {
@@ -824,7 +931,7 @@ async fn run_masque_h2_pool(
             let outcome = establish_masque(
                 identity,
                 Hop {
-                    peer: primary,
+                    peer: target,
                     ech: ech_i,
                     noize: noize_i,
                     h2: true,
@@ -925,8 +1032,11 @@ async fn run_masque_h2_pool(
                             slot_fails[idx] = slot_fails[idx].saturating_add(1);
                         }
                         if slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
+                            if slot_fails[idx] >= 2 {
+                                slot_peers[idx] = primary;
+                            }
                             let delay = h2_pool_respawn_backoff(slot_fails[idx]);
-                            respawns.push(make_respawn(idx, delay));
+                            respawns.push(make_respawn(idx, slot_peers[idx], delay));
                         }
                     }
                     None => break,
@@ -961,8 +1071,11 @@ async fn run_masque_h2_pool(
                                 slot_fails[idx]
                             );
                             if pool.alive_count() > 0 && slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
+                                if slot_fails[idx] >= 2 {
+                                    slot_peers[idx] = primary;
+                                }
                                 let delay = h2_pool_respawn_backoff(slot_fails[idx]);
-                                respawns.push(make_respawn(idx, delay));
+                                respawns.push(make_respawn(idx, slot_peers[idx], delay));
                             }
                         }
                     }
@@ -997,6 +1110,27 @@ mod tests {
         assert_eq!(h2_pool_respawn_backoff(3), std::time::Duration::from_secs(5));
         assert_eq!(h2_pool_respawn_backoff(4), std::time::Duration::from_secs(10));
         assert_eq!(h2_pool_respawn_backoff(99), std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn h2_pool_slot_peers_deduplicates_ips_and_leads_with_primary() {
+        let primary: SocketAddr = "162.159.198.1:443".parse().unwrap();
+        let extras: Vec<SocketAddr> = vec![
+            "162.159.198.1:4443".parse().unwrap(),
+            "162.159.198.2:443".parse().unwrap(),
+            "[2606:4700:103::1]:443".parse().unwrap(),
+            "162.159.199.1:443".parse().unwrap(),
+            "162.159.198.2:8095".parse().unwrap(),
+        ];
+        let peers = h2_pool_slot_peers(primary, &extras);
+        assert_eq!(
+            peers,
+            vec![
+                "162.159.198.1:443".parse().unwrap(),
+                "162.159.198.2:443".parse().unwrap(),
+                "162.159.199.1:443".parse().unwrap(),
+            ]
+        );
     }
 
     #[test]

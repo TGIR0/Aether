@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boring::pkey::PKey;
-use boring::ssl::{SslConnector, SslMethod};
+use boring::ssl::{NameType, SslConnector, SslMethod, SslSession, SslSessionCacheMode};
 use boring::x509::X509;
 use bytes::{Bytes, BytesMut};
 use http::Method;
@@ -202,34 +202,141 @@ pub fn h2_peer(quic_peer: SocketAddr) -> SocketAddr {
     quic_peer
 }
 
-fn build_tls(cfg: &H2TunnelConfig) -> Result<boring::ssl::ConnectConfiguration> {
+const H2_TLS_CTX_CACHE_MAX: usize = 8;
+const H2_TLS_SESSION_CACHE_MAX: usize = 16;
+
+#[derive(PartialEq, Eq)]
+struct H2TlsKey {
+    fingerprint: tls::Fingerprint,
+    pin_endpoint: bool,
+    pins_ptr: usize,
+    pins_len: usize,
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+}
+
+impl H2TlsKey {
+    fn from_cfg(cfg: &H2TunnelConfig, fingerprint: &tls::Fingerprint) -> Self {
+        Self {
+            fingerprint: fingerprint.clone(),
+            pin_endpoint: cfg.pin_endpoint,
+            pins_ptr: cfg.expected_pins.as_ptr() as usize,
+            pins_len: cfg.expected_pins.len(),
+            cert_pem: cfg.cert_pem.clone(),
+            key_pem: cfg.key_pem.clone(),
+        }
+    }
+}
+
+type H2SessionMap = HashMap<(String, bool), SslSession>;
+type H2TlsCache = Vec<(H2TlsKey, Arc<H2TlsSlot>)>;
+
+struct H2TlsSlot {
+    connector: SslConnector,
+    sessions: Arc<parking_lot::Mutex<H2SessionMap>>,
+}
+
+fn h2_tls_cache() -> &'static parking_lot::Mutex<H2TlsCache> {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<H2TlsCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
+}
+
+fn get_or_build_tls_slot(
+    cfg: &H2TunnelConfig,
+    fingerprint: &tls::Fingerprint,
+) -> Result<Arc<H2TlsSlot>> {
+    let key = H2TlsKey::from_cfg(cfg, fingerprint);
+    {
+        let cache = h2_tls_cache().lock();
+        if let Some((_, slot)) = cache.iter().find(|(k, _)| k == &key) {
+            return Ok(Arc::clone(slot));
+        }
+    }
+
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
 
     // The core's TLS fingerprint, with what the TLS options change of it.
-    let fingerprint = tls::Fingerprint::configured();
     fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
 
     let cert = X509::from_pem(&cfg.cert_pem).map_err(|e| AetherError::Tls(e.to_string()))?;
-    let key =
+    let key_obj =
         PKey::private_key_from_pem(&cfg.key_pem).map_err(|e| AetherError::Tls(e.to_string()))?;
     builder
         .set_certificate(&cert)
         .map_err(|e| AetherError::Tls(e.to_string()))?;
     builder
-        .set_private_key(&key)
+        .set_private_key(&key_obj)
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
     tls::install_verification(&mut builder, cfg.pin_endpoint, cfg.expected_pins)?;
 
-    let connector = builder.build();
-    let mut config = connector
+    let sessions: Arc<parking_lot::Mutex<HashMap<(String, bool), SslSession>>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    if fingerprint.session_ticket {
+        builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+        let cb_sessions = Arc::clone(&sessions);
+        builder.set_new_session_callback(move |ssl, session| {
+            let sni = ssl
+                .servername(NameType::HOST_NAME)
+                .unwrap_or("")
+                .to_string();
+            let ech = ssl.ech_accepted();
+            let mut guard = cb_sessions.lock();
+            if guard.len() >= H2_TLS_SESSION_CACHE_MAX && !guard.contains_key(&(sni.clone(), ech))
+            {
+                if let Some(oldest) = guard.keys().next().cloned() {
+                    guard.remove(&oldest);
+                }
+            }
+            guard.insert((sni.clone(), ech), session);
+            log::debug!("[h2] cached tls session ticket (sni={sni}, ech={ech})");
+        });
+    }
+
+    let slot = Arc::new(H2TlsSlot {
+        connector: builder.build(),
+        sessions,
+    });
+
+    let mut cache = h2_tls_cache().lock();
+    if let Some((_, existing)) = cache.iter().find(|(k, _)| k == &key) {
+        return Ok(Arc::clone(existing));
+    }
+    if cache.len() >= H2_TLS_CTX_CACHE_MAX {
+        cache.remove(0);
+    }
+    cache.push((key, Arc::clone(&slot)));
+    Ok(slot)
+}
+
+fn build_tls(cfg: &H2TunnelConfig, ech_enabled: bool) -> Result<boring::ssl::ConnectConfiguration> {
+    let fingerprint = tls::Fingerprint::configured();
+    let slot = get_or_build_tls_slot(cfg, &fingerprint)?;
+    let mut config = slot
+        .connector
         .configure()
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
     config.set_verify_hostname(false);
     config.set_use_server_name_indication(true);
     fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
+
+    if !cfg.peer.ip().is_loopback() && fingerprint.session_ticket {
+        let cached = slot
+            .sessions
+            .lock()
+            .get(&(cfg.sni.clone(), ech_enabled))
+            .map(|s| s.to_owned());
+        if let Some(sess) = cached {
+            // SAFETY: `sess` was stored by `slot.connector`'s own `set_new_session_callback`,
+            // guaranteeing it belongs to the same `SslContext` as `config`.
+            match unsafe { config.set_session(&sess) } {
+                Ok(()) => log::debug!("[h2] offering cached tls session ticket (sni={}, ech={ech_enabled})", cfg.sni),
+                Err(e) => log::debug!("[h2] set_session rejected cached ticket: {e}"),
+            }
+        }
+    }
 
     Ok(config)
 }
@@ -348,7 +455,7 @@ async fn connect_tls(
 
     loop {
         let fallback_stage = stages[stage_idx];
-        let mut tls_config = build_tls(cfg)?;
+        let mut tls_config = build_tls(cfg, ech.is_some())?;
         if let Some(list) = &ech {
             // BoringSSL takes a key it offers nothing from, and the name would go in the clear.
             tls::ensure_offerable(list)?;
@@ -393,6 +500,7 @@ async fn connect_tls(
                 if use_sticky {
                     LEARNED_FRAGMENT_STAGE.store(fallback_stage, Ordering::Relaxed);
                 }
+                log::debug!("[h2] tls session resumed={}", tls.ssl().session_reused());
                 return Ok(tls);
             }
             Ok(Err(e)) => {
@@ -508,6 +616,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
 
         let mut h2 = drive_until(&mut connection, h2.ready(), "h2 ready").await?;
         let req = build_connect_request(cfg)?;
+        let req_sent = Instant::now();
         let (resp_fut, mut send_stream) = h2
             .send_request(req, false)
             .map_err(|e| AetherError::Masque(format!("send_request: {e}")))?;
@@ -522,7 +631,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
         check_capsule_protocol(response.headers())?;
 
         if !data_check {
-            let rtt = start.elapsed();
+            let rtt = req_sent.elapsed();
             let _ = send_stream.send_data(Bytes::new(), true);
             drop(send_stream);
             drop(response);
@@ -535,10 +644,12 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
         let mut capsules = CapsuleParser::new();
         // Each probe uses a fresh IP ID, UDP src port, and DNS tx_id so edge/1.1.1.1
         // never deduplicates the follow-up probe and stalls on the 700ms resend timer.
+        let mut probe_sent = Instant::now();
         let framed = masque::encode_datagram_capsule(&masque::build_dns_probe_packet(cfg.local_ipv4));
         send_capsule_driving(&mut send_stream, Bytes::from(framed), &mut connection).await?;
 
         let mut probe_successes: u32 = 0;
+        let mut best_probe_rtt: Option<Duration> = None;
         let mut resend = tokio::time::interval_at(
             tokio::time::Instant::now() + DATA_PROBE_RESEND,
             DATA_PROBE_RESEND,
@@ -567,9 +678,13 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                                         if masque::strip_datagram_context_owned(payload).is_none() {
                                             continue;
                                         }
+                                        let sample_rtt = probe_sent.elapsed();
+                                        best_probe_rtt = Some(
+                                            best_probe_rtt.map_or(sample_rtt, |prev| prev.min(sample_rtt)),
+                                        );
                                         probe_successes += 1;
                                         if probe_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
-                                            let rtt = start.elapsed();
+                                            let rtt = best_probe_rtt.unwrap_or_else(|| start.elapsed());
                                             let _ = send_stream.send_data(Bytes::new(), true);
                                             drop(send_stream);
                                             drop(recv_body);
@@ -577,6 +692,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                                             let _ = tokio::time::timeout(PROBE_CLOSE_GRACE, &mut connection).await;
                                             return Ok(rtt);
                                         }
+                                        probe_sent = Instant::now();
                                         let framed = masque::encode_datagram_capsule(
                                             &masque::build_dns_probe_packet(cfg.local_ipv4),
                                         );
@@ -598,6 +714,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                 }
 
                 _ = resend.tick() => {
+                    probe_sent = Instant::now();
                     let framed = masque::encode_datagram_capsule(
                         &masque::build_dns_probe_packet(cfg.local_ipv4),
                     );
@@ -690,8 +807,9 @@ pub async fn run(
     log_or_debug(
         quiet,
         format!(
-            "[h2] tls established; alpn={}",
-            String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or(b""))
+            "[h2] tls established; alpn={} resumed={}",
+            String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or(b"")),
+            tls.ssl().session_reused()
         ),
     );
 
@@ -1978,5 +2096,36 @@ mod tests {
             .expect_err("expected keepalive timeout error");
         assert!(err.to_string().contains("keepalive timeout"), "{err}");
         server.abort();
+    }
+
+    #[test]
+    fn h2_tls_cache_key_isolates_distinct_configs_and_identities() {
+        let fp_default = tls::Fingerprint::default();
+        let mut fp_no_ticket = fp_default.clone();
+        fp_no_ticket.session_ticket = false;
+
+        let mut cfg_a = dummy_cfg("cloudflareaccess.com");
+        cfg_a.cert_pem = b"cert-a".to_vec();
+        cfg_a.key_pem = b"key-a".to_vec();
+
+        let mut cfg_b = dummy_cfg("cloudflareaccess.com");
+        cfg_b.cert_pem = b"cert-b".to_vec();
+        cfg_b.key_pem = b"key-a".to_vec();
+
+        let mut cfg_pinned = dummy_cfg("cloudflareaccess.com");
+        cfg_pinned.cert_pem = b"cert-a".to_vec();
+        cfg_pinned.key_pem = b"key-a".to_vec();
+        cfg_pinned.pin_endpoint = true;
+
+        let k_a = H2TlsKey::from_cfg(&cfg_a, &fp_default);
+        let k_a2 = H2TlsKey::from_cfg(&cfg_a, &fp_default);
+        let k_b = H2TlsKey::from_cfg(&cfg_b, &fp_default);
+        let k_pin = H2TlsKey::from_cfg(&cfg_pinned, &fp_default);
+        let k_notick = H2TlsKey::from_cfg(&cfg_a, &fp_no_ticket);
+
+        assert!(k_a == k_a2);
+        assert!(k_a != k_b);
+        assert!(k_a != k_pin);
+        assert!(k_a != k_notick);
     }
 }
