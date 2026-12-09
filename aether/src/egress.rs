@@ -381,7 +381,7 @@ pub(crate) const TRANSIENT_RECV_BACKOFF: Duration = Duration::from_millis(50);
 pub fn is_transient_socket_error(error: &io::Error) -> bool {
     use std::io::ErrorKind;
 
-    matches!(
+    if matches!(
         error.kind(),
         ErrorKind::ConnectionRefused
             | ErrorKind::ConnectionReset
@@ -391,7 +391,21 @@ pub fn is_transient_socket_error(error: &io::Error) -> bool {
             | ErrorKind::Interrupted
             | ErrorKind::WouldBlock
             | ErrorKind::TimedOut
-    )
+    ) {
+        return true;
+    }
+
+    // Transient OS socket buffer exhaustion under high-throughput UDP bursts must never tear down a tunnel.
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10055 | 10035)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM)) {
+        return true;
+    }
+
+    false
 }
 
 pub fn init() -> Result<()> {
@@ -704,6 +718,16 @@ mod tests {
                 "{kind:?} should be transient"
             );
         }
+        #[cfg(windows)]
+        assert!(
+            is_transient_socket_error(&Error::from_raw_os_error(10055)),
+            "WSAENOBUFS (10055) should be transient"
+        );
+        #[cfg(unix)]
+        assert!(
+            is_transient_socket_error(&Error::from_raw_os_error(libc::ENOBUFS)),
+            "ENOBUFS should be transient"
+        );
     }
 
     #[test]

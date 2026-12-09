@@ -167,7 +167,22 @@ impl FragmentConfig {
             false
         };
         let header_split = if enabled && matches!(mode, FragmentMode::Tcp | FragmentMode::Oob) {
-            1
+            match crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_HEADER") {
+                Ok(v) => {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        1
+                    } else if matches!(
+                        trimmed.to_ascii_lowercase().as_str(),
+                        "0" | "off" | "false" | "no"
+                    ) {
+                        0
+                    } else {
+                        trimmed.parse::<usize>().unwrap_or(1).min(4)
+                    }
+                }
+                Err(_) => 1,
+            }
         } else {
             0
         };
@@ -1395,6 +1410,7 @@ mod tests {
             "AETHER_MASQUE_H2_FRAGMENT",
             "AETHER_MASQUE_H2_FRAGMENT_MODE",
             "AETHER_MASQUE_H2_FRAGMENT_SNI",
+            "AETHER_MASQUE_H2_FRAGMENT_HEADER",
             "AETHER_MASQUE_H2_FRAGMENT_SIZE",
             "AETHER_MASQUE_H2_FRAGMENT_DELAY",
         ] {
@@ -1413,6 +1429,12 @@ mod tests {
         assert!(cfg.sni_split);
         assert_eq!(cfg.mode, FragmentMode::Tcp);
         assert_eq!(cfg.header_split, 1);
+
+        crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_HEADER", "0");
+        let sni_only = FragmentConfig::from_env();
+        assert!(sni_only.sni_split);
+        assert_eq!(sni_only.header_split, 0);
+        crate::settings::remove("AETHER_MASQUE_H2_FRAGMENT_HEADER");
 
         crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_SNI", "0");
         crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_MODE", "tls");

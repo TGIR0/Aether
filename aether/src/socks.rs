@@ -1108,60 +1108,70 @@ async fn resolve(stack: &StackHandle, target: Target) -> Result<IpAddr> {
         .ok_or_else(|| AetherError::from(SocksError::DnsTimeout))
 }
 
+// RFC 8305 §5: 250ms Connection Attempt Delay, up to 4 staggered concurrent attempts.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const HAPPY_EYEBALLS_MAX_ATTEMPTS: usize = 4;
 const HAPPY_EYEBALLS_BUDGET: Duration = Duration::from_secs(15);
 
-async fn open_tcp_happy_eyeballs(
-    stack: &StackHandle,
+async fn race_happy_eyeballs<T, F, Fut>(
     ips: &[IpAddr],
-    port: u16,
-) -> Result<TcpConn> {
-    if ips.is_empty() {
+    delay: Duration,
+    budget: Duration,
+    mut dial: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnMut(IpAddr) -> Fut,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    let candidates = &ips[..ips.len().min(HAPPY_EYEBALLS_MAX_ATTEMPTS)];
+    if candidates.is_empty() {
         return Err(AetherError::from(SocksError::DnsTimeout));
     }
-    if ips.len() == 1 {
-        return stack.open_tcp(SocketAddr::new(ips[0], port)).await;
+    if candidates.len() == 1 {
+        return dial(candidates[0]).await;
     }
 
-    tokio::time::timeout(HAPPY_EYEBALLS_BUDGET, async {
-        let first = stack.open_tcp(SocketAddr::new(ips[0], port));
-        tokio::pin!(first);
-        let first_early = tokio::select! {
-            biased;
-            res = &mut first => Some(res),
-            _ = tokio::time::sleep(Duration::from_millis(250)) => None,
-        };
-        let mut last_err = match first_early {
-            Some(Ok(conn)) => return Ok(conn),
-            Some(Err(e)) => Some(e),
-            None => None,
-        };
+    tokio::time::timeout(budget, async {
+        let mut in_flight: tokio::task::JoinSet<Result<T>> = tokio::task::JoinSet::new();
+        in_flight.spawn(dial(candidates[0]));
+        let mut next = 1usize;
+        let mut last_err: Option<AetherError> = None;
 
-        if last_err.is_none() {
-            let second = stack.open_tcp(SocketAddr::new(ips[1], port));
-            tokio::pin!(second);
-            let mut first_done = false;
-            let mut second_done = false;
-            while !first_done || !second_done {
-                let res = tokio::select! {
-                    r = &mut first, if !first_done => { first_done = true; r }
-                    r = &mut second, if !second_done => { second_done = true; r }
-                };
-                match res {
-                    Ok(conn) => return Ok(conn),
-                    Err(e) => last_err = Some(e),
+        while !in_flight.is_empty() || next < candidates.len() {
+            if next < candidates.len() {
+                let timer = tokio::time::sleep(delay);
+                tokio::pin!(timer);
+                tokio::select! {
+                    biased;
+                    joined = in_flight.join_next(), if !in_flight.is_empty() => {
+                        match joined {
+                            Some(Ok(Ok(conn))) => {
+                                in_flight.abort_all();
+                                return Ok(conn);
+                            }
+                            Some(Ok(Err(e))) => {
+                                last_err = Some(e);
+                                // Fast failure triggers next candidate immediately (RFC 8305 §5).
+                                in_flight.spawn(dial(candidates[next]));
+                                next += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = &mut timer => {
+                        in_flight.spawn(dial(candidates[next]));
+                        next += 1;
+                    }
                 }
-            }
-            for &ip in ips.iter().skip(2).take(2) {
-                match stack.open_tcp(SocketAddr::new(ip, port)).await {
-                    Ok(conn) => return Ok(conn),
-                    Err(e) => last_err = Some(e),
-                }
-            }
-        } else {
-            for &ip in ips.iter().skip(1).take(3) {
-                match stack.open_tcp(SocketAddr::new(ip, port)).await {
-                    Ok(conn) => return Ok(conn),
-                    Err(e) => last_err = Some(e),
+            } else if let Some(joined) = in_flight.join_next().await {
+                match joined {
+                    Ok(Ok(conn)) => {
+                        in_flight.abort_all();
+                        return Ok(conn);
+                    }
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(_) => {}
                 }
             }
         }
@@ -1170,6 +1180,18 @@ async fn open_tcp_happy_eyeballs(
     })
     .await
     .map_err(|_| AetherError::from(SocksError::DnsTimeout))?
+}
+
+async fn open_tcp_happy_eyeballs(
+    stack: &StackHandle,
+    ips: &[IpAddr],
+    port: u16,
+) -> Result<TcpConn> {
+    race_happy_eyeballs(ips, HAPPY_EYEBALLS_DELAY, HAPPY_EYEBALLS_BUDGET, |ip| {
+        let stack = stack.clone();
+        async move { stack.open_tcp(SocketAddr::new(ip, port)).await }
+    })
+    .await
 }
 
 pub(crate) async fn dns_resolve(stack: &StackHandle, name: &str) -> Result<IpAddr> {
@@ -4805,5 +4827,34 @@ mod sniff_route_tests {
         crate::settings::remove("AETHER_ROUTE_BLOCK");
         crate::settings::remove("AETHER_PROXY_AUTH");
         crate::routing::reload();
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_races_past_two_blackholed_ips_to_third() {
+        let ips: Vec<IpAddr> = vec![
+            "192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+            "192.0.2.3".parse().unwrap(),
+        ];
+        let started = tokio::time::Instant::now();
+        let winner = race_happy_eyeballs(
+            &ips,
+            Duration::from_millis(40),
+            Duration::from_secs(2),
+            |ip| async move {
+                if ip == "192.0.2.3".parse::<IpAddr>().unwrap() {
+                    Ok(ip)
+                } else {
+                    std::future::pending::<Result<IpAddr>>().await
+                }
+            },
+        )
+        .await
+        .expect("third IP should win even when first two blackhole");
+        assert_eq!(winner, "192.0.2.3".parse::<IpAddr>().unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "must stagger to third IP without waiting on blackholed attempts"
+        );
     }
 }

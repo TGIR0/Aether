@@ -6,8 +6,8 @@ use crate::error::AetherError;
 use crate::netstack::StackHandle;
 
 const DEFAULT_PROBE_INTERVAL_SECS: u64 = 20;
-const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 4;
-const DEFAULT_PROBE_MAX_FAILS: u32 = 2;
+const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_PROBE_MAX_FAILS: u32 = 3;
 const DEFAULT_BACKOFF_MAX_SECS: u64 = 15;
 const DEFAULT_COOLDOWN_SECS: u64 = 300;
 
@@ -219,6 +219,14 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
             last_rx = stack.rx_packets();
             consecutive_fails = 0;
         } else {
+            let after_rx = stack.rx_packets();
+            if after_rx > last_rx {
+                // Live user traffic arrived during the probe window; do not treat a single
+                // dropped UDP DNS probe as a tunnel blackhole.
+                last_rx = after_rx;
+                consecutive_fails = 0;
+                continue;
+            }
             consecutive_fails = consecutive_fails.saturating_add(1);
             log::debug!(
                 "[watchdog] data-plane probe to {server} missed ({consecutive_fails}/{max_fails})"
@@ -316,6 +324,43 @@ mod tests {
         noise.abort();
         assert!(err.to_string().contains("blackhole"));
         assert!(started.elapsed() < Duration::from_secs(10));
+
+        crate::settings::remove("AETHER_HEALTH_PROBE_SECS");
+        crate::settings::remove("AETHER_HEALTH_PROBE_FAILS");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dataplane_watchdog_ignores_probe_miss_when_live_rx_arrives() {
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_HEALTH_PROBE_SECS", "3");
+        crate::settings::set("AETHER_HEALTH_PROBE_FAILS", "1");
+
+        let (to_stack, stack_in) = tokio::sync::mpsc::channel(16);
+        let (stack_out, _from_stack) = tokio::sync::mpsc::channel(16);
+        let stack = crate::netstack::spawn("172.16.0.2", "", 1280, stack_in, stack_out).unwrap();
+
+        // Inject one inbound IPv4 packet while the probe is in flight (around t=4s),
+        // keeping `to_stack` open so netstack stays alive for the test window.
+        let to_stack_feeder = to_stack.clone();
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let mut pkt = vec![0u8; 28];
+            pkt[0] = 0x45;
+            pkt[3] = 28;
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&[1, 1, 1, 1]);
+            pkt[16..20].copy_from_slice(&[172, 16, 0, 2]);
+            let _ = to_stack_feeder.send(pkt).await;
+        });
+
+        let fired = tokio::time::timeout(Duration::from_secs(9), watch_dataplane(&stack)).await;
+        drop(to_stack);
+        feeder.abort();
+        assert!(
+            fired.is_err(),
+            "watchdog must not kill the tunnel when live RX traffic arrived during the probe"
+        );
 
         crate::settings::remove("AETHER_HEALTH_PROBE_SECS");
         crate::settings::remove("AETHER_HEALTH_PROBE_FAILS");

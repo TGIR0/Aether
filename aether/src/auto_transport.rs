@@ -14,20 +14,23 @@ pub const AUTO_PORTS_H3: &[u16] = &[4443, 8095, 8443];
 pub const AUTO_PORTS_H2: &[u16] = &[4443, 8095, 443, 8443];
 
 pub const AUTO_SNI_POOL: &[&str] = &[
+    "www.cloudflare.com",
+    "cdnjs.cloudflare.com",
+    "cdn.jsdelivr.net",
+    "gitlab.com",
     "chatgpt.com",
     "cdn.oaistatic.com",
-    "gitlab.com",
-    "cdnjs.cloudflare.com",
     "www.google.com",
     "connectivitycheck.gstatic.com",
     "ocsp.digicert.com",
-    "cdn.jsdelivr.net",
-    "www.cloudflare.com",
 ];
 
 const IPV6_HAPPY_EYEBALLS_TIMEOUT: Duration = Duration::from_millis(300);
 const HEALTHY_TUNNEL_SECS: u64 = 60;
 const WAVE_CONCURRENCY: usize = 4;
+const MAX_CACHED_RTT_MS: u64 = 500;
+const WAVE_RTT_GRACE: Duration = Duration::from_millis(400);
+const WAVE_RTT_SAMPLES: usize = 3;
 
 pub fn enabled() -> bool {
     crate::settings::flag("AETHER_AUTO")
@@ -291,18 +294,21 @@ pub fn apply_profile_settings(profile: &TransportProfile) {
         "sni" => {
             crate::settings::set("AETHER_MASQUE_H2_FRAGMENT", "1");
             crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_SNI", "1");
-            crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_SIZE", "8-16");
-            crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_DELAY", "2-6");
+            crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_HEADER", "0");
+            crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_SIZE", "64-128");
+            crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_DELAY", "1-3");
         }
         "chunk" => {
             crate::settings::set("AETHER_MASQUE_H2_FRAGMENT", "1");
             crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_SNI", "0");
+            crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_HEADER", "1");
             crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_SIZE", "8");
             crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_DELAY", "2");
         }
         _ => {
             crate::settings::set("AETHER_MASQUE_H2_FRAGMENT", "0");
             crate::settings::remove("AETHER_MASQUE_H2_FRAGMENT_SNI");
+            crate::settings::remove("AETHER_MASQUE_H2_FRAGMENT_HEADER");
             crate::settings::remove("AETHER_MASQUE_H2_FRAGMENT_SIZE");
             crate::settings::remove("AETHER_MASQUE_H2_FRAGMENT_DELAY");
         }
@@ -353,7 +359,6 @@ fn transport_preference_from_env() -> TransportPreference {
         {
             TransportPreference::H3Only
         }
-        _ if crate::h2_pool::configured_pool_size() > 1 => TransportPreference::H2Only,
         _ if crate::oob_quic::enabled() => TransportPreference::H3Only,
         _ => TransportPreference::Any,
     }
@@ -407,6 +412,10 @@ fn configured_noize() -> (String, noize::NoizeConfig) {
     (profile, cfg)
 }
 
+fn cached_rtt_acceptable(rtt_ms: u64, forced_peer: Option<SocketAddr>) -> bool {
+    forced_peer.is_some() || rtt_ms == 0 || rtt_ms <= MAX_CACHED_RTT_MS
+}
+
 async fn probe_wave_step(
     identity: &account::Identity,
     peers: &[SocketAddr],
@@ -426,12 +435,34 @@ async fn probe_wave_step(
         })
         .buffer_unordered(limit);
 
-    while let Some((peer, ok, rtt_ms)) = probing.next().await {
-        if ok {
-            return Some((peer, rtt_ms));
+    let mut best: Option<(SocketAddr, u64)> = None;
+    let mut hits = 0usize;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_item = match grace_deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, probing.next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            },
+            None => probing.next().await,
+        };
+        let Some((peer, ok, rtt_ms)) = next_item else {
+            break;
+        };
+        if !ok {
+            continue;
         }
+        hits += 1;
+        if best.is_none_or(|(_, best_rtt)| rtt_ms < best_rtt) {
+            best = Some((peer, rtt_ms));
+        }
+        if hits >= WAVE_RTT_SAMPLES {
+            break;
+        }
+        grace_deadline.get_or_insert_with(|| tokio::time::Instant::now() + WAVE_RTT_GRACE);
     }
-    None
+    best
 }
 
 async fn discover_profile(
@@ -522,7 +553,14 @@ pub(crate) async fn run(
             forced_peer,
             &ip_families,
         ) {
-            if let Some(peer) = saved.peer_addr() {
+            if !cached_rtt_acceptable(saved.rtt_ms, forced_peer) {
+                log::info!(
+                    "[*] auto: cached strategy {} has high RTT ({}ms > {}ms); probing for a faster peer",
+                    saved.peer,
+                    saved.rtt_ms,
+                    MAX_CACHED_RTT_MS
+                );
+            } else if let Some(peer) = saved.peer_addr() {
                 log::info!(
                     "[*] auto: verifying cached strategy ({}/{}, peer={}, sni={}, frag={})",
                     saved.ip_family,
@@ -532,11 +570,25 @@ pub(crate) async fn run(
                     saved.frag_mode
                 );
                 apply_profile_settings(&saved);
+                let verify_started = Instant::now();
                 if quick_verify_masque_peer(&identity, peer, tls::session_ech(), noize_cfg.clone())
                     .await
                 {
-                    log::info!("[+] auto: cached strategy verified; skipping scan");
-                    active_profile = Some(saved);
+                    let live_rtt = verify_started.elapsed().as_millis() as u64;
+                    if cached_rtt_acceptable(live_rtt, forced_peer) {
+                        log::info!(
+                            "[+] auto: cached strategy verified ({live_rtt}ms); skipping scan"
+                        );
+                        active_profile = Some(TransportProfile {
+                            rtt_ms: live_rtt,
+                            ..saved
+                        });
+                    } else {
+                        log::info!(
+                            "[*] auto: cached strategy verified slowly ({live_rtt}ms > {}ms); probing for a faster peer",
+                            MAX_CACHED_RTT_MS
+                        );
+                    }
                 } else {
                     log::warn!("[-] auto: cached strategy failed; escalating through waves");
                 }
@@ -649,6 +701,7 @@ mod tests {
             "AETHER_MASQUE_SNI",
             "AETHER_MASQUE_H2_FRAGMENT",
             "AETHER_MASQUE_H2_FRAGMENT_SNI",
+            "AETHER_MASQUE_H2_FRAGMENT_HEADER",
             "AETHER_MASQUE_H2_FRAGMENT_SIZE",
             "AETHER_MASQUE_H2_FRAGMENT_DELAY",
             "AETHER_TLS_GROUPS",
@@ -820,8 +873,12 @@ mod tests {
             Ok("1")
         );
         assert_eq!(
+            crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_HEADER").as_deref(),
+            Ok("0")
+        );
+        assert_eq!(
             crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_SIZE").as_deref(),
-            Ok("8-16")
+            Ok("64-128")
         );
 
         let off_profile = TransportProfile {
@@ -834,8 +891,16 @@ mod tests {
             Ok("0")
         );
         assert!(crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_SNI").is_err());
+        assert!(crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_HEADER").is_err());
         assert!(crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_SIZE").is_err());
         assert!(crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_DELAY").is_err());
+
+        assert!(cached_rtt_acceptable(120, None));
+        assert!(!cached_rtt_acceptable(870, None));
+        assert!(cached_rtt_acceptable(
+            870,
+            Some("162.159.199.2:4443".parse().unwrap())
+        ));
 
         clear_auto_env();
     }
@@ -878,8 +943,12 @@ mod tests {
 
         clear_auto_env();
         assert_eq!(transport_preference_from_env(), TransportPreference::Any);
+        // Setting H2 pool size keeps H3 eligible first in --auto mode and uses pool on H2 fallback.
         crate::settings::set("AETHER_H2_POOL", "4");
+        assert_eq!(transport_preference_from_env(), TransportPreference::Any);
+        crate::settings::set("AETHER_MASQUE_HTTP2", "1");
         assert_eq!(transport_preference_from_env(), TransportPreference::H2Only);
+        crate::settings::remove("AETHER_MASQUE_HTTP2");
         crate::settings::remove("AETHER_H2_POOL");
         crate::settings::set("AETHER_QUIC_OOB_H2", "1");
         assert_eq!(transport_preference_from_env(), TransportPreference::H3Only);

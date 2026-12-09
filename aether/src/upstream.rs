@@ -1627,6 +1627,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_api_client_reaches_its_host_through_a_socks5_upstream() {
+        crate::init_rustls_ring();
         let (proxy_address, server) = fake_socks_http_server().await;
         let upstream = Upstream::parse(&format!("socks5://{proxy_address}")).unwrap();
         let client = reqwest::Client::builder()

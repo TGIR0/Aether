@@ -190,20 +190,15 @@ fn build_tuning() -> Tuning {
     let (udp_socket_buf, netstack_udp_buf, channel_capacity) = match tier {
         Tier::Low => (256 * 1024, 64 * 1024, 128usize),
         Tier::Medium => (2 * 1024 * 1024, 256 * 1024, 512usize),
-        Tier::High => (7 * 1024 * 1024, 512 * 1024, 1024usize),
+        Tier::High => (16 * 1024 * 1024, 512 * 1024, 4096usize),
     };
 
-    // smoltcp advertises whatever room is left in a socket's receive buffer as
-    // that connection's TCP window, so this buffer is the second ceiling on a
-    // download, again at window / round-trip-time. 256 KiB over a 110 ms round
-    // trip is about 2.3 MB/s, which is what a tunnel settles at once the
-    // carrier underneath it stops being the narrow part. Both halves are paid
-    // for up front on every connection, so the receive side, which is where the
-    // traffic is, gets the room and the send side stays modest.
+    // High tier sizes TCP RX/TX buffers for high-BDP international paths (~300ms RTT at 100+ Mbps)
+    // so a single stream does not stall waiting on TCP window space.
     let (netstack_tcp_rx_buf, netstack_tcp_tx_buf) = match tier {
         Tier::Low => (256 * 1024, 128 * 1024),
         Tier::Medium => (1024 * 1024, 512 * 1024),
-        Tier::High => (2 * 1024 * 1024, 1024 * 1024),
+        Tier::High => (8 * 1024 * 1024, 4 * 1024 * 1024),
     };
 
     let (tunnel_tcp_rx_buf, tunnel_tcp_tx_buf, tunnel_udp_buf, tunnel_udp_meta) = match tier {

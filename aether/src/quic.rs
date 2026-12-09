@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,14 +30,20 @@ pub enum QuicError {
 pub const MAX_DATAGRAM_SIZE: usize = 1452;
 pub const MIN_DATAGRAM_SIZE: usize = 1200;
 
-const MAX_NET_BATCH: usize = 64;
-const MAX_OUTBOUND_BATCH: usize = 64;
-const MAX_PENDING_OUTBOUND: usize = 256;
-const MAX_PENDING_INBOUND: usize = 512;
+const MAX_NET_BATCH: usize = 256;
+const MAX_OUTBOUND_BATCH: usize = 256;
+const MAX_PENDING_OUTBOUND: usize = 8192;
+const MAX_PENDING_INBOUND: usize = 1024;
+const PRIORITY_IP_MAX_LEN: usize = 160;
+const MIN_QUIC_BULK_DGRAM_BYTES: usize = 96 * 1024;
+const MAX_QUIC_BULK_DGRAM_BYTES: usize = 1536 * 1024;
+const QUIC_BULK_DGRAM_HEADROOM: usize = 32 * 1024;
 const BACKPRESSURE_WAKE: Duration = Duration::from_millis(2);
 const PACING_COALESCE: Duration = Duration::from_millis(1);
 const MAX_PACING_WAIT: Duration = Duration::from_millis(5);
-const MAX_GSO_SEGMENTS: usize = 32;
+const TRANSIENT_TX_BACKOFF: Duration = Duration::from_millis(1);
+const MAX_CONSECUTIVE_ENOBUFS: u32 = 500;
+const MAX_GSO_SEGMENTS: usize = 16;
 const MAX_GSO_BYTES: usize = 63 * 1024;
 const PTB_RATE_LIMIT: Duration = Duration::from_millis(50);
 const MIGRATE_DRAIN_WINDOW: Duration = Duration::from_millis(1500);
@@ -175,12 +181,7 @@ pub(crate) async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     let sock = Socket::new(domain, Type::DGRAM, None).map_err(AetherError::Io)?;
     sock.set_nonblocking(true).map_err(AetherError::Io)?;
 
-    let base_buf = crate::sysprofile::udp_socket_buf_bytes();
-    let buf_size = if base_buf >= 7 * 1024 * 1024 {
-        8 * 1024 * 1024
-    } else {
-        base_buf
-    };
+    let buf_size = crate::sysprofile::udp_socket_buf_bytes();
     let _ = sock.set_recv_buffer_size(buf_size);
     let _ = sock.set_send_buffer_size(buf_size);
     if !bind_addr.ip().is_loopback() {
@@ -188,7 +189,10 @@ pub(crate) async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     }
 
     sock.bind(&bind_addr.into()).map_err(AetherError::Io)?;
-    UdpSocket::from_std(sock.into()).map_err(AetherError::Io)
+    let udp = UdpSocket::from_std(sock.into()).map_err(AetherError::Io)?;
+    #[cfg(windows)]
+    let _ = crate::egress::disable_udp_connreset(&udp);
+    Ok(udp)
 }
 
 #[derive(Debug, Clone)]
@@ -232,8 +236,16 @@ pub struct Channels {
     pub ctrl_tx: mpsc::Sender<Control>,
 }
 
+fn outbound_queue() -> usize {
+    match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::Low => 256,
+        crate::sysprofile::Tier::Medium => 512,
+        crate::sysprofile::Tier::High => 1024,
+    }
+}
+
 pub fn channels() -> (Channels, Internals) {
-    let (outbound_tx, outbound_rx) = mpsc::channel(net_queue());
+    let (outbound_tx, outbound_rx) = mpsc::channel(outbound_queue());
     let (inbound_tx, inbound_rx) = mpsc::channel(net_queue());
     let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
 
@@ -1344,10 +1356,180 @@ fn ingest_udp_packet(
     }
 }
 
+#[inline]
+fn is_priority_ip_packet(pkt: &[u8]) -> bool {
+    pkt.len() <= PRIORITY_IP_MAX_LEN
+}
+
+/// Extracts a lightweight 5-tuple-derived flow key (proto + src/dst ports) from a raw IPv4/IPv6
+/// packet so interactive flows (including >160B TLS ClientHello & HTTP GET) round-robin ahead
+/// of a saturated bulk upload stream without head-of-line blocking.
+fn ip_flow_key(pkt: &[u8]) -> u64 {
+    let Some(&first) = pkt.first() else {
+        return 0;
+    };
+    let (proto, l4_off) = match first >> 4 {
+        4 if pkt.len() >= 20 => {
+            let ihl = ((first & 0x0f) as usize) * 4;
+            if ihl < 20 || pkt.len() < ihl {
+                return 4;
+            }
+            (pkt[9], ihl)
+        }
+        6 if pkt.len() >= 40 => (pkt[6], 40),
+        _ => return 0,
+    };
+    if matches!(proto, 6 | 17) && pkt.len() >= l4_off + 4 {
+        let ports = u32::from_be_bytes([
+            pkt[l4_off],
+            pkt[l4_off + 1],
+            pkt[l4_off + 2],
+            pkt[l4_off + 3],
+        ]);
+        ((proto as u64) << 32) | (ports as u64)
+    } else {
+        proto as u64
+    }
+}
+
+/// Two-tier outbound scheduler: strict priority for small control packets (ACK/SYN/DNS <= 160B)
+/// plus per-flow round-robin fair queueing for bulk packets so interactive handshakes never
+/// queue behind a single saturated upload stream.
+struct OutboundFairQueue {
+    hi: VecDeque<Vec<u8>>,
+    flows: HashMap<u64, VecDeque<Vec<u8>>>,
+    active: VecDeque<u64>,
+    bulk_len: usize,
+}
+
+impl OutboundFairQueue {
+    fn new() -> Self {
+        Self {
+            hi: VecDeque::new(),
+            flows: HashMap::new(),
+            active: VecDeque::new(),
+            bulk_len: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.hi.is_empty() && self.bulk_len == 0
+    }
+
+    fn hi_len(&self) -> usize {
+        self.hi.len()
+    }
+
+    fn bulk_len(&self) -> usize {
+        self.bulk_len
+    }
+
+    fn push(&mut self, pkt: Vec<u8>) -> bool {
+        if is_priority_ip_packet(&pkt) {
+            if self.hi.len() < MAX_PENDING_INBOUND {
+                self.hi.push_back(pkt);
+                return true;
+            }
+            return false;
+        }
+        if self.bulk_len >= MAX_PENDING_OUTBOUND {
+            return false;
+        }
+        let key = ip_flow_key(&pkt);
+        let q = self.flows.entry(key).or_default();
+        let was_empty = q.is_empty();
+        q.push_back(pkt);
+        if was_empty {
+            // New interactive flows get queued at the front of the round-robin wheel.
+            self.active.push_front(key);
+        }
+        self.bulk_len += 1;
+        true
+    }
+
+    fn pop_hi(&mut self) -> Option<Vec<u8>> {
+        self.hi.pop_front()
+    }
+
+    fn push_hi_front(&mut self, pkt: Vec<u8>) {
+        self.hi.push_front(pkt);
+    }
+
+    fn pop_bulk(&mut self) -> Option<(u64, Vec<u8>)> {
+        while let Some(key) = self.active.pop_front() {
+            if let Some(q) = self.flows.get_mut(&key) {
+                if let Some(pkt) = q.pop_front() {
+                    self.bulk_len -= 1;
+                    if q.is_empty() {
+                        self.flows.remove(&key);
+                    } else {
+                        self.active.push_back(key);
+                    }
+                    return Some((key, pkt));
+                }
+            }
+            self.flows.remove(&key);
+        }
+        None
+    }
+
+    fn push_bulk_front(&mut self, key: u64, pkt: Vec<u8>) {
+        let q = self.flows.entry(key).or_default();
+        let was_empty = q.is_empty();
+        q.push_front(pkt);
+        if was_empty {
+            self.active.push_front(key);
+        }
+        self.bulk_len += 1;
+    }
+}
+
+fn push_dgram_or_ptb(
+    conn: &mut quiche::Connection,
+    sid: u64,
+    hdr_len: usize,
+    ip_packet: Vec<u8>,
+    pending_inbound: &mut VecDeque<Vec<u8>>,
+    last_ptb_at: &mut Option<Instant>,
+) -> std::result::Result<(), Vec<u8>> {
+    let Ok(encoded) = masque::encode_ip_datagram(sid, &ip_packet) else {
+        return Ok(());
+    };
+    match conn.dgram_send_buf(encoded) {
+        Ok(()) => Ok(()),
+        Err(quiche::Error::Done) => Err(ip_packet),
+        Err(quiche::Error::BufferTooShort) => {
+            let now = Instant::now();
+            let allow_ptb = last_ptb_at.is_none_or(|t| now.duration_since(t) >= PTB_RATE_LIMIT);
+            if allow_ptb && pending_inbound.len() < MAX_PENDING_INBOUND {
+                if let Some(max_dgram) = conn.dgram_max_writable_len() {
+                    let max_ip = max_dgram
+                        .saturating_sub(hdr_len)
+                        .min(ip_packet.len().saturating_sub(1))
+                        .clamp(68, 1500) as u16;
+                    if let Some(ptb) = masque::synthesize_icmp_ptb(&ip_packet, max_ip) {
+                        pending_inbound.push_back(ptb);
+                        *last_ptb_at = Some(now);
+                        log::debug!(
+                            "[quic] oversized {}B IP packet exceeded QUIC PMTU; emitted ICMP PTB (mtu={max_ip})",
+                            ip_packet.len()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            log::trace!("dgram_send_buf: {e}");
+            Ok(())
+        }
+    }
+}
+
 fn drain_pending_outbound(
     conn: &mut quiche::Connection,
     req_stream: Option<u64>,
-    pending: &mut VecDeque<Vec<u8>>,
+    outbound: &mut OutboundFairQueue,
     pending_inbound: &mut VecDeque<Vec<u8>>,
     last_ptb_at: &mut Option<Instant>,
 ) {
@@ -1357,39 +1539,34 @@ fn drain_pending_outbound(
     let qsid = masque::quarter_stream_id(sid);
     let hdr_len = octets::varint_len(qsid) + octets::varint_len(consts::CONNECT_IP_CONTEXT_ID);
 
-    while let Some(ip_packet) = pending.pop_front() {
-        let Ok(encoded) = masque::encode_ip_datagram(sid, &ip_packet) else {
-            continue;
+    // Always flush small interactive/control packets (ACK, SYN, DNS, ping) ahead of bulk upload.
+    while let Some(ip_packet) = outbound.pop_hi() {
+        if let Err(returned) =
+            push_dgram_or_ptb(conn, sid, hdr_len, ip_packet, pending_inbound, last_ptb_at)
+        {
+            outbound.push_hi_front(returned);
+            return;
+        }
+    }
+
+    // Keep quiche's datagram send queue just above cwnd so BBR2 clears app_limited
+    // (quiche requires dgram_send_queue_byte_size() > cwnd_available()) while bounding upload bloat.
+    let cwnd = conn
+        .path_stats()
+        .next()
+        .map_or(MIN_QUIC_BULK_DGRAM_BYTES, |p| p.cwnd);
+    let bulk_byte_cap = cwnd
+        .saturating_add(QUIC_BULK_DGRAM_HEADROOM)
+        .clamp(MIN_QUIC_BULK_DGRAM_BYTES, MAX_QUIC_BULK_DGRAM_BYTES);
+    while conn.dgram_send_queue_byte_size() <= bulk_byte_cap {
+        let Some((key, ip_packet)) = outbound.pop_bulk() else {
+            break;
         };
-        match conn.dgram_send_buf(encoded) {
-            Ok(()) => {}
-            Err(quiche::Error::Done) => {
-                pending.push_front(ip_packet);
-                break;
-            }
-            Err(quiche::Error::BufferTooShort) => {
-                let now = Instant::now();
-                let allow_ptb = last_ptb_at.is_none_or(|t| now.duration_since(t) >= PTB_RATE_LIMIT);
-                if allow_ptb && pending_inbound.len() < MAX_PENDING_INBOUND {
-                    if let Some(max_dgram) = conn.dgram_max_writable_len() {
-                        let max_ip = max_dgram
-                            .saturating_sub(hdr_len)
-                            .min(ip_packet.len().saturating_sub(1))
-                            .clamp(68, 1500) as u16;
-                        if let Some(ptb) = masque::synthesize_icmp_ptb(&ip_packet, max_ip) {
-                            pending_inbound.push_back(ptb);
-                            *last_ptb_at = Some(now);
-                            log::debug!(
-                                "[quic] oversized {}B IP packet exceeded QUIC PMTU; emitted ICMP PTB (mtu={max_ip})",
-                                ip_packet.len()
-                            );
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                log::trace!("dgram_send_buf: {e}");
-            }
+        if let Err(returned) =
+            push_dgram_or_ptb(conn, sid, hdr_len, ip_packet, pending_inbound, last_ptb_at)
+        {
+            outbound.push_bulk_front(key, returned);
+            break;
         }
     }
 }
@@ -1471,7 +1648,10 @@ pub async fn run(
 
     let datagram = cfg.datagram_budget();
     config.set_max_send_udp_payload_size(datagram);
-    config.set_max_recv_udp_payload_size(datagram);
+    // Preserve Chrome 154's 1472-byte recv payload TP unless caller explicitly clamped MTU.
+    if datagram < MAX_DATAGRAM_SIZE {
+        config.set_max_recv_udp_payload_size(datagram);
+    }
 
     let mut current_ech = cfg.ech_config_list.clone();
 
@@ -1499,15 +1679,21 @@ pub async fn run(
     let mut enc_buf = Vec::with_capacity(datagram);
     let mut tx_pacer = PacedTx::new(datagram);
     let mut last_ptb_at: Option<Instant> = None;
-    let mut pending_outbound: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut outbound_fq = OutboundFairQueue::new();
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut bulk_aqm_drops: u64 = 0;
 
     flush_ooo_initial_to(&mut conn, active_sock.as_ref(), active_local, peer, datagram).await?;
     tx_pacer
         .flush(&mut conn, &active_sock, active_local, active_gen)
         .await?;
 
-    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
+    let keepalive_secs = crate::settings::var("AETHER_QUIC_KEEPALIVE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(5, 300))
+        .unwrap_or(15);
+    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(keepalive_secs));
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut probe_interval = tokio::time::interval(Duration::from_millis(700));
@@ -1598,7 +1784,7 @@ pub async fn run(
 
         let conn_timeout = conn.timeout();
         let mut aux_timeout: Option<Duration> = tx_pacer.next_wakeup(Instant::now());
-        if !pending_inbound.is_empty() || !pending_outbound.is_empty() {
+        if !pending_inbound.is_empty() || !outbound_fq.is_empty() {
             aux_timeout = Some(aux_timeout.map_or(BACKPRESSURE_WAKE, |d| d.min(BACKPRESSURE_WAKE)));
         }
         if let Some(oldest) = draining.first() {
@@ -1617,6 +1803,27 @@ pub async fn run(
                 if conn.is_established() {
                     if let Err(e) = conn.send_ack_eliciting() {
                         log::debug!("keepalive ping failed: {e}");
+                    }
+                    if log::log_enabled!(log::Level::Debug) {
+                        let st = conn.stats();
+                        if let Some(ps) = conn.path_stats().next() {
+                            log::debug!(
+                                "[quic] telemetry rtt={}ms min_rtt={}ms cwnd={}KB pmtu={} rate={:.1}Mbps sent={} recv={} lost={} retrans={} dgram_q={} hi_q={} lo_q={} aqm_drop={}",
+                                ps.rtt.as_millis(),
+                                ps.min_rtt.map_or(0, |d| d.as_millis()),
+                                ps.cwnd / 1024,
+                                ps.pmtu,
+                                (ps.delivery_rate as f64) * 8.0 / 1_000_000.0,
+                                st.sent,
+                                st.recv,
+                                st.lost,
+                                st.retrans,
+                                conn.dgram_send_queue_len(),
+                                outbound_fq.hi_len(),
+                                outbound_fq.bulk_len(),
+                                bulk_aqm_drops
+                            );
+                        }
                     }
                 }
             }
@@ -1685,10 +1892,12 @@ pub async fn run(
                 }
             }
 
-            pkt = internals.outbound_rx.recv(), if outbound_open && pending_outbound.len() < MAX_PENDING_OUTBOUND => {
+            pkt = internals.outbound_rx.recv(), if outbound_open => {
                 match pkt {
                     Some(ip_packet) => {
-                        pending_outbound.push_back(ip_packet);
+                        if !outbound_fq.push(ip_packet) {
+                            bulk_aqm_drops = bulk_aqm_drops.saturating_add(1);
+                        }
                     }
                     None => {
                         outbound_open = false;
@@ -1727,13 +1936,12 @@ pub async fn run(
         }
 
         let mut ob_extra = 0usize;
-        while outbound_open
-            && ob_extra < MAX_OUTBOUND_BATCH
-            && pending_outbound.len() < MAX_PENDING_OUTBOUND
-        {
+        while outbound_open && ob_extra < MAX_OUTBOUND_BATCH {
             match internals.outbound_rx.try_recv() {
                 Ok(more) => {
-                    pending_outbound.push_back(more);
+                    if !outbound_fq.push(more) {
+                        bulk_aqm_drops = bulk_aqm_drops.saturating_add(1);
+                    }
                     ob_extra += 1;
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
@@ -1765,6 +1973,21 @@ pub async fn run(
             req_stream = Some(sid);
             h3_conn = Some(h3c);
 
+            // Clamp netstack MTU to QUIC's initial writable datagram before PMTUD finishes so
+            // the first big TLS/HTTP/upload packets do not hit a PMTU blackhole.
+            let qsid = masque::quarter_stream_id(sid);
+            let hdr_len =
+                octets::varint_len(qsid) + octets::varint_len(consts::CONNECT_IP_CONTEXT_ID);
+            if let Some(max_dgram) = conn.dgram_max_writable_len() {
+                let max_ip = max_dgram.saturating_sub(hdr_len).clamp(576, 1500) as u16;
+                if let Some(ptb) = masque::synthesize_icmp_ptb(&probe_packet, max_ip) {
+                    pending_inbound.push_back(ptb);
+                    log::debug!(
+                        "[quic] aligned initial netstack MTU to QUIC writable datagram ({max_ip}B)"
+                    );
+                }
+            }
+
             if data_check {
                 validate_deadline = Some(Instant::now() + masque::validation_timeout());
                 log_or_debug(
@@ -1780,7 +2003,7 @@ pub async fn run(
         }
 
         if let (Some(h3c), Some(sid)) = (h3_conn.as_mut(), req_stream) {
-            poll_h3(
+            let connect_ip_ready = poll_h3(
                 &mut conn,
                 h3c,
                 sid,
@@ -1789,12 +2012,20 @@ pub async fn run(
                 quiet,
                 &mut h3_body_buf,
             )?;
+            // Send first validation probe immediately upon connect-ip 200 instead of waiting 700ms.
+            if connect_ip_ready
+                && data_check
+                && !ready_fired
+                && encode_ip_datagram_into(sid, &probe_packet, &mut enc_buf).is_ok()
+            {
+                let _ = conn.dgram_send(&enc_buf);
+            }
         }
 
         drain_pending_outbound(
             &mut conn,
             req_stream,
-            &mut pending_outbound,
+            &mut outbound_fq,
             &mut pending_inbound,
             &mut last_ptb_at,
         );
@@ -1824,6 +2055,11 @@ pub async fn run(
                     "[+] masque tunnel validated (end-to-end data confirmed); exposing socks5"
                         .to_string(),
                 );
+            } else if let Some(sid) = req_stream {
+                // Chain the next probe immediately upon reply (matching verify_masque) to cut bring-up by ~600ms.
+                if encode_ip_datagram_into(sid, &probe_packet, &mut enc_buf).is_ok() {
+                    let _ = conn.dgram_send(&enc_buf);
+                }
             }
         }
 
@@ -1922,7 +2158,8 @@ fn poll_h3(
     addr_tx: &Option<mpsc::Sender<AssignedAddr>>,
     quiet: bool,
     body: &mut [u8],
-) -> Result<()> {
+) -> Result<bool> {
+    let mut accepted = false;
     loop {
         match h3c.poll(conn) {
             Ok((stream_id, h3::Event::Headers { list, .. })) => {
@@ -1930,10 +2167,13 @@ fn poll_h3(
                     if h.name() == b":status" {
                         let status = String::from_utf8_lossy(h.value()).to_string();
                         log_or_debug(quiet, format!("connect-ip status: {status}"));
-                        if stream_id == req_stream && !status.starts_with('2') {
-                            return Err(AetherError::Masque(format!(
-                                "the edge refused connect-ip with status {status}"
-                            )));
+                        if stream_id == req_stream {
+                            if !status.starts_with('2') {
+                                return Err(AetherError::Masque(format!(
+                                    "the edge refused connect-ip with status {status}"
+                                )));
+                            }
+                            accepted = true;
                         }
                     }
                 }
@@ -1969,7 +2209,7 @@ fn poll_h3(
         }
     }
 
-    Ok(())
+    Ok(accepted)
 }
 
 pub(crate) fn drain_capsules(
@@ -2088,12 +2328,18 @@ struct DeferredTx {
 /// Paced, GSO/USO-batched QUIC egress engine.
 /// Honors `quiche::SendInfo::at` without blocking `tokio::select!` RX, coalescing packets due
 /// within `PACING_COALESCE` into UDP GSO/USO batches and falling back cleanly when unsupported.
+/// On transient `WSAENOBUFS`/`ENOBUFS` (e.g. a 100 Mbps NIC TX ring filling during a burst),
+/// unsent datagrams are preserved in `retry_queue` and retried after 1ms instead of dropped.
 struct PacedTx {
     datagram: usize,
     scratch: Vec<u8>,
     gso_buf: Vec<u8>,
     gso_enabled: bool,
     deferred: Option<DeferredTx>,
+    retry_queue: VecDeque<(SocketAddr, Vec<u8>)>,
+    retry_at: Option<Instant>,
+    retry_gen: u64,
+    consecutive_enobufs: u32,
 }
 
 impl PacedTx {
@@ -2104,52 +2350,111 @@ impl PacedTx {
             gso_buf: Vec::with_capacity(MAX_GSO_BYTES),
             gso_enabled: true,
             deferred: None,
+            retry_queue: VecDeque::new(),
+            retry_at: None,
+            retry_gen: 0,
+            consecutive_enobufs: 0,
         }
     }
 
     fn clear_deferred(&mut self) {
         self.deferred = None;
+        self.retry_queue.clear();
+        self.retry_at = None;
+        self.consecutive_enobufs = 0;
     }
 
     fn next_wakeup(&self, now: Instant) -> Option<Duration> {
-        self.deferred
+        let paced = self
+            .deferred
             .as_ref()
-            .map(|d| d.at.saturating_duration_since(now))
+            .map(|d| d.at.saturating_duration_since(now));
+        let retry = self.retry_at.map(|at| at.saturating_duration_since(now));
+        match (paced, retry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
-    async fn send_single(sock: &UdpSocket, pkt: &[u8], to: SocketAddr) -> Result<()> {
+    fn schedule_enobufs_retry(&mut self, active_gen: u64) {
+        self.consecutive_enobufs = self.consecutive_enobufs.saturating_add(1);
+        if self.consecutive_enobufs == 1 || self.consecutive_enobufs.is_multiple_of(128) {
+            log::debug!(
+                "[quic] OS UDP TX buffer busy (retries={}); deferring {} datagram(s) for 1ms",
+                self.consecutive_enobufs,
+                self.retry_queue.len()
+            );
+        }
+        if self.consecutive_enobufs >= MAX_CONSECUTIVE_ENOBUFS {
+            log::warn!(
+                "[quic] OS UDP TX stalled for {} retries; dropping {} deferred datagram(s)",
+                self.consecutive_enobufs,
+                self.retry_queue.len()
+            );
+            self.retry_queue.clear();
+            self.retry_at = None;
+            self.consecutive_enobufs = 0;
+            return;
+        }
+        self.retry_gen = active_gen;
+        self.retry_at = Some(Instant::now() + TRANSIENT_TX_BACKOFF);
+    }
+
+    /// Returns `Ok(true)` when the datagram left (or was ignored for EMSGSIZE),
+    /// and `Ok(false)` when the OS TX queue is transiently full (`WSAENOBUFS`/`ENOBUFS`).
+    async fn send_single(sock: &UdpSocket, pkt: &[u8], to: SocketAddr) -> Result<bool> {
         if let Err(e) = sock.send_to(pkt, to).await {
             if is_emsgsize(&e) {
                 log::trace!("ignoring EMSGSIZE on {}-byte UDP send to {to}", pkt.len());
-                return Ok(());
+                return Ok(true);
+            }
+            if crate::egress::is_transient_socket_error(&e) {
+                return Ok(false);
             }
             return Err(AetherError::Io(e));
         }
-        Ok(())
+        Ok(true)
     }
 
+    /// Flushes `self.gso_buf`. Returns `Ok(true)` when all segments left, or `Ok(false)`
+    /// if the OS TX buffer filled and unsent segments were queued into `self.retry_queue`.
     async fn flush_batch(
         &mut self,
         sock: &UdpSocket,
         to: SocketAddr,
         seg_size: usize,
         count: usize,
-    ) -> Result<()> {
+        active_gen: u64,
+    ) -> Result<bool> {
         if count == 0 || self.gso_buf.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
+        let step = seg_size.max(1);
         if count == 1 || !self.gso_enabled || seg_size == 0 {
-            for chunk in self.gso_buf.chunks(seg_size.max(1)) {
-                Self::send_single(sock, chunk, to).await?;
+            let mut chunks = self.gso_buf.chunks(step);
+            while let Some(chunk) = chunks.next() {
+                if !Self::send_single(sock, chunk, to).await? {
+                    self.retry_queue.push_back((to, chunk.to_vec()));
+                    for rest in chunks {
+                        self.retry_queue.push_back((to, rest.to_vec()));
+                    }
+                    self.schedule_enobufs_retry(active_gen);
+                    self.gso_buf.clear();
+                    return Ok(false);
+                }
+                self.consecutive_enobufs = 0;
             }
             self.gso_buf.clear();
-            return Ok(());
+            return Ok(true);
         }
 
         match udp_offload::send_gso(sock, &self.gso_buf, seg_size, to).await {
             Ok(()) => {
+                self.consecutive_enobufs = 0;
                 self.gso_buf.clear();
-                Ok(())
+                Ok(true)
             }
             Err(e) if udp_offload::is_gso_unsupported(&e) || is_emsgsize(&e) => {
                 if udp_offload::is_gso_unsupported(&e) {
@@ -2158,11 +2463,29 @@ impl PacedTx {
                     );
                     self.gso_enabled = false;
                 }
-                for chunk in self.gso_buf.chunks(seg_size) {
-                    Self::send_single(sock, chunk, to).await?;
+                let mut chunks = self.gso_buf.chunks(step);
+                while let Some(chunk) = chunks.next() {
+                    if !Self::send_single(sock, chunk, to).await? {
+                        self.retry_queue.push_back((to, chunk.to_vec()));
+                        for rest in chunks {
+                            self.retry_queue.push_back((to, rest.to_vec()));
+                        }
+                        self.schedule_enobufs_retry(active_gen);
+                        self.gso_buf.clear();
+                        return Ok(false);
+                    }
+                    self.consecutive_enobufs = 0;
                 }
                 self.gso_buf.clear();
-                Ok(())
+                Ok(true)
+            }
+            Err(e) if crate::egress::is_transient_socket_error(&e) => {
+                for chunk in self.gso_buf.chunks(step) {
+                    self.retry_queue.push_back((to, chunk.to_vec()));
+                }
+                self.schedule_enobufs_retry(active_gen);
+                self.gso_buf.clear();
+                Ok(false)
             }
             Err(e) => {
                 self.gso_buf.clear();
@@ -2179,6 +2502,26 @@ impl PacedTx {
         active_gen: u64,
     ) -> Result<()> {
         let now = Instant::now();
+        if !self.retry_queue.is_empty() && self.retry_gen != active_gen {
+            self.retry_queue.clear();
+            self.retry_at = None;
+            self.consecutive_enobufs = 0;
+        }
+        if let Some(at) = self.retry_at {
+            if at > now {
+                return Ok(());
+            }
+            self.retry_at = None;
+        }
+        while let Some((to, pkt)) = self.retry_queue.pop_front() {
+            if !Self::send_single(sock.as_ref(), &pkt, to).await? {
+                self.retry_queue.push_front((to, pkt));
+                self.schedule_enobufs_retry(active_gen);
+                return Ok(());
+            }
+            self.consecutive_enobufs = 0;
+        }
+
         if let Some(ref d) = self.deferred {
             if d.gen != active_gen {
                 self.deferred = None;
@@ -2214,8 +2557,14 @@ impl PacedTx {
                     let now = Instant::now();
                     if send_info.at > now + PACING_COALESCE {
                         if let Some(prev_to) = batch_to.take() {
-                            self.flush_batch(sock.as_ref(), prev_to, batch_seg, batch_count)
-                                .await?;
+                            self.flush_batch(
+                                sock.as_ref(),
+                                prev_to,
+                                batch_seg,
+                                batch_count,
+                                active_gen,
+                            )
+                            .await?;
                         }
                         let capped_at = send_info.at.min(now + MAX_PACING_WAIT);
                         self.deferred = Some(DeferredTx {
@@ -2234,8 +2583,20 @@ impl PacedTx {
 
                     if !can_coalesce {
                         if let Some(prev_to) = batch_to.take() {
-                            self.flush_batch(sock.as_ref(), prev_to, batch_seg, batch_count)
-                                .await?;
+                            if !self
+                                .flush_batch(
+                                    sock.as_ref(),
+                                    prev_to,
+                                    batch_seg,
+                                    batch_count,
+                                    active_gen,
+                                )
+                                .await?
+                            {
+                                self.retry_queue
+                                    .push_back((to, self.scratch[..write].to_vec()));
+                                return Ok(());
+                            }
                             batch_count = 0;
                         }
                         batch_to = Some(to);
@@ -2250,8 +2611,18 @@ impl PacedTx {
                     if write < batch_seg || batch_count >= MAX_GSO_SEGMENTS || burst_bytes >= quantum
                     {
                         if let Some(prev_to) = batch_to.take() {
-                            self.flush_batch(sock.as_ref(), prev_to, batch_seg, batch_count)
-                                .await?;
+                            if !self
+                                .flush_batch(
+                                    sock.as_ref(),
+                                    prev_to,
+                                    batch_seg,
+                                    batch_count,
+                                    active_gen,
+                                )
+                                .await?
+                            {
+                                return Ok(());
+                            }
                             batch_seg = 0;
                             batch_count = 0;
                         }
@@ -2266,8 +2637,14 @@ impl PacedTx {
         }
 
         if let Some(prev_to) = batch_to.take() {
-            self.flush_batch(sock.as_ref(), prev_to, batch_seg, batch_count)
-                .await?;
+            self.flush_batch(
+                sock.as_ref(),
+                prev_to,
+                batch_seg,
+                batch_count,
+                active_gen,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -2827,8 +3204,10 @@ mod ooo_initial_tests {
         }
         assert!(client.is_established() && server.is_established());
 
-        // Fingerprint::configured() stays unaffected for HTTPS/H2 callers.
+        // Fingerprint::configured() stays unaffected for HTTPS/H2 callers when legacy is selected.
+        crate::settings::set("AETHER_TLS_PROFILE", "chrome-legacy");
         assert!(!tls::Fingerprint::configured().groups.contains("MLKEM"));
+        crate::settings::remove("AETHER_TLS_PROFILE");
 
         crate::settings::remove("AETHER_QUIC_OOO_INIT");
         crate::settings::remove("AETHER_TLS_VERIFY");
@@ -4362,10 +4741,12 @@ mod quic_datapath_tests {
 
         let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE);
         pacer.gso_buf.extend_from_slice(&coalesced);
-        pacer
-            .flush_batch(&tx_sock, rx_addr, seg_size, expected.len())
-            .await
-            .expect("GSO batch or fallback send must succeed");
+        assert!(
+            pacer
+                .flush_batch(&tx_sock, rx_addr, seg_size, expected.len(), 1)
+                .await
+                .expect("GSO batch or fallback send must succeed")
+        );
 
         let mut received: Vec<Vec<u8>> = Vec::new();
         let mut buf = vec![0u8; 65535];
@@ -4427,6 +4808,48 @@ mod quic_datapath_tests {
         assert!(wake <= Duration::from_millis(4) && wake >= Duration::from_millis(3));
         pacer.clear_deferred();
         assert_eq!(pacer.next_wakeup(now), None);
+    }
+
+    #[test]
+    fn paced_tx_preserves_retry_queue_and_schedules_enobufs_wakeup() {
+        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE);
+        let to: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        pacer.retry_queue.push_back((to, vec![1u8; 64]));
+        pacer.retry_queue.push_back((to, vec![2u8; 64]));
+        pacer.schedule_enobufs_retry(7);
+        assert_eq!(pacer.retry_queue.len(), 2);
+        assert_eq!(pacer.retry_gen, 7);
+        assert!(pacer.next_wakeup(Instant::now()).is_some());
+        pacer.clear_deferred();
+        assert!(pacer.retry_queue.is_empty());
+        assert_eq!(pacer.next_wakeup(Instant::now()), None);
+    }
+
+    #[test]
+    fn outbound_priority_queue_separates_small_control_packets_and_bounds_bulk() {
+        let mut fq = OutboundFairQueue::new();
+        // Saturate bulk flow A (TCP port 50000 -> 443) with 200 packets.
+        let mut flow_a = vec![0u8; 1200];
+        flow_a[0] = 0x45;
+        flow_a[9] = 6;
+        flow_a[20..24].copy_from_slice(&[0xc3, 0x50, 0x01, 0xbb]);
+        for _ in 0..200 {
+            assert!(fq.push(flow_a.clone()));
+        }
+        // New interactive flow B (TCP port 50001 -> 443, 520B TLS ClientHello) must preempt flow A's backlog.
+        let mut flow_b = vec![0u8; 520];
+        flow_b[0] = 0x45;
+        flow_b[9] = 6;
+        flow_b[20..24].copy_from_slice(&[0xc3, 0x51, 0x01, 0xbb]);
+        assert!(fq.push(flow_b.clone()));
+        // Small 60B ACK goes strictly into hi queue.
+        assert!(fq.push(vec![0x45; 60]));
+        assert_eq!(fq.hi_len(), 1);
+        assert_eq!(fq.pop_hi().unwrap().len(), 60);
+        // Very first bulk pop must be flow B's 520B ClientHello ahead of all 200 flow A packets!
+        let (_, first_bulk) = fq.pop_bulk().unwrap();
+        assert_eq!(first_bulk.len(), 520);
+        assert_eq!(fq.bulk_len(), 200);
     }
 
     #[test]

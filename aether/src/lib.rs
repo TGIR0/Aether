@@ -75,11 +75,16 @@ use crate::relay::TaskGuard;
 
 const DEFAULT_CONFIG: &str = "aether.toml";
 
+pub(crate) fn init_rustls_ring() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub async fn run() -> Result<()> {
     run_with(std::env::args().skip(1).collect()).await
 }
 
 pub async fn run_with(args: Vec<String>) -> Result<()> {
+    init_rustls_ring();
     let _settings = crate::settings::fresh();
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());

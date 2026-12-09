@@ -61,9 +61,10 @@ const ORPHAN_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 const MIN_DYNAMIC_MTU_V4: usize = 576;
 const MIN_DYNAMIC_MTU_V6: usize = 1280;
 const MAX_DYNAMIC_MTU: usize = 9000;
-const PMTU_INITIAL_RECOVERY: std::time::Duration = std::time::Duration::from_secs(10);
-const PMTU_MAX_RECOVERY: std::time::Duration = std::time::Duration::from_secs(300);
-const PMTU_STABLE_RESET: std::time::Duration = std::time::Duration::from_secs(60);
+// RFC 1191 §6.3 / RFC 8201 §4 / RFC 8899 §5.1.1: 10-minute PMTU raise timer.
+const PMTU_INITIAL_RECOVERY: std::time::Duration = std::time::Duration::from_secs(600);
+const PMTU_MAX_RECOVERY: std::time::Duration = std::time::Duration::from_secs(1200);
+const PMTU_STABLE_RESET: std::time::Duration = std::time::Duration::from_secs(600);
 
 fn max_tcp_pending_for(tx_buf: usize) -> usize {
     tx_buf.saturating_mul(2).max(64 * 1024)
@@ -536,8 +537,9 @@ pub struct NetStack {
     pmtu_backoff: std::time::Duration,
 }
 
+// RFC 6335 §6 IANA dynamic/private ephemeral port range (49152-65535).
 const EPHEMERAL_PORT_MIN: u16 = 49152;
-const EPHEMERAL_PORT_MAX: u16 = 65000;
+const EPHEMERAL_PORT_MAX: u16 = 65535;
 const EPHEMERAL_PORT_COUNT: usize = (EPHEMERAL_PORT_MAX - EPHEMERAL_PORT_MIN) as usize + 1;
 
 fn socket_local_port(sock: &smoltcp::socket::Socket<'_>) -> Option<u16> {
@@ -762,12 +764,12 @@ fn spawn_with_limits(
 }
 
 fn alloc_port(p: &mut u16) -> u16 {
-    let port = if *p < EPHEMERAL_PORT_MIN || *p > EPHEMERAL_PORT_MAX {
+    let port = if *p < EPHEMERAL_PORT_MIN {
         EPHEMERAL_PORT_MIN
     } else {
         *p
     };
-    *p = if port >= EPHEMERAL_PORT_MAX {
+    *p = if port == EPHEMERAL_PORT_MAX {
         EPHEMERAL_PORT_MIN
     } else {
         port + 1
@@ -1024,7 +1026,8 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
             let tx_buf = tcp::SocketBuffer::new(vec![0u8; tx_size]);
             let mut socket = tcp::Socket::new(rx_buf, tx_buf);
             socket.set_nagle_enabled(false);
-            socket.set_ack_delay(None);
+            // 2ms delayed ACK cuts bulk-download ACK PPS in half while keeping interactive ping jitter <= 2ms.
+            socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(2)));
             let keepalive = s.tcp_limits.keepalive;
             socket.set_keep_alive(Some(smol_duration(keepalive)));
             socket.set_timeout(Some(smol_duration(keepalive.saturating_mul(3))));
@@ -1889,17 +1892,23 @@ mod tests {
             .connect(
                 iface.context(),
                 IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::new(93, 184, 216, 34)), 80),
-                65000,
+                EPHEMERAL_PORT_MAX,
             )
             .expect("tcp connect");
         sockets.add(tcp_sock);
-        sockets.add(bound_udp(49152));
+        sockets.add(bound_udp(EPHEMERAL_PORT_MIN));
 
-        let mut next_port = 64999;
-        assert_eq!(alloc_unused_port(&mut next_port, &sockets), Some(64999));
-        // 65000 (TCP) and 49152 (UDP) are occupied; allocation wraps around to 49153.
-        assert_eq!(alloc_unused_port(&mut next_port, &sockets), Some(49153));
-        assert_eq!(next_port, 49154);
+        let mut next_port = EPHEMERAL_PORT_MAX - 1;
+        assert_eq!(
+            alloc_unused_port(&mut next_port, &sockets),
+            Some(EPHEMERAL_PORT_MAX - 1)
+        );
+        // EPHEMERAL_PORT_MAX (TCP) and EPHEMERAL_PORT_MIN (UDP) are occupied; wraps to MIN + 1.
+        assert_eq!(
+            alloc_unused_port(&mut next_port, &sockets),
+            Some(EPHEMERAL_PORT_MIN + 1)
+        );
+        assert_eq!(next_port, EPHEMERAL_PORT_MIN + 2);
 
         let mut full = SocketSet::new(Vec::with_capacity(EPHEMERAL_PORT_COUNT));
         for port in EPHEMERAL_PORT_MIN..=EPHEMERAL_PORT_MAX {

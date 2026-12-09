@@ -178,6 +178,7 @@ pub async fn report(stack: &StackHandle, what: &str) -> Option<Exit> {
 }
 
 pub async fn report_through_socks(proxy: SocketAddr, what: &str) -> Option<Exit> {
+    crate::init_rustls_ring();
     let client = reqwest::Client::builder()
         .timeout(LOOKUP_TIMEOUT)
         .proxy(reqwest::Proxy::all(format!("socks5h://{proxy}")).ok()?)

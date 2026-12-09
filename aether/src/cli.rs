@@ -296,8 +296,8 @@ TLS:
                            Chrome's change on each handshake
   --tls-chrome-pq          enable Chrome 131+ PQ defaults (X25519MLKEM768,
                            brotli cert compression, ALPS new, ECH GREASE)
-  --tls-profile <name>     browser TLS fingerprint profile: chrome, chrome-legacy,
-                           firefox, safari, or random
+  --tls-profile <name>     TLS fingerprint profile: chrome (default), chrome-chacha20,
+                           chrome-legacy, firefox, safari, semi-go, semi-python, or random
 
 WireGuard:
   --keepalive <n>          persistent keepalive interval in seconds (default 5)
@@ -581,6 +581,7 @@ Environment variables:
   AETHER_MASQUE_H2_FRAGMENT        --fragment (default off)
   AETHER_MASQUE_H2_FRAGMENT_MODE   --fragment-mode (tcp, tls, or oob; default tcp)
   AETHER_MASQUE_H2_FRAGMENT_SNI    --fragment-sni / 0 for --no-fragment-sni
+  AETHER_MASQUE_H2_FRAGMENT_HEADER 0 to skip 1-byte TCP header split (split at SNI only)
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
   AETHER_MASQUE_SNI                --masque-sni

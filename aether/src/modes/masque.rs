@@ -1313,6 +1313,7 @@ mod tests {
         ] {
             crate::settings::remove(variable);
         }
+        crate::settings::set("AETHER_TLS_PROFILE", "chrome-legacy");
         crate::settings::set("AETHER_DISABLE_OCSP_STAPLING", "1");
         crate::settings::set("AETHER_DISABLE_SCT", "1");
         for h2 in [false, true] {
@@ -1325,5 +1326,6 @@ mod tests {
             assert!(!hello.offers_ech(), "{case}");
             assert_eq!(hello.alps(0x44cd), None, "{case}");
         }
+        crate::settings::remove("AETHER_TLS_PROFILE");
     }
 }
