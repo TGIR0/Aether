@@ -362,6 +362,9 @@ pub(crate) async fn run_masque(
                             SocketAddr::new(best.ip, best.port)
                         }
                         Err(e) => {
+                            if crate::watchdog::wait_if_network_offline(None).await {
+                                continue;
+                            }
                             log::warn!(
                                 "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
                             );
@@ -429,9 +432,12 @@ pub(crate) async fn run_masque(
             }
         };
         let lasted = started.elapsed();
+        crate::control::inc_reconnects();
+        if crate::watchdog::wait_if_network_offline(Some(peer.ip())).await {
+            continue;
+        }
         strikes.ended(lasted);
         sni_strikes.using(&active_sni);
-        crate::control::inc_reconnects();
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
             Err(e) => {
@@ -795,8 +801,19 @@ pub(crate) async fn run_masque_tunnel_with_peers(
     );
     _netmon_guard.push(net_abort);
     let ctrl = hop.ctrl.clone();
+    let dial_ip = dial.ip();
     let migrate_task = tokio::spawn(async move {
         while net_rx.changed().await.is_ok() {
+            if net_rx.borrow().is_offline() {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if crate::tun::local_egress_snapshot_for(Some(dial_ip)).is_offline() {
+                    log::warn!(
+                        "[-] local network offline (no default route); closing tunnel to wait for link"
+                    );
+                    let _ = ctrl.send(quic::Control::Close).await;
+                    break;
+                }
+            }
             if ctrl.send(quic::Control::Migrate).await.is_err() {
                 break;
             }
@@ -1020,13 +1037,29 @@ async fn run_masque_h2_pool(
         tokio::select! {
             changed = net_rx.changed(), if netmon_open => {
                 if changed.is_ok() {
+                    let is_offline = if net_rx.borrow().is_offline() {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        crate::tun::local_egress_snapshot_for(Some(primary.ip())).is_offline()
+                    } else {
+                        false
+                    };
+                    if is_offline {
+                        log::warn!(
+                            "[-] local network offline (no default route); closing HTTP/2 pool to wait for link"
+                        );
+                    }
                     let mut notified = 0usize;
                     for slot in guards.iter().flatten() {
-                        if slot.0.try_send(quic::Control::Migrate).is_ok() {
+                        let cmd = if is_offline {
+                            quic::Control::Close
+                        } else {
+                            quic::Control::Migrate
+                        };
+                        if slot.0.try_send(cmd).is_ok() {
                             notified += 1;
                         }
                     }
-                    if notified > 0 {
+                    if !is_offline && notified > 0 {
                         log::info!("[*] triggered HTTP/2 liveness probe on {notified} pool slots after network change");
                     }
                 } else {

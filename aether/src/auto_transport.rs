@@ -676,6 +676,9 @@ pub(crate) async fn run(
                     found
                 }
                 None => {
+                    if crate::watchdog::wait_if_network_offline(forced_peer.map(|p| p.ip())).await {
+                        continue;
+                    }
                     log::warn!("[-] auto: no strategy answered across all waves; retrying");
                     tokio::time::sleep(masque_reconnect_delay()).await;
                     continue;
@@ -708,6 +711,10 @@ pub(crate) async fn run(
         match ended {
             Ok(()) => log::warn!("[-] auto: MASQUE tunnel closed after {lasted:?}"),
             Err(e) => log::warn!("[-] auto: MASQUE tunnel ended after {lasted:?}: {e}"),
+        }
+
+        if crate::watchdog::wait_if_network_offline(Some(peer.ip())).await {
+            continue;
         }
 
         if lasted >= Duration::from_secs(HEALTHY_TUNNEL_SECS) {

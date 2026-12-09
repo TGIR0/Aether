@@ -1438,10 +1438,14 @@ async fn handle_connect(
             let ips = match resolve_all(&stack, target).await {
                 Ok(ips) => ips,
                 Err(e) => {
+                    let elapsed = t_start.elapsed();
+                    if elapsed >= Duration::from_millis(800) {
+                        stack.report_connect_stall();
+                    }
                     if let Some(ref label) = target_label {
                         log::debug!(
                             "[socks] fail {label}:{port} stage=dns elapsed_ms={} err={e}",
-                            t_start.elapsed().as_millis()
+                            elapsed.as_millis()
                         );
                     }
                     if !replied {
@@ -1489,10 +1493,14 @@ async fn handle_connect(
                     (sender, from_stack, Vec::new())
                 }
                 Some(Err(e)) => {
+                    let elapsed = t_conn.elapsed();
+                    if elapsed >= Duration::from_millis(800) {
+                        stack.report_connect_stall();
+                    }
                     if let Some(ref label) = target_label {
                         log::debug!(
                             "[socks] fail {label}:{port} stage=tcp dns_ms={dns_ms} tcp_ms={} err={e}",
-                            t_conn.elapsed().as_millis()
+                            elapsed.as_millis()
                         );
                     }
                     if !replied {
@@ -1501,10 +1509,14 @@ async fn handle_connect(
                     return Err(e);
                 }
                 None => {
+                    let elapsed = t_conn.elapsed();
+                    if elapsed >= Duration::from_millis(800) {
+                        stack.report_connect_stall();
+                    }
                     if let Some(ref label) = target_label {
                         log::debug!(
                             "[socks] cancelled {label}:{port} stage=tcp dns_ms={dns_ms} tcp_ms={}",
-                            t_conn.elapsed().as_millis()
+                            elapsed.as_millis()
                         );
                     }
                     return Ok(());
@@ -3919,7 +3931,16 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
         }
     }
 
-    let ips = resolve_all(stack, target).await?;
+    let t_dns = std::time::Instant::now();
+    let ips = match resolve_all(stack, target).await {
+        Ok(ips) => ips,
+        Err(e) => {
+            if t_dns.elapsed() >= Duration::from_millis(800) {
+                stack.report_connect_stall();
+            }
+            return Err(e);
+        }
+    };
     let route_set = routes();
     let allowed_ips: Vec<IpAddr> = ips
         .into_iter()
@@ -3933,7 +3954,16 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
             "resolved address for port {port} is blocked by routing rules"
         )));
     }
-    let conn = open_tcp_happy_eyeballs(stack, &allowed_ips, port).await?;
+    let t_tcp = std::time::Instant::now();
+    let conn = match open_tcp_happy_eyeballs(stack, &allowed_ips, port).await {
+        Ok(c) => c,
+        Err(e) => {
+            if t_tcp.elapsed() >= Duration::from_millis(800) {
+                stack.report_connect_stall();
+            }
+            return Err(e);
+        }
+    };
     let (sender, from_stack) = conn.into_split();
     Ok((sender, from_stack, Vec::new()))
 }

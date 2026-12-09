@@ -1361,6 +1361,7 @@ fn ingest_udp_packet(
     pkt_gen: u64,
     active_gen: u64,
     active_gen_confirmed: &mut bool,
+    require_dgram_confirm: bool,
     draining: &mut [DrainingSocket],
     to_local: SocketAddr,
     from: SocketAddr,
@@ -1378,11 +1379,21 @@ fn ingest_udp_packet(
             );
         }
     }
+    let dgram_before = if require_dgram_confirm && pkt_gen == active_gen {
+        conn.dgram_recv_queue_len()
+    } else {
+        0
+    };
     let info = quiche::RecvInfo { from, to: to_local };
     match conn.recv(&mut data, info) {
         Ok(n) if n > 0 => {
             if pkt_gen == active_gen {
-                *active_gen_confirmed = true;
+                // After passive UDP rebind on an established MASQUE tunnel, outer QUIC
+                // ACKs can still arrive even when inner CONNECT-IP forwarding breaks;
+                // require an inner DATAGRAM frame on the new socket before dropping the old one.
+                if !require_dgram_confirm || conn.dgram_recv_queue_len() > dgram_before {
+                    *active_gen_confirmed = true;
+                }
             } else if let Some(slot) = draining.iter_mut().find(|d| d.gen == pkt_gen) {
                 slot.confirmed = true;
             }
@@ -1742,6 +1753,7 @@ pub async fn run(
     let mut outbound_open = true;
     let migrate_every = configured_migrate_interval();
     let mut next_migrate = migrate_every.map(next_migrate_at);
+    let mut last_migrate_periodic = false;
 
     loop {
         if !active_gen_confirmed {
@@ -1763,10 +1775,19 @@ pub async fn run(
                     let _ = tx_pacer
                         .flush(&mut conn, &active_sock, active_local, active_gen)
                         .await;
-                    log::warn!(
-                        "migration to {failed_local} unconfirmed after {}ms; rolled back to {active_local}",
-                        MIGRATE_DRAIN_WINDOW.as_millis()
-                    );
+                    if last_migrate_periodic {
+                        next_migrate = None;
+                        log::warn!(
+                            "migration to {failed_local} unconfirmed on data-plane after {}ms; rolled back to {active_local} and paused periodic migration for this session",
+                            MIGRATE_DRAIN_WINDOW.as_millis()
+                        );
+                    } else {
+                        log::warn!(
+                            "migration to {failed_local} unconfirmed on data-plane after {}ms; rolled back to {active_local}",
+                            MIGRATE_DRAIN_WINDOW.as_millis()
+                        );
+                    }
+                    last_migrate_periodic = false;
                 }
             }
         }
@@ -1797,6 +1818,7 @@ pub async fn run(
                     {
                         log::warn!("periodic migration failed: {e}");
                     } else {
+                        last_migrate_periodic = true;
                         tx_pacer.clear_deferred();
                         let _ = tx_pacer
                             .flush(&mut conn, &active_sock, active_local, active_gen)
@@ -1879,12 +1901,14 @@ pub async fn run(
             }
 
             Some(batch) = net_rx.recv() => {
+                let require_dgram_confirm = ready_fired && req_stream.is_some() && !draining.is_empty();
                 for (pkt_gen, to_local, from, data) in batch {
                     ingest_udp_packet(
                         &mut conn,
                         pkt_gen,
                         active_gen,
                         &mut active_gen_confirmed,
+                        require_dgram_confirm,
                         &mut draining,
                         to_local,
                         from,
@@ -1918,6 +1942,7 @@ pub async fn run(
                         ).await {
                             log::warn!("migration failed: {e}");
                         } else {
+                            last_migrate_periodic = false;
                             tx_pacer.clear_deferred();
                         }
                     }
@@ -1954,6 +1979,7 @@ pub async fn run(
         }
 
         let mut net_extra = 0usize;
+        let require_dgram_confirm = ready_fired && req_stream.is_some() && !draining.is_empty();
         while net_extra < MAX_NET_BATCH {
             match net_rx.try_recv() {
                 Ok(batch) => {
@@ -1963,6 +1989,7 @@ pub async fn run(
                             pkt_gen2,
                             active_gen,
                             &mut active_gen_confirmed,
+                            require_dgram_confirm,
                             &mut draining,
                             to2,
                             from2,
@@ -3497,6 +3524,13 @@ mod quic_datapath_tests {
     }
 
     async fn spawn_mock_masque_server_with_cid_limit(cid_limit: u64) -> MockServerHandle {
+        spawn_mock_masque_server_opts(cid_limit, false).await
+    }
+
+    async fn spawn_mock_masque_server_opts(
+        cid_limit: u64,
+        drop_migrated_dgrams: bool,
+    ) -> MockServerHandle {
         let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind server");
         let addr = sock.local_addr().expect("server addr");
         let seen_ports: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3513,6 +3547,7 @@ mod quic_datapath_tests {
             let mut h3c: Option<h3::Connection> = None;
             let mut connect_sid: Option<u64> = None;
             let mut initial_client: Option<SocketAddr> = None;
+            let mut last_from: Option<SocketAddr> = None;
             let mut path_budget: HashMap<SocketAddr, (usize, usize)> = HashMap::new();
             let mut buf = vec![0u8; 65535];
             let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
@@ -3565,6 +3600,7 @@ mod quic_datapath_tests {
                                 entry.0 = entry.0.saturating_add(n);
                             }
                             let _ = c.recv(&mut buf[..n], quiche::RecvInfo { from, to: addr });
+                            last_from = Some(from);
                         }
                     }
                     Some(raw_ip) = inject_rx.recv() => {
@@ -3628,7 +3664,12 @@ mod quic_datapath_tests {
                         }
                     }
                     if let Some(sid) = connect_sid {
+                        let on_migrated_port =
+                            initial_client.is_some() && last_from != initial_client;
                         while let Ok(dn) = c.dgram_recv(&mut dgram) {
+                            if drop_migrated_dgrams && on_migrated_port {
+                                continue;
+                            }
                             if let Ok(Some(ip_pkt)) = masque::decode_ip_datagram(&dgram[..dn], sid)
                             {
                                 if let Ok(framed) = masque::encode_ip_datagram(sid, &ip_pkt) {
@@ -4696,6 +4737,74 @@ mod quic_datapath_tests {
         assert!(
             got_p2,
             "rejected migration must roll back to previous confirmed socket instead of wedging"
+        );
+
+        let _ = chans.ctrl_tx.send(Control::Close).await;
+        client_task.abort();
+        server.task.abort();
+        crate::settings::remove("AETHER_QUIC_PRIMER");
+        crate::settings::remove("AETHER_MASQUE_NO_DATA_CHECK");
+        crate::settings::remove("AETHER_TLS_VERIFY");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn migration_rolls_back_when_outer_quic_acks_but_dataplane_is_dead() {
+        let _options = tls::hold_options().await;
+        crate::settings::set("AETHER_TLS_VERIFY", "0");
+        crate::settings::set("AETHER_MASQUE_NO_DATA_CHECK", "1");
+        crate::settings::set("AETHER_QUIC_PRIMER", "off");
+
+        let server = spawn_mock_masque_server_opts(8, true).await;
+        let (chans, internals) = channels();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let client_task = tokio::spawn(run(
+            make_tunnel_config(server.addr),
+            internals,
+            None,
+            Some(ready_tx),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), ready_rx)
+            .await
+            .expect("ready timeout")
+            .expect("ready ok");
+
+        let mut inbound = chans.inbound_rx;
+        let p0 = make_tagged_ip_packet(11, 128);
+        chans.outbound_tx.send(p0.clone()).await.expect("send p0");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), inbound.recv())
+                .await
+                .expect("p0 timeout")
+                .expect("p0"),
+            p0
+        );
+
+        // Migrate onto a port where the peer still ACKs outer QUIC frames but drops inner MASQUE
+        // datagrams. Client must NOT confirm the new port and must roll back after drain window.
+        chans
+            .ctrl_tx
+            .send(Control::Migrate)
+            .await
+            .expect("migrate");
+        tokio::time::sleep(Duration::from_millis(1750)).await;
+
+        let p1 = make_tagged_ip_packet(12, 128);
+        chans.outbound_tx.send(p1.clone()).await.expect("send p1");
+        let mut got_p1 = false;
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if let Ok(Some(p)) = tokio::time::timeout(rem, inbound.recv()).await {
+                if p == p1 {
+                    got_p1 = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            got_p1,
+            "outer QUIC ACKs alone must not confirm migration when MASQUE datagrams stop"
         );
 
         let _ = chans.ctrl_tx.send(Control::Close).await;

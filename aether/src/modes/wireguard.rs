@@ -630,6 +630,9 @@ pub(crate) async fn run_wireguard(
                         {
                             Ok(selected) => selected,
                             Err(e) => {
+                                if crate::watchdog::wait_if_network_offline(None).await {
+                                    continue;
+                                }
                                 log::warn!("[-] no usable WireGuard endpoint found: {e}; rescanning shortly");
                                 tokio::time::sleep(wg_reconnect_delay()).await;
                                 continue;
@@ -682,6 +685,10 @@ pub(crate) async fn run_wireguard(
             Err(e) => log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting"),
         }
         let lasted = started.elapsed();
+        crate::control::inc_reconnects();
+        if crate::watchdog::wait_if_network_offline(Some(peer.ip())).await {
+            continue;
+        }
         consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, lasted);
         if let Some(cooled_profile) =
             profile_strikes.ended(lasted, Instant::now(), wg_endpoint_cooldown())
@@ -691,7 +698,6 @@ pub(crate) async fn run_wireguard(
             );
             last_good = None;
         }
-        crate::control::inc_reconnects();
         if consecutive_fails_on_peer >= MAX_CONSECUTIVE_FAILS && forced.is_none() {
             lastconn::record_failure(
                 &lastconn_path,
@@ -810,9 +816,29 @@ async fn run_wireguard_tunnel_saving(
         tun_guard.activate_routes(peer.ip())?;
     }
 
+    let mut _netmon_guard = crate::relay::TaskGuard::new();
+    let (mut net_rx, net_abort) = crate::tun::spawn_net_monitor_for(
+        std::time::Duration::from_secs(3),
+        Some(peer.ip()),
+    );
+    _netmon_guard.push(net_abort);
+    let peer_ip = peer.ip();
+    let offline_watch = async move {
+        while net_rx.changed().await.is_ok() {
+            if net_rx.borrow().is_offline() {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if crate::tun::local_egress_snapshot_for(Some(peer_ip)).is_offline() {
+                    return AetherError::Other("local network offline (no default route)".into());
+                }
+            }
+        }
+        std::future::pending().await
+    };
+
     let tunnel_result = tokio::select! {
         result = tunnel.run(outbound_rx) => result,
         reason = exit_policy_guard(&stack, &policy) => return Err(reason),
+        reason = offline_watch => return Err(reason),
         never = listeners.serve(&stack) => match never {},
     };
 

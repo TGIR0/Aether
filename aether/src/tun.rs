@@ -2489,6 +2489,12 @@ pub struct NetSnapshot {
     pub local_v6: Option<Ipv6Addr>,
 }
 
+impl NetSnapshot {
+    pub fn is_offline(&self) -> bool {
+        self.local_v4.is_none() && self.local_v6.is_none()
+    }
+}
+
 fn probe_local_addr(bind: SocketAddr, target: SocketAddr) -> Option<IpAddr> {
     let sock = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP)).ok()?;
     crate::egress::apply(SockRef::from(&sock)).ok()?;

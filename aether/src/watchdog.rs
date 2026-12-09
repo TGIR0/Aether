@@ -7,9 +7,17 @@ use crate::netstack::StackHandle;
 
 const DEFAULT_PROBE_INTERVAL_SECS: u64 = 20;
 const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 5;
+const FAST_PROBE_TIMEOUT_SECS: u64 = 3;
+const FAST_PROBE_RETRY_SECS: u64 = 1;
 const DEFAULT_PROBE_MAX_FAILS: u32 = 3;
 const DEFAULT_BACKOFF_MAX_SECS: u64 = 15;
 const DEFAULT_COOLDOWN_SECS: u64 = 300;
+const WAN_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const OFFLINE_ROUTE_POLL: Duration = Duration::from_secs(1);
+const OFFLINE_WAN_POLL: Duration = Duration::from_secs(3);
+// After 5 consecutive WAN-offline polls (~15s) while a local route exists, yield once
+// without banning peers so exotic networks that block all UDP/53 cannot deadlock.
+const MAX_WAN_OFFLINE_POLLS_BEFORE_YIELD: u32 = 5;
 
 #[derive(Debug, Clone)]
 pub struct ReconnectBackoff {
@@ -195,26 +203,40 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
         return std::future::pending().await;
     };
     let max_fails = probe_max_fails();
-    let timeout = Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS);
+    let idle_timeout = Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS);
+    let fast_timeout = Duration::from_secs(FAST_PROBE_TIMEOUT_SECS);
     let mut consecutive_fails: u32 = 0;
     let mut last_rx = stack.rx_packets();
 
     loop {
         let wait = if consecutive_fails > 0 {
-            Duration::from_secs(3).min(interval)
+            Duration::from_secs(FAST_PROBE_RETRY_SECS).min(interval)
         } else {
             interval
         };
-        tokio::time::sleep(wait).await;
+        let nudged = tokio::select! {
+            _ = tokio::time::sleep(wait) => false,
+            _ = stack.notified_stall(), if consecutive_fails == 0 => true,
+        };
 
         let now_rx = stack.rx_packets();
-        if now_rx > last_rx {
+        if nudged {
+            // Multiple client connects stalled with zero new RX since the stall began;
+            // anchor `last_rx` to now and verify immediately rather than sleeping a full cycle.
+            last_rx = now_rx;
+            log::debug!("[watchdog] connect stall detected; running immediate data-plane probe");
+        } else if now_rx > last_rx {
             last_rx = now_rx;
             consecutive_fails = 0;
             continue;
         }
 
         let server = probe_server(stack);
+        let timeout = if nudged || consecutive_fails > 0 {
+            fast_timeout
+        } else {
+            idle_timeout
+        };
         if probe_dataplane_once(stack, server, timeout).await {
             last_rx = stack.rx_packets();
             consecutive_fails = 0;
@@ -241,6 +263,319 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkState {
+    Online,
+    NoRoute,
+    WanOffline,
+}
+
+fn offline_guard_enabled() -> bool {
+    match crate::settings::var("AETHER_OFFLINE_GUARD") {
+        Ok(v) => {
+            let t = v.trim().to_ascii_lowercase();
+            !matches!(t.as_str(), "0" | "false" | "off" | "no")
+        }
+        Err(_) => true,
+    }
+}
+
+pub(crate) fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_loopback()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) fn dns_reply_proves_wan(server: IpAddr, txid: u16, data: &[u8]) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
+    if u16::from_be_bytes([data[0], data[1]]) != txid {
+        return false;
+    }
+    if (data[2] & 0x80) == 0 {
+        return false;
+    }
+    if is_lan_ip(server) {
+        // A LAN router answers SERVFAIL/REFUSED when its own WAN uplink is down;
+        // require NOERROR (0) or NXDOMAIN (3) on a fresh uncached query to prove WAN is up.
+        let rcode = data[3] & 0x0f;
+        matches!(rcode, 0 | 3)
+    } else {
+        // Any valid DNS reply from a non-LAN server proves L3/L4 WAN reachability.
+        true
+    }
+}
+
+#[cfg(unix)]
+fn parse_resolv_conf(contents: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        let mut parts = trimmed.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(raw) = parts.next() else {
+            continue;
+        };
+        let clean = raw.split('%').next().unwrap_or(raw);
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            if !ip.is_unspecified() && !ip.is_loopback() && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn system_dns_servers() -> Vec<IpAddr> {
+    match std::fs::read_to_string("/etc/resolv.conf") {
+        Ok(text) => parse_resolv_conf(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(windows)]
+fn system_dns_servers() -> Vec<IpAddr> {
+    use std::ffi::c_void;
+
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+
+    #[repr(C)]
+    struct IpAddrString {
+        next: *const IpAddrString,
+        ip_address: [u8; 16],
+        ip_mask: [u8; 16],
+        context: u32,
+    }
+
+    #[repr(C)]
+    struct FixedInfo {
+        host_name: [u8; 132],
+        domain_name: [u8; 132],
+        current_dns_server: *const IpAddrString,
+        dns_server_list: IpAddrString,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetNetworkParams(fixed_info: *mut c_void, out_buf_len: *mut u32) -> u32;
+    }
+
+    let mut len: u32 = 0;
+    let first = unsafe { GetNetworkParams(std::ptr::null_mut(), &mut len) };
+    if first != ERROR_BUFFER_OVERFLOW || len < std::mem::size_of::<FixedInfo>() as u32 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len as usize];
+    let rc = unsafe { GetNetworkParams(buf.as_mut_ptr().cast(), &mut len) };
+    if rc != 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let info = unsafe { &*(buf.as_ptr().cast::<FixedInfo>()) };
+    let mut cur: *const IpAddrString = &info.dns_server_list;
+    for _ in 0..16 {
+        if cur.is_null() {
+            break;
+        }
+        let node = unsafe { &*cur };
+        let nul = node
+            .ip_address
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(node.ip_address.len());
+        if let Ok(s) = std::str::from_utf8(&node.ip_address[..nul]) {
+            if let Ok(ip) = s.trim().parse::<IpAddr>() {
+                if !ip.is_unspecified() && !ip.is_loopback() && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        cur = node.next;
+    }
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
+fn system_dns_servers() -> Vec<IpAddr> {
+    Vec::new()
+}
+
+fn wan_probe_targets(snap: &crate::tun::NetSnapshot) -> Vec<IpAddr> {
+    let mut targets: Vec<IpAddr> = Vec::new();
+    let has_v4 = snap.local_v4.is_some();
+    let has_v6 = snap.local_v6.is_some();
+
+    for ip in system_dns_servers() {
+        let family_ok = (ip.is_ipv4() && has_v4) || (ip.is_ipv6() && has_v6);
+        if family_ok && !targets.contains(&ip) && targets.len() < 3 {
+            targets.push(ip);
+        }
+    }
+
+    // Diverse non-Cloudflare resolvers so Cloudflare-only DPI disruption still classifies as Online.
+    if has_v4 {
+        for raw in ["8.8.8.8", "9.9.9.9", "223.5.5.5"] {
+            if let Ok(ip) = raw.parse::<IpAddr>() {
+                if !targets.contains(&ip) {
+                    targets.push(ip);
+                }
+            }
+        }
+    }
+    if has_v6 {
+        for raw in ["2001:4860:4860::8888", "2620:fe::fe"] {
+            if let Ok(ip) = raw.parse::<IpAddr>() {
+                if !targets.contains(&ip) {
+                    targets.push(ip);
+                }
+            }
+        }
+    }
+    targets
+}
+
+async fn probe_single_wan_dns(server: IpAddr, timeout: Duration) -> bool {
+    let bind: SocketAddr = if server.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let Ok(sock) = crate::egress::udp_bind(bind) else {
+        return false;
+    };
+    let label = format!("a{:08x}.digicert.com", rand::random::<u32>());
+    let (query, txid) = crate::dns::build_query(&label, 1);
+    let target = SocketAddr::new(server, 53);
+    if sock.send_to(&query, target).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) => {
+                if from.ip() == server && dns_reply_proves_wan(server, txid, &buf[..n]) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Distinguish an offline local link/WAN from a live-but-disrupted (DPI/peer) network.
+pub async fn classify_network_state(peer: Option<IpAddr>) -> NetworkState {
+    if !offline_guard_enabled()
+        || peer.is_some_and(|ip| ip.is_loopback())
+        || crate::upstream::configured().is_some()
+    {
+        return NetworkState::Online;
+    }
+
+    let snap = crate::tun::local_egress_snapshot_for(peer);
+    if snap.is_offline() {
+        return NetworkState::NoRoute;
+    }
+
+    let targets = wan_probe_targets(&snap);
+    if targets.is_empty() {
+        return NetworkState::NoRoute;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for server in targets {
+        set.spawn(probe_single_wan_dns(server, WAN_PROBE_TIMEOUT));
+    }
+    while let Some(res) = set.join_next().await {
+        if matches!(res, Ok(true)) {
+            set.abort_all();
+            return NetworkState::Online;
+        }
+    }
+    NetworkState::WanOffline
+}
+
+/// Pause reconnect/banning while the host has no route or no WAN connectivity.
+/// Returns `true` when an offline outage was observed so callers preserve their cached
+/// peer/strategy instead of penalizing it as a DPI/peer failure.
+pub async fn wait_if_network_offline(peer: Option<IpAddr>) -> bool {
+    let initial = classify_network_state(peer).await;
+    if initial == NetworkState::Online {
+        return false;
+    }
+
+    match initial {
+        NetworkState::NoRoute => {
+            log::warn!(
+                "[-] network offline (no default route); pausing reconnect and preserving active peer"
+            );
+        }
+        NetworkState::WanOffline => {
+            log::warn!(
+                "[-] network offline (local link up, WAN/DNS unreachable); pausing reconnect and preserving active peer"
+            );
+        }
+        NetworkState::Online => return false,
+    }
+
+    let mut wan_polls: u32 = if initial == NetworkState::WanOffline {
+        1
+    } else {
+        0
+    };
+    let mut last_state = initial;
+
+    loop {
+        let sleep_for = match last_state {
+            NetworkState::NoRoute => OFFLINE_ROUTE_POLL,
+            NetworkState::WanOffline => OFFLINE_WAN_POLL,
+            NetworkState::Online => break,
+        };
+        tokio::time::sleep(sleep_for).await;
+
+        let state = classify_network_state(peer).await;
+        match state {
+            NetworkState::Online => {
+                log::info!("[+] network connectivity restored; resuming on preserved peer");
+                return true;
+            }
+            NetworkState::NoRoute => {
+                if last_state != NetworkState::NoRoute {
+                    log::warn!("[-] local network route lost; waiting for interface");
+                }
+                wan_polls = 0;
+                last_state = NetworkState::NoRoute;
+            }
+            NetworkState::WanOffline => {
+                wan_polls = wan_polls.saturating_add(1);
+                last_state = NetworkState::WanOffline;
+                if wan_polls >= MAX_WAN_OFFLINE_POLLS_BEFORE_YIELD {
+                    log::info!(
+                        "[*] WAN DNS probes silent after {wan_polls} checks while route is up; attempting single preserved-peer retry"
+                    );
+                    return true;
+                }
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -364,5 +699,92 @@ mod tests {
 
         crate::settings::remove("AETHER_HEALTH_PROBE_SECS");
         crate::settings::remove("AETHER_HEALTH_PROBE_FAILS");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dataplane_watchdog_wakes_immediately_on_stall_nudge() {
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_HEALTH_PROBE_SECS", "60");
+        crate::settings::set("AETHER_HEALTH_PROBE_FAILS", "2");
+
+        let (to_stack, stack_in) = tokio::sync::mpsc::channel(16);
+        let (stack_out, _from_stack) = tokio::sync::mpsc::channel(16);
+        let stack = crate::netstack::spawn("172.16.0.2", "", 1280, stack_in, stack_out).unwrap();
+
+        // Simulate prior healthy traffic before the sudden blackhole.
+        let mut pkt = vec![0u8; 28];
+        pkt[0] = 0x45;
+        pkt[3] = 28;
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[1, 1, 1, 1]);
+        pkt[16..20].copy_from_slice(&[172, 16, 0, 2]);
+        let _ = to_stack.send(pkt).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let nudger_stack = stack.clone();
+        let nudger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            // 4 calls guarantee 3 consecutive stalls with identical rx_packets.
+            for _ in 0..4 {
+                nudger_stack.report_connect_stall();
+            }
+        });
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(12), watch_dataplane(&stack))
+            .await
+            .expect("watchdog must wake on stall nudge instead of sleeping 60s");
+        nudger.abort();
+        drop(to_stack);
+        assert!(err.to_string().contains("blackhole"));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "expected fast detection (<10s), got {:?}",
+            started.elapsed()
+        );
+
+        crate::settings::remove("AETHER_HEALTH_PROBE_SECS");
+        crate::settings::remove("AETHER_HEALTH_PROBE_FAILS");
+    }
+
+    #[test]
+    fn dns_reply_proves_wan_distinguishes_lan_servfail_from_online() {
+        let lan: IpAddr = "192.168.1.1".parse().unwrap();
+        let pub_dns: IpAddr = "8.8.8.8".parse().unwrap();
+        let make_hdr = |txid: u16, qr: bool, rcode: u8| -> [u8; 12] {
+            let mut b = [0u8; 12];
+            b[0..2].copy_from_slice(&txid.to_be_bytes());
+            b[2] = if qr { 0x81 } else { 0x01 };
+            b[3] = rcode & 0x0f;
+            b
+        };
+
+        assert!(is_lan_ip(lan));
+        assert!(!is_lan_ip(pub_dns));
+
+        // LAN router SERVFAIL (2) or REFUSED (5) must NOT classify WAN as online.
+        assert!(!dns_reply_proves_wan(lan, 0x1234, &make_hdr(0x1234, true, 2)));
+        assert!(!dns_reply_proves_wan(lan, 0x1234, &make_hdr(0x1234, true, 5)));
+        // LAN router NOERROR (0) or NXDOMAIN (3) on fresh uncached name proves upstream WAN works.
+        assert!(dns_reply_proves_wan(lan, 0x1234, &make_hdr(0x1234, true, 0)));
+        assert!(dns_reply_proves_wan(lan, 0x1234, &make_hdr(0x1234, true, 3)));
+        // Public DNS any valid response matching txid + QR proves WAN reachability.
+        assert!(dns_reply_proves_wan(pub_dns, 0x1234, &make_hdr(0x1234, true, 5)));
+        // Wrong txid or non-response packet must be rejected.
+        assert!(!dns_reply_proves_wan(pub_dns, 0x1234, &make_hdr(0x9999, true, 0)));
+        assert!(!dns_reply_proves_wan(pub_dns, 0x1234, &make_hdr(0x1234, false, 0)));
+    }
+
+    #[tokio::test]
+    async fn offline_guard_bypasses_loopback_and_respects_disable_flag() {
+        let _guard = crate::tls::hold_options().await;
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(classify_network_state(Some(lo)).await, NetworkState::Online);
+        assert!(!wait_if_network_offline(Some(lo)).await);
+
+        crate::settings::set("AETHER_OFFLINE_GUARD", "0");
+        assert_eq!(classify_network_state(None).await, NetworkState::Online);
+        crate::settings::remove("AETHER_OFFLINE_GUARD");
     }
 }

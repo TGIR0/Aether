@@ -384,12 +384,21 @@ impl Drop for UdpSender {
     }
 }
 
+const STALL_NUDGE_THRESHOLD: u32 = 3;
+
+struct StallState {
+    rx_mark: std::sync::atomic::AtomicU64,
+    streak: std::sync::atomic::AtomicU32,
+    nudge: tokio::sync::Notify,
+}
+
 #[derive(Clone)]
 pub struct StackHandle {
     cmd_tx: mpsc::Sender<Cmd>,
     has_v4: std::sync::Arc<std::sync::atomic::AtomicBool>,
     has_v6: std::sync::Arc<std::sync::atomic::AtomicBool>,
     rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stall: std::sync::Arc<StallState>,
 }
 
 impl StackHandle {
@@ -403,6 +412,37 @@ impl StackHandle {
 
     pub fn rx_packets(&self) -> u64 {
         self.rx_packets.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record a stalled/failed dial; after `STALL_NUDGE_THRESHOLD` consecutive stalls with
+    /// zero inner RX progress, wake the data-plane watchdog immediately.
+    pub fn report_connect_stall(&self) {
+        let cur_rx = self.rx_packets();
+        let prev_rx = self
+            .stall
+            .rx_mark
+            .swap(cur_rx, std::sync::atomic::Ordering::Relaxed);
+        if cur_rx != prev_rx {
+            self.stall
+                .streak
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let streak = self
+            .stall
+            .streak
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        if streak >= STALL_NUDGE_THRESHOLD {
+            self.stall
+                .streak
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            self.stall.nudge.notify_one();
+        }
+    }
+
+    pub fn notified_stall(&self) -> tokio::sync::futures::Notified<'_> {
+        self.stall.nudge.notified()
     }
     pub async fn open_tcp(&self, dst: SocketAddr) -> Result<TcpConn> {
         self.open_tcp_sized(dst, None, None).await
@@ -760,6 +800,11 @@ fn spawn_with_limits(
         has_v4: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v4.is_some())),
         has_v6: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v6.is_some())),
         rx_packets,
+        stall: std::sync::Arc::new(StallState {
+            rx_mark: std::sync::atomic::AtomicU64::new(0),
+            streak: std::sync::atomic::AtomicU32::new(0),
+            nudge: tokio::sync::Notify::new(),
+        }),
     })
 }
 
