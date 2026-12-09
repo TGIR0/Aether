@@ -105,6 +105,7 @@ fn parse_wg_ports_csv(raw: &str) -> Vec<u16> {
 /// High non-standard WARP ports promoted right after 2408 so Wave 1 does not stall on
 /// standard VPN ports (500/1701/4500) that ISPs frequently block at L4.
 const HIGH_DIVERSITY_WG_PORTS: &[u16] = &[8886, 4198, 8742, 7156, 5956, 3581, 2506];
+const DEMOTED_VPN_WG_PORTS: &[u16] = &[500, 1701, 4500];
 
 fn default_diversified_wg_ports() -> Vec<u16> {
     let mut ports = Vec::with_capacity(wireguard::WG_PORTS.len());
@@ -117,7 +118,12 @@ fn default_diversified_wg_ports() -> Vec<u16> {
         }
     }
     for &p in wireguard::WG_PORTS {
-        if !ports.contains(&p) {
+        if !DEMOTED_VPN_WG_PORTS.contains(&p) && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    for &p in DEMOTED_VPN_WG_PORTS {
+        if wireguard::WG_PORTS.contains(&p) && !ports.contains(&p) {
             ports.push(p);
         }
     }
@@ -341,7 +347,7 @@ pub(crate) async fn run_wireguard(
                                 aethernoize: &prof_clone,
                                 keepalive: Some(keepalive),
                             },
-                            std::time::Duration::from_secs(6),
+                            std::time::Duration::from_secs(3),
                         )
                         .await;
                         (peer, r)

@@ -52,7 +52,7 @@ impl WgScanMode {
         match self {
             WgScanMode::Turbo => WgStrategy {
                 concurrency: 6,
-                per_probe_timeout: Duration::from_millis(5000),
+                per_probe_timeout: Duration::from_millis(2500),
                 overall_deadline: Duration::from_secs(30),
                 quiet_after_first: Duration::from_secs(0),
                 target_successes: 1,

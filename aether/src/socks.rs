@@ -1417,15 +1417,29 @@ async fn handle_connect(
             }
         }
         None => {
+            let trace_debug = log::log_enabled!(log::Level::Debug);
+            let target_label = if trace_debug {
+                Some(target.to_string())
+            } else {
+                None
+            };
+            let t_start = std::time::Instant::now();
             let ips = match resolve_all(&stack, target).await {
                 Ok(ips) => ips,
                 Err(e) => {
+                    if let Some(ref label) = target_label {
+                        log::debug!(
+                            "[socks] fail {label}:{port} stage=dns elapsed_ms={} err={e}",
+                            t_start.elapsed().as_millis()
+                        );
+                    }
                     if !replied {
                         let _ = reply(&mut sock, REP_GENERAL).await;
                     }
                     return Err(e);
                 }
             };
+            let dns_ms = t_start.elapsed().as_millis();
             let route_set = routes();
             let allowed_ips: Vec<IpAddr> = ips
                 .into_iter()
@@ -1445,12 +1459,26 @@ async fn handle_connect(
                 return Ok(());
             }
 
+            let t_conn = std::time::Instant::now();
             match open_tcp_happy_eyeballs(&stack, &allowed_ips, port).await {
                 Ok(c) => {
+                    if let Some(ref label) = target_label {
+                        log::debug!(
+                            "[socks] connect {label}:{port} ip={} dns_ms={dns_ms} tcp_ms={}",
+                            allowed_ips[0],
+                            t_conn.elapsed().as_millis()
+                        );
+                    }
                     let (sender, from_stack) = c.into_split();
                     (sender, from_stack, Vec::new())
                 }
                 Err(e) => {
+                    if let Some(ref label) = target_label {
+                        log::debug!(
+                            "[socks] fail {label}:{port} stage=tcp dns_ms={dns_ms} tcp_ms={} err={e}",
+                            t_conn.elapsed().as_millis()
+                        );
+                    }
                     if !replied {
                         let _ = reply(&mut sock, REP_GENERAL).await;
                     }
@@ -3988,17 +4016,38 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
             }
             return relay_http_direct(sock, direct_host, &request, &head, &early).await;
         }
-        Action::Proxy => match open_tunneled(&stack, target, request.port).await {
-            Ok(channel) => channel,
-            Err(error) => {
-                if !connect_replied {
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                        .await;
+        Action::Proxy => {
+            let t_open = std::time::Instant::now();
+            match open_tunneled(&stack, target, request.port).await {
+                Ok(channel) => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "[http] connect {}:{} open_ms={}",
+                            request.authority,
+                            request.port,
+                            t_open.elapsed().as_millis()
+                        );
+                    }
+                    channel
                 }
-                return Err(error);
+                Err(error) => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "[http] fail {}:{} open_ms={} err={error}",
+                            request.authority,
+                            request.port,
+                            t_open.elapsed().as_millis()
+                        );
+                    }
+                    if !connect_replied {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    return Err(error);
+                }
             }
-        },
+        }
     };
 
     let (sender, from_stack, leftover) = channel;
