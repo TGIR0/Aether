@@ -24,6 +24,7 @@ pub enum WgScanMode {
     Balanced,
     Thorough,
     Verified,
+    Stealth,
     Ironclad,
 }
 
@@ -32,7 +33,8 @@ impl WgScanMode {
         match s.trim().to_lowercase().as_str() {
             "turbo" | "fast" => WgScanMode::Turbo,
             "thorough" | "deep" | "pro" => WgScanMode::Thorough,
-            "verified" | "proven" | "stealth" | "quiet" => WgScanMode::Verified,
+            "verified" | "proven" => WgScanMode::Verified,
+            "stealth" | "quiet" => WgScanMode::Stealth,
             "ironclad" | "real" | "verify" | "guaranteed" => WgScanMode::Ironclad,
             _ => WgScanMode::Balanced,
         }
@@ -44,6 +46,7 @@ impl WgScanMode {
             WgScanMode::Balanced => "balanced",
             WgScanMode::Thorough => "thorough",
             WgScanMode::Verified => "verified",
+            WgScanMode::Stealth => "stealth",
             WgScanMode::Ironclad => "ironclad",
         }
     }
@@ -60,56 +63,73 @@ impl WgScanMode {
                 full_subnet: false,
                 sample_per_cidr: 40,
                 pool_port_waves: 1,
+                probe_pace: Duration::ZERO,
             },
             WgScanMode::Balanced => WgStrategy {
                 concurrency: 6,
-                per_probe_timeout: Duration::from_millis(7000),
-                overall_deadline: Duration::from_secs(80),
-                quiet_after_first: Duration::from_secs(12),
-                target_successes: 5,
+                per_probe_timeout: Duration::from_millis(3000),
+                overall_deadline: Duration::from_secs(60),
+                quiet_after_first: Duration::from_secs(4),
+                target_successes: 4,
                 early_exit_first: false,
                 full_subnet: false,
                 sample_per_cidr: 120,
                 pool_port_waves: 3,
+                probe_pace: Duration::ZERO,
             },
             WgScanMode::Thorough => WgStrategy {
                 concurrency: 8,
-                per_probe_timeout: Duration::from_millis(9000),
-                overall_deadline: Duration::from_secs(250),
-                quiet_after_first: Duration::from_secs(25),
+                per_probe_timeout: Duration::from_millis(5000),
+                overall_deadline: Duration::from_secs(180),
+                quiet_after_first: Duration::from_secs(12),
                 target_successes: 0,
                 early_exit_first: false,
                 full_subnet: true,
                 sample_per_cidr: 0,
                 pool_port_waves: 4,
+                probe_pace: Duration::ZERO,
             },
             WgScanMode::Verified => WgStrategy {
                 concurrency: 6,
-                per_probe_timeout: Duration::from_millis(5000),
-                overall_deadline: Duration::from_secs(60),
-                quiet_after_first: Duration::from_secs(8),
-                target_successes: 6,
+                per_probe_timeout: Duration::from_millis(3000),
+                overall_deadline: Duration::from_secs(45),
+                quiet_after_first: Duration::from_secs(4),
+                target_successes: 4,
                 early_exit_first: false,
                 full_subnet: false,
                 sample_per_cidr: 48,
                 pool_port_waves: 4,
+                probe_pace: Duration::ZERO,
+            },
+            WgScanMode::Stealth => WgStrategy {
+                concurrency: 3,
+                per_probe_timeout: Duration::from_millis(3500),
+                overall_deadline: Duration::from_secs(45),
+                quiet_after_first: Duration::from_secs(0),
+                target_successes: 1,
+                early_exit_first: true,
+                full_subnet: false,
+                sample_per_cidr: 24,
+                pool_port_waves: 1,
+                probe_pace: Duration::from_millis(140),
             },
             WgScanMode::Ironclad => WgStrategy {
-                concurrency: 4,
-                per_probe_timeout: Duration::from_millis(15000),
-                overall_deadline: Duration::from_secs(180),
-                quiet_after_first: Duration::from_secs(15),
-                target_successes: 3,
+                concurrency: 6,
+                per_probe_timeout: Duration::from_millis(3500),
+                overall_deadline: Duration::from_secs(90),
+                quiet_after_first: Duration::from_secs(4),
+                target_successes: 2,
                 early_exit_first: false,
                 full_subnet: false,
                 sample_per_cidr: 120,
                 pool_port_waves: 3,
+                probe_pace: Duration::ZERO,
             },
         }
     }
 }
 
-const WG_IRONCLAD_TCPING_TIMEOUT: Duration = Duration::from_secs(10);
+const WG_IRONCLAD_TCPING_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct WgStrategy {
     concurrency: usize,
@@ -121,6 +141,7 @@ struct WgStrategy {
     full_subnet: bool,
     sample_per_cidr: usize,
     pool_port_waves: usize,
+    probe_pace: Duration,
 }
 
 #[derive(Clone)]
@@ -129,6 +150,7 @@ pub struct WgProbe {
     pub peer_public_key: Arc<[u8; 32]>,
     pub client_id: [u8; 3],
     pub local_ipv4: Ipv4Addr,
+    pub local_ipv6: Option<Ipv6Addr>,
     pub aethernoize: AetherNoizeConfig,
     pub ports: Vec<u16>,
     pub ip: IpScan,
@@ -147,11 +169,25 @@ pub async fn hunt_best_wg_endpoint_with_session(
     probe: &WgProbe,
     mode: WgScanMode,
 ) -> Result<(WgProbeResult, Option<wireguard::EstablishedSession>)> {
-    hunt_wg_endpoints_with_sessions(probe, mode, 1)
+    hunt_top_wg_endpoints_with_sessions(probe, mode, 1)
         .await?
         .into_iter()
         .next()
         .ok_or(AetherError::NoCleanEndpoint)
+}
+
+/// Scans for WireGuard endpoints and returns up to `max_results` distinct-IP fastest results,
+/// keeping the established session on the fastest entry (index 0) and dropping extra sockets.
+pub async fn hunt_top_wg_endpoints_with_sessions(
+    probe: &WgProbe,
+    mode: WgScanMode,
+    max_results: usize,
+) -> Result<Vec<(WgProbeResult, Option<wireguard::EstablishedSession>)>> {
+    let mut picked = hunt_wg_endpoints_with_sessions(probe, mode, 1, max_results.max(1)).await?;
+    for (_, sess) in picked.iter_mut().skip(1) {
+        *sess = None;
+    }
+    Ok(picked)
 }
 
 pub async fn hunt_wg_endpoints(
@@ -159,7 +195,8 @@ pub async fn hunt_wg_endpoints(
     mode: WgScanMode,
     want: usize,
 ) -> Result<Vec<WgProbeResult>> {
-    Ok(hunt_wg_endpoints_with_sessions(probe, mode, want)
+    let want = want.max(1);
+    Ok(hunt_wg_endpoints_with_sessions(probe, mode, want, want)
         .await?
         .into_iter()
         .map(|(pr, _)| pr)
@@ -170,8 +207,10 @@ async fn hunt_wg_endpoints_with_sessions(
     probe: &WgProbe,
     mode: WgScanMode,
     want: usize,
+    take_count: usize,
 ) -> Result<Vec<(WgProbeResult, Option<wireguard::EstablishedSession>)>> {
     let want = want.max(1);
+    let take_count = take_count.max(want);
     let mut st = mode.strategy();
     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
     let timeout = st.per_probe_timeout;
@@ -199,13 +238,36 @@ async fn hunt_wg_endpoints_with_sessions(
     );
 
     let ironclad = mode == WgScanMode::Ironclad;
+    let probe_pace = st.probe_pace;
+    let breaker = Arc::new(parking_lot::Mutex::new(
+        crate::prober::DeadPortBreaker::new(&probe.ports),
+    ));
+    let producer_breaker = Arc::clone(&breaker);
 
-    let stream = futures::stream::iter(
-        candidates
-            .into_iter()
-            .map(|(ip, port)| verify_one_wg(probe, ip, port, timeout, ironclad)),
-    )
-    .buffer_unordered(st.concurrency);
+    let paced = futures::stream::unfold(
+        (candidates.into_iter(), false),
+        move |(mut iter, started)| {
+            let breaker = Arc::clone(&producer_breaker);
+            async move {
+                let next = loop {
+                    let cand = iter.next()?;
+                    if !breaker.lock().is_dead(cand.1) {
+                        break cand;
+                    }
+                };
+                if started && !probe_pace.is_zero() {
+                    let jitter_ms = rand::rng().random_range(0..=80u64);
+                    tokio::time::sleep(probe_pace + Duration::from_millis(jitter_ms)).await;
+                }
+                Some((next, (iter, true)))
+            }
+        },
+    );
+    let stream = paced
+        .map(|(ip, port)| async move {
+            (port, verify_one_wg(probe, ip, port, timeout, ironclad).await)
+        })
+        .buffer_unordered(st.concurrency);
     tokio::pin!(stream);
 
     if want > 1 {
@@ -241,8 +303,12 @@ async fn hunt_wg_endpoints_with_sessions(
             item = stream.next() => {
                 match item {
                     None => break,
-                    Some(None) => continue,
-                    Some(Some((pr, session))) => {
+                    Some((port, None)) => {
+                        breaker.lock().record_miss(port);
+                        continue;
+                    }
+                    Some((port, Some((pr, session)))) => {
+                        breaker.lock().record_hit(port);
                         log::info!("[+] wg candidate ok {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
                         if st.early_exit_first {
                             return Ok(vec![(pr, session)]);
@@ -296,7 +362,7 @@ async fn hunt_wg_endpoints_with_sessions(
         log::info!("[+] wg endpoint {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
     }
 
-    Ok(picked.into_iter().take(want).collect())
+    Ok(picked.into_iter().take(take_count).collect())
 }
 
 fn distinct_ip_count(found: &[(WgProbeResult, Option<wireguard::EstablishedSession>)]) -> usize {
@@ -361,13 +427,15 @@ async fn verify_one_wg(
 
     let params = crate::tunnelping::WgPingParams {
         local_ipv4: probe.local_ipv4,
-        local_ipv6: "::1".parse().unwrap(),
+        local_ipv6: probe
+            .local_ipv6
+            .unwrap_or_else(|| "::1".parse().unwrap()),
         aethernoize: probe.aethernoize.clone(),
     };
     match crate::tunnelping::wg_http_ping_established(session, &params, WG_IRONCLAD_TCPING_TIMEOUT)
         .await
     {
-        Ok(http_rtt) => {
+        Ok((http_rtt, reusable_session)) => {
             log::info!(
                 "[+] ironclad verified wg {ip}:{port} real http round trip rtt={:?}",
                 http_rtt
@@ -378,7 +446,7 @@ async fn verify_one_wg(
                     port,
                     rtt: http_rtt,
                 },
-                None,
+                reusable_session,
             ))
         }
         Err(e) => {
@@ -824,5 +892,16 @@ mod tests {
 
         assert!(reached_target(5, 1, 5, 1));
         assert!(!reached_target(10, 10, 0, 1));
+    }
+
+    #[test]
+    fn wg_stealth_mode_is_distinct_paced_and_low_concurrency() {
+        assert_eq!(WgScanMode::parse("stealth"), WgScanMode::Stealth);
+        assert_eq!(WgScanMode::parse("quiet"), WgScanMode::Stealth);
+        assert_eq!(WgScanMode::parse("verified"), WgScanMode::Verified);
+        let st = WgScanMode::Stealth.strategy();
+        assert_eq!(st.concurrency, 3);
+        assert!(st.early_exit_first);
+        assert!(!st.probe_pace.is_zero());
     }
 }

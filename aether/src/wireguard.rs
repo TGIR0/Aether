@@ -163,7 +163,7 @@ fn decode_wire(buf: &mut [u8]) -> &[u8] {
 pub struct WgTunnel {
     tunn: Arc<StdMutex<Box<Tunn>>>,
     sock: Arc<UdpSocket>,
-    _detour: crate::upstream::DetourGuard,
+    _detour: Arc<crate::upstream::DetourGuard>,
     peer: SocketAddr,
     inbound_tx: mpsc::Sender<Vec<u8>>,
     pub obf_sent: Arc<AtomicBool>,
@@ -172,12 +172,19 @@ pub struct WgTunnel {
     pub local_ipv4: Ipv4Addr,
 }
 
+#[derive(Clone)]
 pub struct EstablishedSession {
     tunn: Arc<StdMutex<Box<Tunn>>>,
     sock: Arc<UdpSocket>,
-    detour: crate::upstream::DetourGuard,
+    detour: Arc<crate::upstream::DetourGuard>,
     peer: SocketAddr,
     client_id: [u8; 3],
+}
+
+impl EstablishedSession {
+    pub fn is_exclusive(&self) -> bool {
+        Arc::strong_count(&self.sock) == 1 && Arc::strong_count(&self.tunn) == 1
+    }
 }
 
 impl WgTunnel {
@@ -200,7 +207,7 @@ impl WgTunnel {
         Ok(Self {
             tunn: Arc::new(StdMutex::new(Box::new(tunn))),
             sock: Arc::new(sock),
-            _detour: detour,
+            _detour: Arc::new(detour),
             peer: cfg.peer_endpoint,
             inbound_tx,
             obf_sent: Arc::new(AtomicBool::new(false)),
@@ -933,6 +940,8 @@ async fn verify_dataplane(
     let mut net_out = Vec::new();
 
     let mut successes: u32 = 0;
+    let mut best_rtt: Option<Duration> = None;
+    let mut probe_sent = Instant::now();
     send_dataplane_probe(sock, tunn, client_id, &probe, &mut out_buf).await?;
     let mut resend_at = Instant::now() + Duration::from_millis(700);
 
@@ -947,6 +956,8 @@ async fn verify_dataplane(
             return Err(AetherError::from(WireGuardError::DataPlaneTimeout));
         }
         if now >= resend_at {
+            probe = build_dataplane_probe(local_ipv4);
+            probe_sent = Instant::now();
             let _ = send_dataplane_probe(sock, tunn, client_id, &probe, &mut out_buf).await;
             resend_at = now + Duration::from_millis(700);
         }
@@ -970,18 +981,21 @@ async fn verify_dataplane(
                 let wire = decode_wire(&mut recv_buf[..n]);
                 match tunn.decapsulate(Some(peer_ip), wire, &mut tmp_buf) {
                     TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+                        let sample_rtt = probe_sent.elapsed();
+                        best_rtt = Some(best_rtt.map_or(sample_rtt, |prev| prev.min(sample_rtt)));
                         successes += 1;
                         log::debug!(
-                            "[wg] dataplane round-trip {}/{} confirmed in {:?}",
-                            successes, DATAPLANE_REQUIRED_SUCCESSES, start.elapsed()
+                            "[wg] dataplane round-trip {}/{} confirmed in {:?} (1-rtt {:?})",
+                            successes, DATAPLANE_REQUIRED_SUCCESSES, start.elapsed(), sample_rtt
                         );
                         if successes >= DATAPLANE_REQUIRED_SUCCESSES {
-                            let elapsed = start.elapsed();
-                            log::debug!("[wg] dataplane ok in {:?}", elapsed);
-                            return Ok(elapsed);
+                            let rtt = best_rtt.unwrap_or_else(|| start.elapsed());
+                            log::debug!("[wg] dataplane ok in {:?} (1-rtt {:?})", start.elapsed(), rtt);
+                            return Ok(rtt);
                         }
                         // Chain a fresh second probe immediately instead of sleeping 600ms.
                         probe = build_dataplane_probe(local_ipv4);
+                        probe_sent = Instant::now();
                         let _ = send_dataplane_probe(sock, tunn, client_id, &probe, &mut out_buf).await;
                         resend_at = Instant::now() + Duration::from_millis(700);
                     }
@@ -1043,6 +1057,7 @@ pub async fn verify_endpoint_keep_session(
     );
 
     let (sock, _, detour) = crate::upstream::bind_via_upstream(peer).await?;
+    let detour = Arc::new(detour);
 
     let start = Instant::now();
     let deadline = start + timeout;
@@ -1077,6 +1092,7 @@ pub async fn verify_endpoint_keep_session(
     };
 
     log::trace!("[wg] sending init {} bytes to {}", init_packet.len(), peer);
+    let hs_sent = Instant::now();
     send_udp_reliable(&sock, &init_packet, None).await?;
 
     let mut retry_index = 0usize;
@@ -1112,7 +1128,7 @@ pub async fn verify_endpoint_keep_session(
 
                 match tunn.decapsulate(Some(peer.ip()), wire, &mut tmp_buf) {
                     TunnResult::Done => {
-                        let elapsed = start.elapsed();
+                        let elapsed = hs_sent.elapsed();
                         log::trace!("[wg] handshake done in {:?}", elapsed);
                         if data_check {
                             let dp_elapsed = verify_dataplane(&sock, &mut tunn, probe, start, deadline).await?;
@@ -1140,7 +1156,7 @@ pub async fn verify_endpoint_keep_session(
                             log::trace!("[wg] sending response {} bytes", pkt_vec.len());
                             send_udp_reliable(&sock, &pkt_vec, None).await?;
                         }
-                        let elapsed = start.elapsed();
+                        let elapsed = hs_sent.elapsed();
                         log::trace!("[wg] handshake success in {:?}", elapsed);
                         if data_check {
                             let dp_elapsed = verify_dataplane(&sock, &mut tunn, probe, start, deadline).await?;

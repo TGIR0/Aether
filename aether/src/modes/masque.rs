@@ -55,12 +55,13 @@ pub(crate) fn masque_startup_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-pub(crate) async fn hunt_masque_peer(
+pub(crate) async fn hunt_masque_peers(
     identity: &account::Identity,
     mode_str: &str,
     ip: prober::IpScan,
     avoid: &HashSet<IpAddr>,
-) -> Result<SocketAddr> {
+    want: usize,
+) -> Result<Vec<prober::ProbeResult>> {
     log::info!(
         "[*] hunting for a working MASQUE gateway (deep connect-ip + data-plane verification)"
     );
@@ -78,13 +79,29 @@ pub(crate) async fn hunt_masque_peer(
         local_ipv4: parse_local_v4(&identity.ipv4),
     };
 
-    let best = prober::hunt_best_gateway_avoiding(&probe, mode, avoid).await?;
-    log::info!(
-        "[+] selected MASQUE gateway {}:{} (rtt {:?})",
-        best.ip,
-        best.port,
-        best.rtt
-    );
+    let picked = prober::hunt_top_gateways_avoiding(&probe, mode, avoid, want).await?;
+    if let Some(best) = picked.first() {
+        log::info!(
+            "[+] selected MASQUE gateway {}:{} (rtt {:?})",
+            best.ip,
+            best.port,
+            best.rtt
+        );
+    }
+    Ok(picked)
+}
+
+pub(crate) async fn hunt_masque_peer(
+    identity: &account::Identity,
+    mode_str: &str,
+    ip: prober::IpScan,
+    avoid: &HashSet<IpAddr>,
+) -> Result<SocketAddr> {
+    let best = hunt_masque_peers(identity, mode_str, ip, avoid, 1)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(AetherError::NoCleanEndpoint)?;
     Ok(SocketAddr::new(best.ip, best.port))
 }
 
@@ -319,15 +336,31 @@ pub(crate) async fn run_masque(
                             return Err(AetherError::from(TunnelError::BadPeer(p.to_string())))
                         }
                     },
-                    None => match hunt_masque_peer(
+                    None => match hunt_masque_peers(
                         &identity,
                         &mode_str,
                         ip,
                         &strikes.left_out(Instant::now()),
+                        4,
                     )
                     .await
                     {
-                        Ok(peer) => peer,
+                        Ok(picked) => {
+                            let profile = noize_profile();
+                            let carrier = masque_carrier();
+                            // Seed secondary verified edges first so primary stays at ring head.
+                            for extra in picked.iter().skip(1).rev() {
+                                lastconn::save_with_rtt(
+                                    &lastconn_path,
+                                    &SocketAddr::new(extra.ip, extra.port).to_string(),
+                                    &profile,
+                                    carrier,
+                                    Some(extra.rtt.as_millis() as u64),
+                                );
+                            }
+                            let best = picked[0];
+                            SocketAddr::new(best.ip, best.port)
+                        }
                         Err(e) => {
                             log::warn!(
                                 "[-] no usable MASQUE gateway found: {e}; rescanning shortly"

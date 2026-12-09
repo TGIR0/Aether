@@ -318,6 +318,8 @@ pub fn apply_profile_settings(profile: &TransportProfile) {
     }
 }
 
+const AUTO_FALLBACK_V4_EXTRA: usize = 12;
+
 fn candidate_peers(
     ip_family: &str,
     ports: &[u16],
@@ -345,6 +347,27 @@ fn candidate_peers(
             let addr = SocketAddr::new(ip, port);
             if !out.contains(&addr) {
                 out.push(addr);
+            }
+        }
+    }
+    // Append a diversified fallback slice from MASQUE_GATEWAYS_V4 behind the 4 fast anchors
+    // so --auto recovers if the 4 primary IPs are targeted on a given ISP.
+    if ip_family != "v6" {
+        if let Some(&primary_port) = ports.first() {
+            let mut added = 0usize;
+            for raw in prober::MASQUE_GATEWAYS_V4 {
+                if added >= AUTO_FALLBACK_V4_EXTRA {
+                    break;
+                }
+                if let Ok(ip) = raw.parse::<IpAddr>() {
+                    if !hosts.contains(&ip) {
+                        let addr = SocketAddr::new(ip, primary_port);
+                        if !out.contains(&addr) {
+                            out.push(addr);
+                            added += 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -423,7 +446,7 @@ async fn probe_wave_step(
     identity: &account::Identity,
     peers: &[SocketAddr],
     noize_cfg: &noize::NoizeConfig,
-) -> Option<(SocketAddr, u64)> {
+) -> Vec<(SocketAddr, u64)> {
     let limit = crate::sysprofile::cap_concurrency(WAVE_CONCURRENCY).max(1);
     let mut probing = stream::iter(peers.iter().copied())
         .map(|peer| {
@@ -437,8 +460,7 @@ async fn probe_wave_step(
         })
         .buffer_unordered(limit);
 
-    let mut best: Option<(SocketAddr, u64)> = None;
-    let mut hits = 0usize;
+    let mut found: Vec<(SocketAddr, u64)> = Vec::new();
     let mut grace_deadline: Option<tokio::time::Instant> = None;
 
     loop {
@@ -455,16 +477,18 @@ async fn probe_wave_step(
         let Some(rtt_ms) = maybe_rtt else {
             continue;
         };
-        hits += 1;
-        if best.is_none_or(|(_, best_rtt)| rtt_ms < best_rtt) {
-            best = Some((peer, rtt_ms));
-        }
-        if hits >= WAVE_RTT_SAMPLES {
+        found.push((peer, rtt_ms));
+        if found.len() >= WAVE_RTT_SAMPLES {
             break;
         }
         grace_deadline.get_or_insert_with(|| tokio::time::Instant::now() + WAVE_RTT_GRACE);
     }
-    best
+    found.sort_by_key(|&(_, rtt)| rtt);
+    let mut seen_ip = std::collections::HashSet::new();
+    found
+        .into_iter()
+        .filter(|(addr, _)| seen_ip.insert(addr.ip()))
+        .collect()
 }
 
 async fn discover_profile(
@@ -474,7 +498,7 @@ async fn discover_profile(
     start_wave: usize,
     forced_peer: Option<SocketAddr>,
     noize_cfg: &noize::NoizeConfig,
-) -> Option<(TransportProfile, usize)> {
+) -> Option<(TransportProfile, usize, Vec<(SocketAddr, u64)>)> {
     if waves.is_empty() || ip_families.is_empty() {
         return None;
     }
@@ -504,13 +528,14 @@ async fn discover_profile(
                     rtt_ms: 0,
                 };
                 apply_profile_settings(&probe_profile);
-                if let Some((winner, rtt_ms)) = probe_wave_step(identity, &peers, noize_cfg).await {
+                let winners = probe_wave_step(identity, &peers, noize_cfg).await;
+                if let Some(&(winner, rtt_ms)) = winners.first() {
                     let profile = TransportProfile {
                         peer: winner.to_string(),
                         rtt_ms,
                         ..probe_profile
                     };
-                    return Some((profile, wave_idx));
+                    return Some((profile, wave_idx, winners));
                 }
             }
         }
@@ -618,7 +643,7 @@ pub(crate) async fn run(
             )
             .await
             {
-                Some((found, idx)) => {
+                Some((found, idx, winners)) => {
                     log::info!(
                         "[+] auto selected transport: {}/{} peer={} sni={} frag={} ({}ms)",
                         found.ip_family,
@@ -635,7 +660,15 @@ pub(crate) async fn run(
                         lastconn::CARRIER_MASQUE_H3
                     };
                     if forced_peer.is_none() {
-                        lastconn::save(&lastconn_path, &found.peer, &noize_profile, carrier);
+                        for &(addr, rtt_ms) in winners.iter().take(3).rev() {
+                            lastconn::save_with_rtt(
+                                &lastconn_path,
+                                &addr.to_string(),
+                                &noize_profile,
+                                carrier,
+                                Some(rtt_ms),
+                            );
+                        }
                     }
                     next_wave = (idx + 1) % waves.len().max(1);
                     rapid_drops = 0;
@@ -961,5 +994,16 @@ mod tests {
         crate::settings::set("AETHER_QUIC_OOB_H2", "1");
         assert_eq!(transport_preference_from_env(), TransportPreference::H3Only);
         clear_auto_env();
+    }
+
+    #[test]
+    fn candidate_peers_leads_with_verified_anchors_and_appends_fallback_gateways() {
+        let peers = candidate_peers("v4", &[4443, 8095], None);
+        assert_eq!(peers[0], "162.159.199.2:4443".parse().unwrap());
+        assert_eq!(peers[3], "162.159.198.1:4443".parse().unwrap());
+        assert_eq!(peers[4], "162.159.199.2:8095".parse().unwrap());
+        assert_eq!(peers.len(), 8 + AUTO_FALLBACK_V4_EXTRA);
+        let unique: std::collections::HashSet<SocketAddr> = peers.iter().copied().collect();
+        assert_eq!(unique.len(), peers.len());
     }
 }

@@ -49,6 +49,7 @@ pub(crate) async fn select_wg_peers(
         peer_public_key: std::sync::Arc::new(peer_public),
         client_id: identity.client_id,
         local_ipv4: identity.local_ipv4()?,
+        local_ipv6: identity.ipv6.split('/').next().and_then(|s| s.parse().ok()),
         aethernoize: aethernoize_config(),
         ports,
         ip,
@@ -102,9 +103,12 @@ fn parse_wg_ports_csv(raw: &str) -> Vec<u16> {
     ports
 }
 
-/// High non-standard WARP ports promoted right after 2408 so Wave 1 does not stall on
-/// standard VPN ports (500/1701/4500) that ISPs frequently block at L4.
-const HIGH_DIVERSITY_WG_PORTS: &[u16] = &[8886, 4198, 8742, 7156, 5956, 3581, 2506];
+/// Diversified WARP ports promoted right after 2408 (interleaving empirically fast low/mid
+/// ports 890/864/903/894 with high ports 8886/4198/8742) while demoting standard VPN ports
+/// (500/1701/4500) that ISPs frequently block at L4.
+const HIGH_DIVERSITY_WG_PORTS: &[u16] = &[
+    890, 8886, 864, 4198, 903, 8742, 894, 7156, 854, 5956, 3581, 2506,
+];
 const DEMOTED_VPN_WG_PORTS: &[u16] = &[500, 1701, 4500];
 
 fn default_diversified_wg_ports() -> Vec<u16> {
@@ -152,8 +156,9 @@ fn wg_profile_candidates() -> Vec<(String, aethernoize::AetherNoizeConfig)> {
     let mut names = vec![primary.clone()];
     if crate::settings::var("AETHER_WG_NO_PROFILE_RETRY").is_err() {
         // Deliberately exclude "off" from auto-fallback: sending bare WG Type 1 packets can place
-        // (IP, port) into ISP DPI penalty boxes. Users can still request `--noize off` explicitly.
-        for fallback in ["firewall", "dtls", "quic", "stun", "dns", "aggressive"] {
+        // (IP, port) into ISP DPI penalty boxes. Put empirically resilient non-IKEv2 decoys
+        // (dns, stun) directly behind firewall/ikev2 so IKEv2 disruption recovers immediately.
+        for fallback in ["firewall", "dns", "stun", "dtls", "quic", "aggressive"] {
             if !names.iter().any(|n| n.eq_ignore_ascii_case(fallback)) {
                 names.push(fallback.to_string());
             }
@@ -169,12 +174,64 @@ fn wg_profile_candidates() -> Vec<(String, aethernoize::AetherNoizeConfig)> {
         .collect()
 }
 
+const WG_PROFILE_STRIKES: u32 = 2;
+
+/// Rotates away from a decoy profile (such as IKEv2) when it suffers consecutive short-lived
+/// tunnel drops mid-session, instead of endlessly retrying the degraded protocol on new IPs.
+#[derive(Debug, Default)]
+struct ProfileStrikes {
+    current: Option<String>,
+    in_a_row: u32,
+    resting: HashMap<String, Instant>,
+}
+
+impl ProfileStrikes {
+    fn using(&mut self, profile: &str) {
+        let key = profile.to_ascii_lowercase();
+        if self.current.as_deref() != Some(key.as_str()) {
+            self.in_a_row = 0;
+            self.current = Some(key);
+        }
+    }
+
+    fn ended(&mut self, lasted: std::time::Duration, now: Instant, rest: std::time::Duration) -> Option<String> {
+        self.in_a_row = count_tunnel_end(self.in_a_row, lasted);
+        if self.in_a_row < WG_PROFILE_STRIKES {
+            return None;
+        }
+        self.in_a_row = 0;
+        let failed = self.current.take()?;
+        self.resting.insert(failed.clone(), now + rest);
+        Some(failed)
+    }
+
+    fn ordered(
+        &mut self,
+        candidates: &[(String, aethernoize::AetherNoizeConfig)],
+        now: Instant,
+    ) -> Vec<(String, aethernoize::AetherNoizeConfig)> {
+        self.resting.retain(|_, until| *until > now);
+        let mut active = Vec::with_capacity(candidates.len());
+        let mut cooled = Vec::new();
+        for item in candidates {
+            if self.resting.contains_key(&item.0.to_ascii_lowercase()) {
+                cooled.push(item.clone());
+            } else {
+                active.push(item.clone());
+            }
+        }
+        active.extend(cooled);
+        active
+    }
+}
+
 type VerifiedSession = (std::time::Duration, wireguard::EstablishedSession);
 type SelectedPeer = (
     SocketAddr,
     aethernoize::AetherNoizeConfig,
     String,
     Option<VerifiedSession>,
+    Vec<(SocketAddr, u64)>,
 );
 
 async fn hunt_wg_peer_with_profile(
@@ -183,7 +240,7 @@ async fn hunt_wg_peer_with_profile(
     ip: prober::IpScan,
     profile: aethernoize::AetherNoizeConfig,
     excluded: &HashSet<SocketAddr>,
-) -> Result<(SocketAddr, Option<VerifiedSession>)> {
+) -> Result<(SocketAddr, Option<VerifiedSession>, Vec<(SocketAddr, u64)>)> {
     let mode = wg_prober::WgScanMode::parse(mode_str);
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
@@ -193,16 +250,23 @@ async fn hunt_wg_peer_with_profile(
         peer_public_key: std::sync::Arc::new(peer_public),
         client_id: identity.client_id,
         local_ipv4: identity.local_ipv4()?,
+        local_ipv6: identity.ipv6.split('/').next().and_then(|s| s.parse().ok()),
         aethernoize: profile,
         ports: wg_ports(),
         ip,
         excluded: excluded.clone(),
     };
 
-    let (best, session) = wg_prober::hunt_best_wg_endpoint_with_session(&probe, mode).await?;
+    let mut picked = wg_prober::hunt_top_wg_endpoints_with_sessions(&probe, mode, 4).await?;
+    let (best, session) = picked.remove(0);
+    let extras: Vec<(SocketAddr, u64)> = picked
+        .into_iter()
+        .map(|(pr, _)| (SocketAddr::new(pr.ip, pr.port), pr.rtt.as_millis() as u64))
+        .collect();
     Ok((
         SocketAddr::new(best.ip, best.port),
         session.map(|s| (best.rtt, s)),
+        extras,
     ))
 }
 
@@ -239,11 +303,11 @@ async fn hunt_wg_peer(
             "[*] hunting for a working WireGuard endpoint (handshake + data-plane verification, aethernoize='{name}')"
         );
         match hunt_wg_peer_with_profile(identity, mode_str, ip, profile.clone(), excluded).await {
-            Ok((peer, verified)) => {
+            Ok((peer, verified, extras)) => {
                 log::info!(
                     "[+] selected WireGuard endpoint {peer} using aethernoize profile '{name}'"
                 );
-                return Ok((peer, profile.clone(), name.clone(), verified));
+                return Ok((peer, profile.clone(), name.clone(), verified, extras));
             }
             Err(e) => {
                 if multi {
@@ -301,7 +365,13 @@ pub(crate) async fn run_wireguard(
                         log::info!(
                             "[+] the assigned endpoint {assigned} works with profile '{name}' (rtt {rtt:?}); skipping the scan"
                         );
-                        quick = Some((assigned, profile.clone(), name.clone(), Some((rtt, session))));
+                        quick = Some((
+                            assigned,
+                            profile.clone(),
+                            name.clone(),
+                            Some((rtt, session)),
+                            Vec::new(),
+                        ));
                         break;
                     }
                     Err(e) => {
@@ -331,6 +401,7 @@ pub(crate) async fn run_wireguard(
             if !ring.is_empty() && want_quick_reconnect(&cached, lastconn::CARRIER_WIREGUARD).await {
                 let prof_name = lastconn::profile_for(&cached, lastconn::CARRIER_WIREGUARD);
                 let profile = aethernoize::from_profile(&prof_name);
+                let primary_cached = ring.first().copied();
                 let mut race_set = tokio::task::JoinSet::new();
                 for peer in ring.into_iter().take(4) {
                     let prof_clone = profile.clone();
@@ -360,7 +431,13 @@ pub(crate) async fn run_wireguard(
                                 "[+] cached endpoint {peer} still works (rtt {:?}); skipping scan",
                                 rtt
                             );
-                            quick = Some((peer, profile.clone(), prof_name.clone(), Some((rtt, session))));
+                            quick = Some((
+                                peer,
+                                profile.clone(),
+                                prof_name.clone(),
+                                Some((rtt, session)),
+                                Vec::new(),
+                            ));
                             race_set.abort_all();
                             break;
                         }
@@ -368,6 +445,46 @@ pub(crate) async fn run_wireguard(
                             log::warn!("[-] cached endpoint {peer} no longer answers ({e})");
                         }
                         Err(_) => {}
+                    }
+                }
+                // If cached decoy protocol (e.g. IKEv2) failed, probe primary cached peer once with
+                // the next fallback decoy (dns/stun) before triggering a full scan.
+                if quick.is_none() {
+                    if let Some(peer) = primary_cached {
+                        if let Some((alt_name, alt_prof)) = candidates
+                            .iter()
+                            .find(|(n, _)| !n.eq_ignore_ascii_case(&prof_name))
+                        {
+                            log::info!(
+                                "[*] retrying cached endpoint {peer} with fallback profile '{alt_name}'"
+                            );
+                            if let Ok((rtt, session)) = wireguard::verify_endpoint_keep_session(
+                                &wireguard::Probe {
+                                    peer,
+                                    private_key,
+                                    peer_public,
+                                    client_id: identity.client_id,
+                                    local_ipv4: ipv4,
+                                    aethernoize: alt_prof,
+                                    keepalive: Some(keepalive),
+                                },
+                                std::time::Duration::from_millis(2500),
+                            )
+                            .await
+                            {
+                                log::info!(
+                                    "[+] cached endpoint {peer} recovered with '{alt_name}' (rtt {:?}); skipping scan",
+                                    rtt
+                                );
+                                quick = Some((
+                                    peer,
+                                    alt_prof.clone(),
+                                    alt_name.clone(),
+                                    Some((rtt, session)),
+                                    Vec::new(),
+                                ));
+                            }
+                        }
                     }
                 }
                 if quick.is_none() {
@@ -388,6 +505,7 @@ pub(crate) async fn run_wireguard(
     let mut last_good: Option<(SocketAddr, aethernoize::AetherNoizeConfig, String)> = None;
     let mut consecutive_fails_on_peer: u32 = 0;
     let mut endpoint_cooldowns: HashMap<SocketAddr, Instant> = HashMap::new();
+    let mut profile_strikes = ProfileStrikes::default();
     const MAX_CONSECUTIVE_FAILS: u32 = 2;
 
     loop {
@@ -405,7 +523,10 @@ pub(crate) async fn run_wireguard(
             consecutive_fails_on_peer = 0;
         }
 
-        let (peer, profile, profile_name, pre_verified) = if let Some(q) = quick.take() {
+        let ordered_candidates = profile_strikes.ordered(&candidates, now);
+
+        let (peer, profile, profile_name, pre_verified, extra_peers) = if let Some(q) = quick.take()
+        {
             q
         } else {
             let retried = match &last_good {
@@ -427,9 +548,13 @@ pub(crate) async fn run_wireguard(
                     )
                     .await
                     {
-                        Ok((rtt, session)) => {
-                            Some((*p, profile.clone(), name.clone(), Some((rtt, session))))
-                        }
+                        Ok((rtt, session)) => Some((
+                            *p,
+                            profile.clone(),
+                            name.clone(),
+                            Some((rtt, session)),
+                            Vec::new(),
+                        )),
                         Err(e) => {
                             log::warn!("[-] last known-good endpoint {p} no longer responds ({e}); rescanning");
                             None
@@ -449,7 +574,7 @@ pub(crate) async fn run_wireguard(
                         log::info!("[+] using forced peer {peer} (probe skipped)");
 
                         let mut chosen = None;
-                        for (name, profile) in &candidates {
+                        for (name, profile) in &ordered_candidates {
                             log::info!(
                                 "[*] testing forced peer {peer} with aethernoize profile '{name}'"
                             );
@@ -478,6 +603,7 @@ pub(crate) async fn run_wireguard(
                                         profile.clone(),
                                         name.clone(),
                                         Some((rtt, session)),
+                                        Vec::new(),
                                     ));
                                     break;
                                 }
@@ -499,7 +625,9 @@ pub(crate) async fn run_wireguard(
                     } else {
                         let excluded: HashSet<SocketAddr> =
                             endpoint_cooldowns.keys().copied().collect();
-                        match hunt_wg_peer(&identity, &candidates, &mode_str, ip, &excluded).await {
+                        match hunt_wg_peer(&identity, &ordered_candidates, &mode_str, ip, &excluded)
+                            .await
+                        {
                             Ok(selected) => selected,
                             Err(e) => {
                                 log::warn!("[-] no usable WireGuard endpoint found: {e}; rescanning shortly");
@@ -514,6 +642,18 @@ pub(crate) async fn run_wireguard(
 
         log::info!("[+] using cloudflare edge {peer}");
 
+        if forced.is_none() {
+            for (extra_peer, extra_rtt_ms) in extra_peers.into_iter().rev() {
+                lastconn::save_with_rtt(
+                    &lastconn_path,
+                    &extra_peer.to_string(),
+                    &profile_name,
+                    lastconn::CARRIER_WIREGUARD,
+                    Some(extra_rtt_ms),
+                );
+            }
+        }
+
         let is_same_peer_as_before = last_good.as_ref().map(|(p, _, _)| *p) == Some(peer);
         if !is_same_peer_as_before {
             consecutive_fails_on_peer = 0;
@@ -523,6 +663,7 @@ pub(crate) async fn run_wireguard(
         } else {
             None
         };
+        profile_strikes.using(&profile_name);
         last_good = Some((peer, profile.clone(), profile_name));
 
         let started = Instant::now();
@@ -542,6 +683,14 @@ pub(crate) async fn run_wireguard(
         }
         let lasted = started.elapsed();
         consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, lasted);
+        if let Some(cooled_profile) =
+            profile_strikes.ended(lasted, Instant::now(), wg_endpoint_cooldown())
+        {
+            log::warn!(
+                "[-] aethernoize profile '{cooled_profile}' dropped {WG_PROFILE_STRIKES} short-lived tunnels in a row; rotating decoy protocol"
+            );
+            last_good = None;
+        }
         crate::control::inc_reconnects();
         if consecutive_fails_on_peer >= MAX_CONSECUTIVE_FAILS && forced.is_none() {
             lastconn::record_failure(
@@ -784,9 +933,42 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["firewall", "dtls", "quic", "stun", "dns", "aggressive"]
+            vec!["firewall", "dns", "stun", "dtls", "quic", "aggressive"]
         );
         assert!(!names.iter().any(|n| n == "off"));
+    }
+
+    #[test]
+    fn profile_strikes_rotates_away_from_degraded_decoy_protocol() {
+        let candidates = vec![
+            ("firewall".to_string(), aethernoize::from_profile("firewall")),
+            ("dns".to_string(), aethernoize::from_profile("dns")),
+            ("stun".to_string(), aethernoize::from_profile("stun")),
+        ];
+        let now = Instant::now();
+        let rest = std::time::Duration::from_secs(300);
+        let short = std::time::Duration::from_secs(5);
+        let mut strikes = ProfileStrikes::default();
+
+        strikes.using("firewall");
+        assert_eq!(strikes.ended(short, now, rest), None);
+        strikes.using("firewall");
+        assert_eq!(strikes.ended(short, now, rest).as_deref(), Some("firewall"));
+
+        let rotated: Vec<String> = strikes
+            .ordered(&candidates, now)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(rotated, vec!["dns", "stun", "firewall"]);
+
+        // Once cooldown expires, original preference resumes.
+        let restored: Vec<String> = strikes
+            .ordered(&candidates, now + rest)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(restored, vec!["firewall", "dns", "stun"]);
     }
 
     #[test]
@@ -797,5 +979,8 @@ mod tests {
         assert!(ports[1..8].contains(&8886));
         assert!(ports[1..8].contains(&4198));
         assert!(ports[1..8].contains(&8742));
+        assert!(ports[1..8].contains(&890));
+        assert!(ports[1..8].contains(&864));
+        assert!(ports[1..8].contains(&903));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boring::pkey::PKey;
-use boring::ssl::{NameType, SslConnector, SslMethod, SslSession, SslSessionCacheMode};
+use boring::ssl::{SslConnector, SslMethod};
 use boring::x509::X509;
 use bytes::{Bytes, BytesMut};
 use http::Method;
@@ -203,7 +203,6 @@ pub fn h2_peer(quic_peer: SocketAddr) -> SocketAddr {
 }
 
 const H2_TLS_CTX_CACHE_MAX: usize = 8;
-const H2_TLS_SESSION_CACHE_MAX: usize = 16;
 
 #[derive(PartialEq, Eq)]
 struct H2TlsKey {
@@ -228,28 +227,22 @@ impl H2TlsKey {
     }
 }
 
-type H2SessionMap = HashMap<(String, bool), SslSession>;
-type H2TlsCache = Vec<(H2TlsKey, Arc<H2TlsSlot>)>;
-
-struct H2TlsSlot {
-    connector: SslConnector,
-    sessions: Arc<parking_lot::Mutex<H2SessionMap>>,
-}
+type H2TlsCache = Vec<(H2TlsKey, Arc<SslConnector>)>;
 
 fn h2_tls_cache() -> &'static parking_lot::Mutex<H2TlsCache> {
     static CACHE: std::sync::OnceLock<parking_lot::Mutex<H2TlsCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
 }
 
-fn get_or_build_tls_slot(
+fn get_or_build_tls_connector(
     cfg: &H2TunnelConfig,
     fingerprint: &tls::Fingerprint,
-) -> Result<Arc<H2TlsSlot>> {
+) -> Result<Arc<SslConnector>> {
     let key = H2TlsKey::from_cfg(cfg, fingerprint);
     {
         let cache = h2_tls_cache().lock();
-        if let Some((_, slot)) = cache.iter().find(|(k, _)| k == &key) {
-            return Ok(Arc::clone(slot));
+        if let Some((_, connector)) = cache.iter().find(|(k, _)| k == &key) {
+            return Ok(Arc::clone(connector));
         }
     }
 
@@ -271,33 +264,9 @@ fn get_or_build_tls_slot(
 
     tls::install_verification(&mut builder, cfg.pin_endpoint, cfg.expected_pins)?;
 
-    let sessions: Arc<parking_lot::Mutex<HashMap<(String, bool), SslSession>>> =
-        Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    if fingerprint.session_ticket {
-        builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
-        let cb_sessions = Arc::clone(&sessions);
-        builder.set_new_session_callback(move |ssl, session| {
-            let sni = ssl
-                .servername(NameType::HOST_NAME)
-                .unwrap_or("")
-                .to_string();
-            let ech = ssl.ech_accepted();
-            let mut guard = cb_sessions.lock();
-            if guard.len() >= H2_TLS_SESSION_CACHE_MAX && !guard.contains_key(&(sni.clone(), ech))
-            {
-                if let Some(oldest) = guard.keys().next().cloned() {
-                    guard.remove(&oldest);
-                }
-            }
-            guard.insert((sni.clone(), ech), session);
-            log::debug!("[h2] cached tls session ticket (sni={sni}, ech={ech})");
-        });
-    }
-
-    let slot = Arc::new(H2TlsSlot {
-        connector: builder.build(),
-        sessions,
-    });
+    // Do not resume TLS 1.3 session tickets on MASQUE H2: Cloudflare WARP H2 edges reject
+    // CONNECT-IP with HTTP 400 when a session is resumed without a full mTLS handshake.
+    let connector = Arc::new(builder.build());
 
     let mut cache = h2_tls_cache().lock();
     if let Some((_, existing)) = cache.iter().find(|(k, _)| k == &key) {
@@ -306,37 +275,20 @@ fn get_or_build_tls_slot(
     if cache.len() >= H2_TLS_CTX_CACHE_MAX {
         cache.remove(0);
     }
-    cache.push((key, Arc::clone(&slot)));
-    Ok(slot)
+    cache.push((key, Arc::clone(&connector)));
+    Ok(connector)
 }
 
-fn build_tls(cfg: &H2TunnelConfig, ech_enabled: bool) -> Result<boring::ssl::ConnectConfiguration> {
+fn build_tls(cfg: &H2TunnelConfig, _ech_enabled: bool) -> Result<boring::ssl::ConnectConfiguration> {
     let fingerprint = tls::Fingerprint::configured();
-    let slot = get_or_build_tls_slot(cfg, &fingerprint)?;
-    let mut config = slot
-        .connector
+    let connector = get_or_build_tls_connector(cfg, &fingerprint)?;
+    let mut config = connector
         .configure()
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
     config.set_verify_hostname(false);
     config.set_use_server_name_indication(true);
     fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
-
-    if !cfg.peer.ip().is_loopback() && fingerprint.session_ticket {
-        let cached = slot
-            .sessions
-            .lock()
-            .get(&(cfg.sni.clone(), ech_enabled))
-            .map(|s| s.to_owned());
-        if let Some(sess) = cached {
-            // SAFETY: `sess` was stored by `slot.connector`'s own `set_new_session_callback`,
-            // guaranteeing it belongs to the same `SslContext` as `config`.
-            match unsafe { config.set_session(&sess) } {
-                Ok(()) => log::debug!("[h2] offering cached tls session ticket (sni={}, ech={ech_enabled})", cfg.sni),
-                Err(e) => log::debug!("[h2] set_session rejected cached ticket: {e}"),
-            }
-        }
-    }
 
     Ok(config)
 }
