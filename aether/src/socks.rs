@@ -1182,6 +1182,17 @@ where
     .map_err(|_| AetherError::from(SocksError::DnsTimeout))?
 }
 
+/// Resolves when the local client closes or resets its TCP socket before the upstream
+/// tunnel connect finishes. If unread pipelined bytes are present, stays pending so
+/// normal connection setup completes without consuming those bytes.
+async fn await_client_eof(sock: &TcpStream) {
+    let mut byte = [0u8; 1];
+    match sock.peek(&mut byte).await {
+        Ok(0) | Err(_) => {}
+        Ok(_) => std::future::pending::<()>().await,
+    }
+}
+
 async fn open_tcp_happy_eyeballs(
     stack: &StackHandle,
     ips: &[IpAddr],
@@ -1460,8 +1471,13 @@ async fn handle_connect(
             }
 
             let t_conn = std::time::Instant::now();
-            match open_tcp_happy_eyeballs(&stack, &allowed_ips, port).await {
-                Ok(c) => {
+            let opened = tokio::select! {
+                biased;
+                res = open_tcp_happy_eyeballs(&stack, &allowed_ips, port) => Some(res),
+                () = await_client_eof(&sock) => None,
+            };
+            match opened {
+                Some(Ok(c)) => {
                     if let Some(ref label) = target_label {
                         log::debug!(
                             "[socks] connect {label}:{port} ip={} dns_ms={dns_ms} tcp_ms={}",
@@ -1472,7 +1488,7 @@ async fn handle_connect(
                     let (sender, from_stack) = c.into_split();
                     (sender, from_stack, Vec::new())
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     if let Some(ref label) = target_label {
                         log::debug!(
                             "[socks] fail {label}:{port} stage=tcp dns_ms={dns_ms} tcp_ms={} err={e}",
@@ -1483,6 +1499,15 @@ async fn handle_connect(
                         let _ = reply(&mut sock, REP_GENERAL).await;
                     }
                     return Err(e);
+                }
+                None => {
+                    if let Some(ref label) = target_label {
+                        log::debug!(
+                            "[socks] cancelled {label}:{port} stage=tcp dns_ms={dns_ms} tcp_ms={}",
+                            t_conn.elapsed().as_millis()
+                        );
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -4018,8 +4043,13 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         }
         Action::Proxy => {
             let t_open = std::time::Instant::now();
-            match open_tunneled(&stack, target, request.port).await {
-                Ok(channel) => {
+            let opened = tokio::select! {
+                biased;
+                res = open_tunneled(&stack, target, request.port) => Some(res),
+                () = await_client_eof(&sock) => None,
+            };
+            match opened {
+                Some(Ok(channel)) => {
                     if log::log_enabled!(log::Level::Debug) {
                         log::debug!(
                             "[http] connect {}:{} open_ms={}",
@@ -4030,7 +4060,7 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
                     }
                     channel
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     if log::log_enabled!(log::Level::Debug) {
                         log::debug!(
                             "[http] fail {}:{} open_ms={} err={error}",
@@ -4045,6 +4075,17 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
                             .await;
                     }
                     return Err(error);
+                }
+                None => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "[http] cancelled {}:{} open_ms={}",
+                            request.authority,
+                            request.port,
+                            t_open.elapsed().as_millis()
+                        );
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -4905,5 +4946,35 @@ mod sniff_route_tests {
             started.elapsed() < Duration::from_millis(500),
             "must stagger to third IP without waiting on blackholed attempts"
         );
+    }
+
+    #[tokio::test]
+    async fn await_client_eof_cancels_on_close_and_preserves_pipelined_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Case 1: client closes immediately -> await_client_eof resolves promptly.
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let client = client.unwrap();
+        let (server, _) = server.unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), await_client_eof(&server))
+            .await
+            .expect("closed client must trigger EOF promptly");
+
+        // Case 2: client pipelines bytes -> await_client_eof stays pending and leaves bytes unread.
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), await_client_eof(&server))
+                .await
+                .is_err(),
+            "pipelined unread bytes must not cancel connect"
+        );
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET ");
     }
 }

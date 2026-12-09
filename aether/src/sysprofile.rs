@@ -193,12 +193,12 @@ fn build_tuning() -> Tuning {
         Tier::High => (16 * 1024 * 1024, 512 * 1024, 4096usize),
     };
 
-    // High tier sizes TCP RX/TX buffers for high-BDP international paths (~300ms RTT at 100+ Mbps)
-    // so a single stream does not stall waiting on TCP window space.
+    // High tier balances single-stream BDP (2 MiB RX / 1 MiB TX supports ~160 Mbps / 80 Mbps
+    // at 100ms RTT) against per-socket smoltcp allocation under high-concurrency apps (100+ sockets).
     let (netstack_tcp_rx_buf, netstack_tcp_tx_buf) = match tier {
         Tier::Low => (256 * 1024, 128 * 1024),
         Tier::Medium => (1024 * 1024, 512 * 1024),
-        Tier::High => (8 * 1024 * 1024, 4 * 1024 * 1024),
+        Tier::High => (2 * 1024 * 1024, 1024 * 1024),
     };
 
     let (tunnel_tcp_rx_buf, tunnel_tcp_tx_buf, tunnel_udp_buf, tunnel_udp_meta) = match tier {
