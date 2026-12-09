@@ -174,9 +174,11 @@ HTTP/2 connection pool:
                            default 1; scales throughput when UDP is blocked)
 
 Obfuscation:
-  --noize <profile>        off | light | firewall | balanced | gfw | aggressive
-                           firewall is the default for MASQUE, balanced for
-                           WireGuard and gool; reach for gfw when the default
+  --noize <profile>        off | light | firewall (ikev2) | dtls (gfw) | quic |
+                           stun | dns | ntp | aggressive
+                           firewall (RFC 7296 IKEv2) is the default for both
+                           MASQUE and WireGuard; try dtls, quic, or stun on ISPs
+                           that filter IKEv2
                            does not get through
 
 Out-of-band QUIC bootstrap:

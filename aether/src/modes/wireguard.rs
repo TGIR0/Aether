@@ -102,6 +102,28 @@ fn parse_wg_ports_csv(raw: &str) -> Vec<u16> {
     ports
 }
 
+/// High non-standard WARP ports promoted right after 2408 so Wave 1 does not stall on
+/// standard VPN ports (500/1701/4500) that ISPs frequently block at L4.
+const HIGH_DIVERSITY_WG_PORTS: &[u16] = &[8886, 4198, 8742, 7156, 5956, 3581, 2506];
+
+fn default_diversified_wg_ports() -> Vec<u16> {
+    let mut ports = Vec::with_capacity(wireguard::WG_PORTS.len());
+    if let Some(&first) = wireguard::WG_PORTS.first() {
+        ports.push(first);
+    }
+    for &p in HIGH_DIVERSITY_WG_PORTS {
+        if wireguard::WG_PORTS.contains(&p) && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    for &p in wireguard::WG_PORTS {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    ports
+}
+
 fn wg_ports() -> Vec<u16> {
     if let Ok(raw) = crate::settings::var("AETHER_WG_PORTS") {
         let parsed = parse_wg_ports_csv(&raw);
@@ -114,7 +136,7 @@ fn wg_ports() -> Vec<u16> {
             );
         }
     }
-    wireguard::WG_PORTS.to_vec()
+    default_diversified_wg_ports()
 }
 
 fn wg_profile_candidates() -> Vec<(String, aethernoize::AetherNoizeConfig)> {
@@ -123,7 +145,9 @@ fn wg_profile_candidates() -> Vec<(String, aethernoize::AetherNoizeConfig)> {
 
     let mut names = vec![primary.clone()];
     if crate::settings::var("AETHER_WG_NO_PROFILE_RETRY").is_err() {
-        for fallback in ["firewall", "balanced", "gfw", "aggressive", "light", "off"] {
+        // Deliberately exclude "off" from auto-fallback: sending bare WG Type 1 packets can place
+        // (IP, port) into ISP DPI penalty boxes. Users can still request `--noize off` explicitly.
+        for fallback in ["firewall", "dtls", "quic", "stun", "dns", "aggressive"] {
             if !names.iter().any(|n| n.eq_ignore_ascii_case(fallback)) {
                 names.push(fallback.to_string());
             }
@@ -139,13 +163,21 @@ fn wg_profile_candidates() -> Vec<(String, aethernoize::AetherNoizeConfig)> {
         .collect()
 }
 
+type VerifiedSession = (std::time::Duration, wireguard::EstablishedSession);
+type SelectedPeer = (
+    SocketAddr,
+    aethernoize::AetherNoizeConfig,
+    String,
+    Option<VerifiedSession>,
+);
+
 async fn hunt_wg_peer_with_profile(
     identity: &account::Identity,
     mode_str: &str,
     ip: prober::IpScan,
     profile: aethernoize::AetherNoizeConfig,
     excluded: &HashSet<SocketAddr>,
-) -> Result<SocketAddr> {
+) -> Result<(SocketAddr, Option<VerifiedSession>)> {
     let mode = wg_prober::WgScanMode::parse(mode_str);
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
@@ -161,8 +193,11 @@ async fn hunt_wg_peer_with_profile(
         excluded: excluded.clone(),
     };
 
-    let best = wg_prober::hunt_best_wg_endpoint(&probe, mode).await?;
-    Ok(SocketAddr::new(best.ip, best.port))
+    let (best, session) = wg_prober::hunt_best_wg_endpoint_with_session(&probe, mode).await?;
+    Ok((
+        SocketAddr::new(best.ip, best.port),
+        session.map(|s| (best.rtt, s)),
+    ))
 }
 
 pub(crate) fn wg_reconnect_delay() -> std::time::Duration {
@@ -191,18 +226,18 @@ async fn hunt_wg_peer(
     mode_str: &str,
     ip: prober::IpScan,
     excluded: &HashSet<SocketAddr>,
-) -> Result<(SocketAddr, aethernoize::AetherNoizeConfig, String)> {
+) -> Result<SelectedPeer> {
     let multi = candidates.len() > 1;
     for (name, profile) in candidates {
         log::info!(
             "[*] hunting for a working WireGuard endpoint (handshake + data-plane verification, aethernoize='{name}')"
         );
         match hunt_wg_peer_with_profile(identity, mode_str, ip, profile.clone(), excluded).await {
-            Ok(peer) => {
+            Ok((peer, verified)) => {
                 log::info!(
                     "[+] selected WireGuard endpoint {peer} using aethernoize profile '{name}'"
                 );
-                return Ok((peer, profile.clone(), name.clone()));
+                return Ok((peer, profile.clone(), name.clone(), verified));
             }
             Err(e) => {
                 if multi {
@@ -234,14 +269,6 @@ pub(crate) async fn run_wireguard(
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
     let ipv4 = identity.local_ipv4()?;
-
-    type VerifiedSession = (std::time::Duration, wireguard::EstablishedSession);
-    type SelectedPeer = (
-        SocketAddr,
-        aethernoize::AetherNoizeConfig,
-        String,
-        Option<VerifiedSession>,
-    );
 
     let keepalive = wg_keepalive_secs();
     let mut quick: Option<SelectedPeer> = None;
@@ -467,7 +494,7 @@ pub(crate) async fn run_wireguard(
                         let excluded: HashSet<SocketAddr> =
                             endpoint_cooldowns.keys().copied().collect();
                         match hunt_wg_peer(&identity, &candidates, &mode_str, ip, &excluded).await {
-                            Ok((peer, profile, name)) => (peer, profile, name, None),
+                            Ok(selected) => selected,
                             Err(e) => {
                                 log::warn!("[-] no usable WireGuard endpoint found: {e}; rescanning shortly");
                                 tokio::time::sleep(wg_reconnect_delay()).await;
@@ -742,18 +769,27 @@ mod tests {
     }
 
     #[test]
-    fn wg_profile_fallback_includes_firewall_and_gfw() {
+    fn wg_profile_fallback_uses_distinct_rfc_protocols_without_bare_off() {
         crate::settings::remove("AETHER_NOIZE");
         crate::settings::remove("AETHER_WG_NO_PROFILE_RETRY");
         let names: Vec<String> = wg_profile_candidates()
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        assert!(names.iter().any(|n| n == "firewall"));
-        assert!(names.iter().any(|n| n == "gfw"));
         assert_eq!(
             names,
-            vec!["firewall", "balanced", "gfw", "aggressive", "light", "off"]
+            vec!["firewall", "dtls", "quic", "stun", "dns", "aggressive"]
         );
+        assert!(!names.iter().any(|n| n == "off"));
+    }
+
+    #[test]
+    fn default_diversified_wg_ports_promotes_high_ports_without_dropping_any() {
+        let ports = default_diversified_wg_ports();
+        assert_eq!(ports.len(), wireguard::WG_PORTS.len());
+        assert_eq!(ports[0], 2408);
+        assert!(ports[1..8].contains(&8886));
+        assert!(ports[1..8].contains(&4198));
+        assert!(ports[1..8].contains(&8742));
     }
 }

@@ -51,7 +51,7 @@ impl WgScanMode {
     fn strategy(&self) -> WgStrategy {
         match self {
             WgScanMode::Turbo => WgStrategy {
-                concurrency: 12,
+                concurrency: 6,
                 per_probe_timeout: Duration::from_millis(5000),
                 overall_deadline: Duration::from_secs(30),
                 quiet_after_first: Duration::from_secs(0),
@@ -62,7 +62,7 @@ impl WgScanMode {
                 pool_port_waves: 1,
             },
             WgScanMode::Balanced => WgStrategy {
-                concurrency: 8,
+                concurrency: 6,
                 per_probe_timeout: Duration::from_millis(7000),
                 overall_deadline: Duration::from_secs(80),
                 quiet_after_first: Duration::from_secs(12),
@@ -73,7 +73,7 @@ impl WgScanMode {
                 pool_port_waves: 3,
             },
             WgScanMode::Thorough => WgStrategy {
-                concurrency: 10,
+                concurrency: 8,
                 per_probe_timeout: Duration::from_millis(9000),
                 overall_deadline: Duration::from_secs(250),
                 quiet_after_first: Duration::from_secs(25),
@@ -84,7 +84,7 @@ impl WgScanMode {
                 pool_port_waves: 4,
             },
             WgScanMode::Verified => WgStrategy {
-                concurrency: 10,
+                concurrency: 6,
                 per_probe_timeout: Duration::from_millis(5000),
                 overall_deadline: Duration::from_secs(60),
                 quiet_after_first: Duration::from_secs(8),
@@ -143,11 +143,34 @@ pub async fn hunt_best_wg_endpoint(probe: &WgProbe, mode: WgScanMode) -> Result<
         .ok_or(AetherError::NoCleanEndpoint)
 }
 
+pub async fn hunt_best_wg_endpoint_with_session(
+    probe: &WgProbe,
+    mode: WgScanMode,
+) -> Result<(WgProbeResult, Option<wireguard::EstablishedSession>)> {
+    hunt_wg_endpoints_with_sessions(probe, mode, 1)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(AetherError::NoCleanEndpoint)
+}
+
 pub async fn hunt_wg_endpoints(
     probe: &WgProbe,
     mode: WgScanMode,
     want: usize,
 ) -> Result<Vec<WgProbeResult>> {
+    Ok(hunt_wg_endpoints_with_sessions(probe, mode, want)
+        .await?
+        .into_iter()
+        .map(|(pr, _)| pr)
+        .collect())
+}
+
+async fn hunt_wg_endpoints_with_sessions(
+    probe: &WgProbe,
+    mode: WgScanMode,
+    want: usize,
+) -> Result<Vec<(WgProbeResult, Option<wireguard::EstablishedSession>)>> {
     let want = want.max(1);
     let mut st = mode.strategy();
     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
@@ -191,7 +214,7 @@ pub async fn hunt_wg_endpoints(
     }
 
     let deadline = Instant::now() + st.overall_deadline;
-    let mut verified: Vec<WgProbeResult> = Vec::new();
+    let mut verified: Vec<(WgProbeResult, Option<wireguard::EstablishedSession>)> = Vec::new();
     let mut found = 0usize;
     let mut quiet_until: Option<Instant> = None;
 
@@ -219,15 +242,15 @@ pub async fn hunt_wg_endpoints(
                 match item {
                     None => break,
                     Some(None) => continue,
-                    Some(Some(pr)) => {
+                    Some(Some((pr, session))) => {
                         log::info!("[+] wg candidate ok {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
                         if st.early_exit_first {
-                            return Ok(vec![pr]);
+                            return Ok(vec![(pr, session)]);
                         }
-                        verified.push(pr);
+                        verified.push((pr, session));
                         found += 1;
 
-                        let distinct = distinct_by_ip(&verified).len();
+                        let distinct = distinct_ip_count(&verified);
                         if want > 1 && distinct >= want {
                             log::info!("[+] found {want} endpoints on separate addresses");
                             break;
@@ -259,22 +282,33 @@ pub async fn hunt_wg_endpoints(
         }
     }
 
-    let picked = distinct_by_ip(&verified);
+    verified.sort_by_key(|(pr, _)| pr.rtt);
+    let mut seen = HashSet::new();
+    let picked: Vec<(WgProbeResult, Option<wireguard::EstablishedSession>)> = verified
+        .into_iter()
+        .filter(|(pr, _)| seen.insert(pr.ip))
+        .collect();
     if picked.is_empty() {
         return Err(AetherError::NoCleanEndpoint);
     }
 
-    for pr in picked.iter().take(want) {
+    for (pr, _) in picked.iter().take(want) {
         log::info!("[+] wg endpoint {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
     }
 
     Ok(picked.into_iter().take(want).collect())
 }
 
+fn distinct_ip_count(found: &[(WgProbeResult, Option<wireguard::EstablishedSession>)]) -> usize {
+    let mut seen = HashSet::new();
+    found.iter().filter(|(pr, _)| seen.insert(pr.ip)).count()
+}
+
 fn reached_target(found: usize, distinct_ips: usize, target_successes: usize, want: usize) -> bool {
     target_successes > 0 && found >= target_successes && distinct_ips >= want
 }
 
+#[cfg(test)]
 fn distinct_by_ip(found: &[WgProbeResult]) -> Vec<WgProbeResult> {
     let mut sorted = found.to_vec();
     sorted.sort_by_key(|pr| pr.rtt);
@@ -289,8 +323,16 @@ async fn verify_one_wg(
     port: u16,
     timeout: Duration,
     ironclad: bool,
-) -> Option<WgProbeResult> {
+) -> Option<(WgProbeResult, Option<wireguard::EstablishedSession>)> {
+    // Stagger probe launches slightly so parallel scan slots do not hit ISP UDP burst / penalty limits.
+    let stagger_ms = rand::rng().random_range(15u64..=45u64);
+    tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
     let peer = SocketAddr::new(ip, port);
+    let keepalive = crate::settings::var("AETHER_WG_KEEPALIVE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(wireguard::DEFAULT_WG_KEEPALIVE_SECS);
 
     let (rtt, session) = match wireguard::verify_endpoint_keep_session(
         &wireguard::Probe {
@@ -300,7 +342,7 @@ async fn verify_one_wg(
             client_id: probe.client_id,
             local_ipv4: probe.local_ipv4,
             aethernoize: &probe.aethernoize,
-            keepalive: None,
+            keepalive: Some(keepalive),
         },
         timeout,
     )
@@ -314,7 +356,7 @@ async fn verify_one_wg(
     };
 
     if !ironclad {
-        return Some(WgProbeResult { ip, port, rtt });
+        return Some((WgProbeResult { ip, port, rtt }, Some(session)));
     }
 
     let params = crate::tunnelping::WgPingParams {
@@ -330,11 +372,14 @@ async fn verify_one_wg(
                 "[+] ironclad verified wg {ip}:{port} real http round trip rtt={:?}",
                 http_rtt
             );
-            Some(WgProbeResult {
-                ip,
-                port,
-                rtt: http_rtt,
-            })
+            Some((
+                WgProbeResult {
+                    ip,
+                    port,
+                    rtt: http_rtt,
+                },
+                None,
+            ))
         }
         Err(e) => {
             log::trace!("[-] ironclad wg {ip}:{port} failed real http check: {e}");

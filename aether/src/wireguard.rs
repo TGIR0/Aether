@@ -956,7 +956,17 @@ async fn verify_dataplane(
 
         tokio::select! {
             r = sock.recv(&mut recv_buf) => {
-                let n = r?;
+                let n = match r {
+                    Ok(n) => n,
+                    Err(e) if crate::egress::is_transient_socket_error(&e) => {
+                        log::trace!("[wg] ignoring transient dataplane recv error: {e}");
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if n == 0 {
+                    continue;
+                }
                 let wire = decode_wire(&mut recv_buf[..n]);
                 match tunn.decapsulate(Some(peer_ip), wire, &mut tmp_buf) {
                     TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
@@ -1044,14 +1054,14 @@ pub async fn verify_endpoint_keep_session(
     let local_secret = StaticSecret::from(private_key);
     let peer_pk = PublicKey::from(peer_public);
 
-    let mut tunn = Tunn::new(
+    let mut tunn = Box::new(Tunn::new(
         local_secret,
         peer_pk,
         None,
         Some(keepalive.unwrap_or(DEFAULT_WG_KEEPALIVE_SECS)),
         0,
         None,
-    );
+    ));
 
     let mut out_buf = vec![0u8; MAX_PACKET];
     let mut recv_buf = vec![0u8; MAX_PACKET];
@@ -1086,7 +1096,14 @@ pub async fn verify_endpoint_keep_session(
         tokio::select! {
             r = sock.recv(&mut recv_buf) => {
                 attempts += 1;
-                let n = r?;
+                let n = match r {
+                    Ok(n) => n,
+                    Err(e) if crate::egress::is_transient_socket_error(&e) => {
+                        log::trace!("[wg] ignoring transient handshake recv error: {e}");
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 if n == 0 {
                     continue;
                 }
@@ -1100,7 +1117,7 @@ pub async fn verify_endpoint_keep_session(
                         if data_check {
                             let dp_elapsed = verify_dataplane(&sock, &mut tunn, probe, start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
-                                tunn: Arc::new(StdMutex::new(Box::new(tunn))),
+                                tunn: Arc::new(StdMutex::new(tunn)),
                                 sock: Arc::new(sock),
                                 detour,
                                 peer,
@@ -1108,7 +1125,7 @@ pub async fn verify_endpoint_keep_session(
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
-                            tunn: Arc::new(StdMutex::new(Box::new(tunn))),
+                            tunn: Arc::new(StdMutex::new(tunn)),
                             sock: Arc::new(sock),
                             detour,
                             peer,
@@ -1128,7 +1145,7 @@ pub async fn verify_endpoint_keep_session(
                         if data_check {
                             let dp_elapsed = verify_dataplane(&sock, &mut tunn, probe, start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
-                                tunn: Arc::new(StdMutex::new(Box::new(tunn))),
+                                tunn: Arc::new(StdMutex::new(tunn)),
                                 sock: Arc::new(sock),
                                 detour,
                                 peer,
@@ -1136,7 +1153,7 @@ pub async fn verify_endpoint_keep_session(
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
-                            tunn: Arc::new(StdMutex::new(Box::new(tunn))),
+                            tunn: Arc::new(StdMutex::new(tunn)),
                             sock: Arc::new(sock),
                             detour,
                             peer,
