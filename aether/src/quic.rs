@@ -332,7 +332,7 @@ impl Drop for WinTimerGuard {
     }
 }
 
-mod udp_offload {
+pub(crate) mod udp_offload {
     use std::io;
 
     pub fn is_gso_unsupported(err: &io::Error) -> bool {
@@ -1395,7 +1395,7 @@ fn ip_flow_key(pkt: &[u8]) -> u64 {
 /// Two-tier outbound scheduler: strict priority for small control packets (ACK/SYN/DNS <= 160B)
 /// plus per-flow round-robin fair queueing for bulk packets so interactive handshakes never
 /// queue behind a single saturated upload stream.
-struct OutboundFairQueue {
+pub(crate) struct OutboundFairQueue {
     hi: VecDeque<Vec<u8>>,
     flows: HashMap<u64, VecDeque<Vec<u8>>>,
     active: VecDeque<u64>,
@@ -1403,7 +1403,7 @@ struct OutboundFairQueue {
 }
 
 impl OutboundFairQueue {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             hi: VecDeque::new(),
             flows: HashMap::new(),
@@ -1412,19 +1412,19 @@ impl OutboundFairQueue {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.hi.is_empty() && self.bulk_len == 0
     }
 
-    fn hi_len(&self) -> usize {
+    pub(crate) fn hi_len(&self) -> usize {
         self.hi.len()
     }
 
-    fn bulk_len(&self) -> usize {
+    pub(crate) fn bulk_len(&self) -> usize {
         self.bulk_len
     }
 
-    fn push(&mut self, pkt: Vec<u8>) -> bool {
+    pub(crate) fn push(&mut self, pkt: Vec<u8>) -> bool {
         if is_priority_ip_packet(&pkt) {
             if self.hi.len() < MAX_PENDING_INBOUND {
                 self.hi.push_back(pkt);
@@ -1447,15 +1447,15 @@ impl OutboundFairQueue {
         true
     }
 
-    fn pop_hi(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn pop_hi(&mut self) -> Option<Vec<u8>> {
         self.hi.pop_front()
     }
 
-    fn push_hi_front(&mut self, pkt: Vec<u8>) {
+    pub(crate) fn push_hi_front(&mut self, pkt: Vec<u8>) {
         self.hi.push_front(pkt);
     }
 
-    fn pop_bulk(&mut self) -> Option<(u64, Vec<u8>)> {
+    pub(crate) fn pop_bulk(&mut self) -> Option<(u64, Vec<u8>)> {
         while let Some(key) = self.active.pop_front() {
             if let Some(q) = self.flows.get_mut(&key) {
                 if let Some(pkt) = q.pop_front() {
@@ -1473,7 +1473,7 @@ impl OutboundFairQueue {
         None
     }
 
-    fn push_bulk_front(&mut self, key: u64, pkt: Vec<u8>) {
+    pub(crate) fn push_bulk_front(&mut self, key: u64, pkt: Vec<u8>) {
         let q = self.flows.entry(key).or_default();
         let was_empty = q.is_empty();
         q.push_front(pkt);
@@ -2301,7 +2301,7 @@ fn drain_datagrams(
     delivered
 }
 
-fn is_emsgsize(err: &std::io::Error) -> bool {
+pub(crate) fn is_emsgsize(err: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
         err.raw_os_error() == Some(libc::EMSGSIZE)

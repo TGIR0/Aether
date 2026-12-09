@@ -66,6 +66,47 @@ const H2_TUNNEL_MTU: usize = 1500;
 
 const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 52;
 
+/// Official WireGuard maximum IPv6-safe Ethernet MTU: 1500 - 40 (IPv6) - 8 (UDP) - 32 (WG) = 1420.
+const WG_MAX_TUNNEL_MTU: usize = 1420;
+
+fn wg_tunnel_mtu() -> usize {
+    let asked = crate::settings::var("AETHER_WG_MTU")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    resolve_wg_mtu(asked)
+}
+
+fn resolve_wg_mtu(asked: Option<usize>) -> usize {
+    match asked {
+        Some(mtu) if mtu > WG_MAX_TUNNEL_MTU => {
+            log::warn!(
+                "[-] AETHER_WG_MTU {mtu} exceeds WireGuard maximum {WG_MAX_TUNNEL_MTU}; using {WG_MAX_TUNNEL_MTU}"
+            );
+            WG_MAX_TUNNEL_MTU
+        }
+        Some(mtu) if mtu < 576 => {
+            log::warn!("[-] AETHER_WG_MTU {mtu} is below IPv4 minimum 576; using 576");
+            576
+        }
+        Some(mtu) => {
+            if mtu < TUNNEL_MTU {
+                log::warn!(
+                    "[-] AETHER_WG_MTU {mtu} is below RFC 8200 IPv6 minimum {TUNNEL_MTU}; IPv6 inside the tunnel may fail"
+                );
+            }
+            mtu
+        }
+        None => TUNNEL_MTU,
+    }
+}
+
+/// Computes the inner WireGuard MTU inside an outer tunnel (60B IPv4+UDP+WG overhead, aligned to
+/// WireGuard's 16-byte block padding) so H2 (1500) or high-MTU WG outer hops can carry full 1280B IPv6.
+pub(crate) fn gool_inner_mtu(outer_mtu: usize) -> usize {
+    let aligned = (outer_mtu.saturating_sub(60) / 16) * 16;
+    aligned.clamp(INNER_MTU, TUNNEL_MTU)
+}
+
 fn masque_tunnel_mtu() -> usize {
     let asked = crate::settings::var("AETHER_MASQUE_MTU")
         .ok()
@@ -361,6 +402,21 @@ mod tests {
         assert_eq!(tunnel_mtu(None, true), H2_TUNNEL_MTU);
         assert_eq!(tunnel_mtu(Some(9000), false), TUNNEL_MTU);
         const { assert!(H3_MAX_TUNNEL_MTU >= TUNNEL_MTU) };
+    }
+
+    #[test]
+    fn wg_mtu_clamps_bounds_and_gool_inner_mtu_scales_with_outer() {
+        assert_eq!(resolve_wg_mtu(None), TUNNEL_MTU);
+        assert_eq!(resolve_wg_mtu(Some(1500)), WG_MAX_TUNNEL_MTU);
+        assert_eq!(resolve_wg_mtu(Some(1420)), 1420);
+        assert_eq!(resolve_wg_mtu(Some(1360)), 1360);
+        assert_eq!(resolve_wg_mtu(Some(400)), 576);
+
+        assert_eq!(gool_inner_mtu(1280), 1216);
+        assert_eq!(gool_inner_mtu(1350), 1280);
+        assert_eq!(gool_inner_mtu(1420), 1280);
+        assert_eq!(gool_inner_mtu(1500), 1280);
+        assert_eq!(gool_inner_mtu(1200), INNER_MTU);
     }
 
     async fn http_answers(address: SocketAddr) -> bool {

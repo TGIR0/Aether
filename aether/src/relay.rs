@@ -96,19 +96,39 @@ pub(crate) async fn spawn_udp_forwarder(
     let up_sock = sock.clone();
     let up_peer = inner_peer.clone();
     let up_task = tokio::spawn(async move {
+        const MAX_RELAY_BATCH: usize = 32;
         let mut buf = vec![0u8; 65536];
-        while let Ok((n, from)) = up_sock.recv_from(&mut buf).await {
-            if *up_peer.read() != Some(from) {
-                let mut known = up_peer.write();
-                if *known != Some(from) {
-                    if let Some(previous) = *known {
-                        log::debug!("inner udp forwarder follows {from} now, was {previous}");
+        let mut batch: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(MAX_RELAY_BATCH);
+        loop {
+            if up_sock.readable().await.is_err() {
+                break;
+            }
+            batch.clear();
+            while batch.len() < MAX_RELAY_BATCH {
+                match up_sock.try_recv_from(&mut buf) {
+                    Ok((n, from)) => batch.push((from, buf[..n].to_vec())),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if crate::egress::is_transient_socket_error(&e) => break,
+                    Err(_) => {
+                        udp_tx.close().await;
+                        return;
                     }
-                    *known = Some(from);
                 }
             }
-            if udp_tx.send_to(remote, buf[..n].to_vec()).await.is_err() {
-                break;
+            for (from, data) in batch.drain(..) {
+                if *up_peer.read() != Some(from) {
+                    let mut known = up_peer.write();
+                    if *known != Some(from) {
+                        if let Some(previous) = *known {
+                            log::debug!("inner udp forwarder follows {from} now, was {previous}");
+                        }
+                        *known = Some(from);
+                    }
+                }
+                if udp_tx.send_to(remote, data).await.is_err() {
+                    udp_tx.close().await;
+                    return;
+                }
             }
         }
         udp_tx.close().await;
@@ -117,10 +137,36 @@ pub(crate) async fn spawn_udp_forwarder(
     let down_sock = sock.clone();
     let down_peer = inner_peer.clone();
     let down_task = tokio::spawn(async move {
-        while let Some((_src, data)) = udp_rx.recv().await {
-            let dst = *down_peer.read();
-            if let Some(dst) = dst {
-                let _ = down_sock.send_to(&data, dst).await;
+        const MAX_TX_RETRIES: u32 = 200;
+        while let Some((_src, first)) = udp_rx.recv().await {
+            let mut pending = vec![first];
+            for _ in 0..31 {
+                match udp_rx.try_recv() {
+                    Ok((_src, data)) => pending.push(data),
+                    Err(_) => break,
+                }
+            }
+            let Some(dst) = *down_peer.read() else {
+                continue;
+            };
+            for data in pending {
+                let mut retries = 0u32;
+                loop {
+                    match down_sock.send_to(&data, dst).await {
+                        Ok(_) => break,
+                        Err(e)
+                            if crate::egress::is_transient_socket_error(&e)
+                                && retries < MAX_TX_RETRIES =>
+                        {
+                            retries += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                        Err(e) => {
+                            log::debug!("inner udp forwarder send_to failed: {e}");
+                            break;
+                        }
+                    }
+                }
             }
         }
     });

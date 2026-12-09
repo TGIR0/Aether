@@ -300,7 +300,9 @@ TLS:
                            chrome-legacy, firefox, safari, semi-go, semi-python, or random
 
 WireGuard:
-  --keepalive <n>          persistent keepalive interval in seconds (default 5)
+  --keepalive <n>          persistent keepalive interval in seconds (default 15)
+  --wg-mtu <n>             WireGuard inner IP MTU (576..=1420, default 1280)
+  --wg-ports <list>        comma-separated WireGuard UDP ports to scan
   --no-profile-retry       don't retry other obfuscation profiles during scan
 
 DNS:
@@ -611,6 +613,8 @@ Environment variables:
   AETHER_DISABLE_EXTENSION_PERMUTATION
                                    --disable-extension-permutation
   AETHER_WG_KEEPALIVE              --keepalive
+  AETHER_WG_MTU                    --wg-mtu
+  AETHER_WG_PORTS                  --wg-ports
   AETHER_WG_NO_PROFILE_RETRY       --no-profile-retry
   AETHER_H2_POOL                   --h2-pool (1..=8, default 1)
   AETHER_TEAM                      --team
@@ -648,7 +652,7 @@ Environment variables:
                                    its tunnel ended twice in a row, each time within
                                    five minutes of starting (default 300)
   AETHER_WG_STALE_SECS             silence on a wireguard tunnel before it counts
-                                   as dead (default 10)
+                                   as dead (default 35)
   AETHER_HEALTH_PROBE_SECS         interval between data-plane blackhole probes;
                                    0 to disable (default 20)
   AETHER_HEALTH_PROBE_FAILS        consecutive missed probes before reconnecting
@@ -891,6 +895,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--fragment-delay" => set("AETHER_MASQUE_H2_FRAGMENT_DELAY", next_value!()),
 
             "--keepalive" => set("AETHER_WG_KEEPALIVE", next_value!()),
+            "--wg-mtu" => set("AETHER_WG_MTU", next_value!()),
+            "--wg-ports" => set("AETHER_WG_PORTS", next_value!()),
             "--no-profile-retry" => set("AETHER_WG_NO_PROFILE_RETRY", "1"),
 
             "--h2-pool" => set("AETHER_H2_POOL", next_value!()),

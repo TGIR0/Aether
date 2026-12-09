@@ -3,13 +3,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use super::{
-    count_tunnel_end, env_value, exit_policy_guard, masque_tunnel_mtu, noize_config, spread_hops,
-    verified_scan_selected, Listeners, TunnelError, INNER_MTU, TUNNEL_MTU,
+    count_tunnel_end, env_value, exit_policy_guard, gool_inner_mtu, masque_tunnel_mtu,
+    noize_config, spread_hops, verified_scan_selected, wg_tunnel_mtu, Listeners, TunnelError,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::{parse_endpoint, wiw_endpoints_with_fallback, WG_EXAMPLE_PORT};
 use crate::modes::masque::{establish_masque, masque_startup_timeout, Hop};
-use crate::modes::wireguard::{establish_wg, select_wg_peers, wg_reconnect_delay};
+use crate::modes::wireguard::{
+    establish_wg, select_wg_peers, wg_keepalive_secs, wg_reconnect_delay,
+};
 use crate::prompt::{select_ip_version, select_scan_mode_str, WIW_MANUAL_TIP};
 use crate::provision::provision_gool;
 use crate::relay::{join_outcome, spawn_udp_forwarder, TaskGuard};
@@ -173,9 +175,13 @@ async fn run_warp_in_warp(
 
     let mut tasks = TaskGuard::new();
 
+    let outer_mtu = wg_tunnel_mtu();
+    let inner_mtu = gool_inner_mtu(outer_mtu);
+    let keepalive = wg_keepalive_secs();
+
     log::info!("[*] establishing outer WARP tunnel to {peer}...");
     let (outer_stack, mut outer_exit, _) =
-        establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer", None).await?;
+        establish_wg(&primary, peer, outer_mtu, true, keepalive, "outer", None).await?;
     tasks.push(outer_exit.abort_handle());
 
     let (forwarder, _forwarder_guard) = spawn_udp_forwarder(&outer_stack, inner_peer).await?;
@@ -185,9 +191,9 @@ async fn run_warp_in_warp(
     let (inner_stack, mut inner_exit, _tun_guard) = establish_wg(
         &secondary,
         forwarder,
-        INNER_MTU,
+        inner_mtu,
         false,
-        20,
+        keepalive,
         "inner",
         listeners.tun(),
     )
@@ -298,6 +304,10 @@ pub(crate) async fn run_gool_tunnel(
     let h2 = masque_h2::enabled();
     let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
 
+    let outer_mtu = masque_tunnel_mtu();
+    let inner_mtu = gool_inner_mtu(outer_mtu);
+    let inner_keepalive = wg_keepalive_secs();
+
     let mut outer = establish_masque(
         identity,
         Hop {
@@ -305,7 +315,7 @@ pub(crate) async fn run_gool_tunnel(
             ech,
             noize: noize_config(),
             h2,
-            mtu: masque_tunnel_mtu(),
+            mtu: outer_mtu,
             datagram: quic::MAX_DATAGRAM_SIZE,
             version_bait: true,
             fragment: true,
@@ -321,16 +331,20 @@ pub(crate) async fn run_gool_tunnel(
 
     let mut established = None;
     let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
-    'peers: for inner_peer in candidates {
-        let (forwarder, forwarder_guard) = spawn_udp_forwarder(&outer.stack, inner_peer).await?;
-        log::info!("[*] wireguard to {inner_peer} rides inside the masque tunnel via {forwarder}");
-        for attempt in 1..=GOOL_INNER_ATTEMPTS {
+    // Try each candidate once per round before retrying so an unresponsive assigned_endpoint fails over in one timeout.
+    'rounds: for attempt in 1..=GOOL_INNER_ATTEMPTS {
+        for &inner_peer in &candidates {
+            let (forwarder, forwarder_guard) =
+                spawn_udp_forwarder(&outer.stack, inner_peer).await?;
+            log::info!(
+                "[*] wireguard to {inner_peer} rides inside the masque tunnel via {forwarder} (mtu {inner_mtu})"
+            );
             match establish_wg(
                 &inner_identity,
                 forwarder,
-                INNER_MTU,
+                inner_mtu,
                 false,
-                25,
+                inner_keepalive,
                 "inner",
                 listeners.tun(),
             )
@@ -338,7 +352,7 @@ pub(crate) async fn run_gool_tunnel(
             {
                 Ok(hop) => {
                     established = Some((inner_peer, hop, forwarder_guard));
-                    break 'peers;
+                    break 'rounds;
                 }
                 Err(e) => {
                     log::warn!("[-] inner wireguard {inner_peer} attempt {attempt} failed: {e}");
