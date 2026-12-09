@@ -1306,9 +1306,10 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
     use tokio::io::unix::AsyncFd;
 
     let fd = open_linux_tun(&cfg.name)?;
-    // tokio 1.54 deprecates AsyncFd::new in favor of register; keep compatible with tokio 1.52.
-    #[allow(deprecated)]
-    let async_fd = Arc::new(AsyncFd::new(fd).map_err(AetherError::Io)?);
+    // SAFETY: `fd` is an `OwnedFd` exclusively owned by `AsyncFd` and never closed externally.
+    let async_fd = Arc::new(
+        unsafe { AsyncFd::register(fd) }.map_err(|e| AetherError::Io(e.into()))?,
+    );
     let (from_os_tx, from_os) = mpsc::channel(TUN_CHANNEL_CAPACITY);
     let (to_os, mut to_os_rx) = mpsc::channel::<Vec<u8>>(TUN_CHANNEL_CAPACITY);
 
@@ -1614,9 +1615,10 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
     }
     let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
 
-    // tokio 1.54 deprecates AsyncFd::new in favor of register; keep compatible with tokio 1.52.
-    #[allow(deprecated)]
-    let async_fd = Arc::new(AsyncFd::new(fd).map_err(AetherError::Io)?);
+    // SAFETY: `fd` is an `OwnedFd` exclusively owned by `AsyncFd` and never closed externally.
+    let async_fd = Arc::new(
+        unsafe { AsyncFd::register(fd) }.map_err(|e| AetherError::Io(e.into()))?,
+    );
     let (from_os_tx, from_os) = mpsc::channel(TUN_CHANNEL_CAPACITY);
     let (to_os, mut to_os_rx) = mpsc::channel::<Vec<u8>>(TUN_CHANNEL_CAPACITY);
 
