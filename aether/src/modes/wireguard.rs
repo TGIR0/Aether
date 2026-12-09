@@ -118,12 +118,12 @@ fn wg_ports() -> Vec<u16> {
 }
 
 fn wg_profile_candidates() -> Vec<(String, aethernoize::AetherNoizeConfig)> {
-    let primary = crate::settings::var("AETHER_NOIZE").unwrap_or_else(|_| "balanced".to_string());
+    let primary = crate::settings::var("AETHER_NOIZE").unwrap_or_else(|_| "firewall".to_string());
     log::info!("[+] aethernoize primary profile: {primary}");
 
     let mut names = vec![primary.clone()];
     if crate::settings::var("AETHER_WG_NO_PROFILE_RETRY").is_err() {
-        for fallback in ["balanced", "firewall", "gfw", "aggressive", "light", "off"] {
+        for fallback in ["firewall", "balanced", "gfw", "aggressive", "light", "off"] {
             if !names.iter().any(|n| n.eq_ignore_ascii_case(fallback)) {
                 names.push(fallback.to_string());
             }
@@ -753,7 +753,7 @@ mod tests {
         assert!(names.iter().any(|n| n == "gfw"));
         assert_eq!(
             names,
-            vec!["balanced", "firewall", "gfw", "aggressive", "light", "off"]
+            vec!["firewall", "balanced", "gfw", "aggressive", "light", "off"]
         );
     }
 }

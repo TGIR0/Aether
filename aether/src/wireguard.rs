@@ -1,6 +1,6 @@
 use parking_lot::Mutex as StdMutex;
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ pub enum WireGuardError {
     #[error("wireguard timer failed: {0}")]
     Timer(String),
 }
-use rand::{Rng, RngExt};
+use rand::RngExt;
 
 pub const DEFAULT_WG_KEEPALIVE_SECS: u16 = 15;
 const TIMER_TICK: Duration = Duration::from_millis(250);
@@ -89,166 +89,16 @@ pub struct WgConfig {
     pub aethernoize: Arc<AetherNoizeConfig>,
 }
 
-/// Optional AmneziaWG header remapping and handshake junk padding.
-/// Configured via `AETHER_AWG_H1..H4` (distinct 32-bit message types) and `AETHER_AWG_S1..S2` (padding bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AwgFraming {
-    pub h1: u32,
-    pub h2: u32,
-    pub h3: u32,
-    pub h4: u32,
-    pub s1: usize,
-    pub s2: usize,
+fn encode_wire_into(pkt: &[u8], client_id: &[u8; 3], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(pkt);
+    inject_client_id(out, client_id);
 }
 
-impl AwgFraming {
-    fn from_raw(
-        h1: Option<u32>,
-        h2: Option<u32>,
-        h3: Option<u32>,
-        h4: Option<u32>,
-        s1: usize,
-        s2: usize,
-    ) -> Option<Self> {
-        let s1 = s1.min(1132);
-        let s2 = s2.min(1132);
-        if h1.is_none() && h2.is_none() && h3.is_none() && h4.is_none() && s1 == 0 && s2 == 0 {
-            return None;
-        }
-        let h1 = h1.unwrap_or(1);
-        let h2 = h2.unwrap_or(2);
-        let h3 = h3.unwrap_or(3);
-        let h4 = h4.unwrap_or(4);
-        if h1 == h2 || h1 == h3 || h1 == h4 || h2 == h3 || h2 == h4 || h3 == h4 {
-            log::warn!(
-                "[wg] ignoring AWG framing: H1..H4 must be distinct (got {h1}, {h2}, {h3}, {h4})"
-            );
-            return None;
-        }
-        Some(Self {
-            h1,
-            h2,
-            h3,
-            h4,
-            s1,
-            s2,
-        })
-    }
-
-    pub fn from_env() -> Option<Self> {
-        let parse_u32 = |k: &str| {
-            crate::settings::var(k)
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-        };
-        let parse_usize = |k: &str| {
-            crate::settings::var(k)
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0)
-        };
-        Self::from_raw(
-            parse_u32("AETHER_AWG_H1"),
-            parse_u32("AETHER_AWG_H2"),
-            parse_u32("AETHER_AWG_H3"),
-            parse_u32("AETHER_AWG_H4"),
-            parse_usize("AETHER_AWG_S1"),
-            parse_usize("AETHER_AWG_S2"),
-        )
-    }
-
-    pub fn encode_outbound_into(&self, pkt: &[u8], out: &mut Vec<u8>) {
-        out.clear();
-        if pkt.len() < 4 {
-            out.extend_from_slice(pkt);
-            return;
-        }
-        let msg_type = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
-        let (mapped, pad) = match msg_type {
-            1 => (self.h1, self.s1),
-            2 => (self.h2, self.s2),
-            3 => (self.h3, 0),
-            4 => (self.h4, 0),
-            other => (other, 0),
-        };
-        out.resize(pad + pkt.len(), 0);
-        if pad > 0 {
-            rand::rng().fill_bytes(&mut out[..pad]);
-        }
-        out[pad..].copy_from_slice(pkt);
-        out[pad..pad + 4].copy_from_slice(&mapped.to_le_bytes());
-    }
-
-    pub fn encode_outbound(&self, pkt: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(pkt.len() + self.s1.max(self.s2));
-        self.encode_outbound_into(pkt, &mut out);
-        out
-    }
-
-    pub fn decode_inbound<'a>(&self, pkt: &'a mut [u8]) -> Option<&'a [u8]> {
-        let matches = |pad: usize, expected_h: u32, exact: Option<usize>, min: usize| -> bool {
-            let Some(payload_len) = pkt.len().checked_sub(pad) else {
-                return false;
-            };
-            let size_ok = match exact {
-                Some(n) => payload_len == n,
-                None => payload_len >= min,
-            };
-            size_ok && pkt[pad..pad + 4] == expected_h.to_le_bytes()
-        };
-        let (pad, wg_type) = if matches(self.s1, self.h1, Some(148), 148) {
-            (self.s1, 1u32)
-        } else if matches(self.s2, self.h2, Some(92), 92) {
-            (self.s2, 2u32)
-        } else if matches(0, self.h3, Some(64), 64) {
-            (0, 3u32)
-        } else if matches(0, self.h4, None, 32) {
-            (0, 4u32)
-        } else {
-            return None;
-        };
-        let out = &mut pkt[pad..];
-        out[..4].copy_from_slice(&wg_type.to_le_bytes());
-        Some(out)
-    }
-}
-
-fn encode_wire_into(pkt: &[u8], client_id: &[u8; 3], awg: Option<AwgFraming>, out: &mut Vec<u8>) {
-    if let Some(f) = awg {
-        f.encode_outbound_into(pkt, out);
-    } else {
-        out.clear();
-        out.extend_from_slice(pkt);
-        inject_client_id(out, client_id);
-    }
-}
-
-fn encode_wire(pkt: &[u8], client_id: &[u8; 3], awg: Option<AwgFraming>) -> Vec<u8> {
+fn encode_wire(pkt: &[u8], client_id: &[u8; 3]) -> Vec<u8> {
     let mut out = Vec::with_capacity(pkt.len());
-    encode_wire_into(pkt, client_id, awg, &mut out);
+    encode_wire_into(pkt, client_id, &mut out);
     out
-}
-
-fn is_warp_cloudflare_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            (a == 162 && b == 159 && matches!(c, 192..=195))
-                || (a == 188 && b == 114 && matches!(c, 96..=99))
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            s[0] == 0x2606 && s[1] == 0x4700 && matches!(s[2], 0x00d0 | 0x00d1 | 0x0100)
-        }
-    }
-}
-
-fn warn_if_awg_against_warp(peer: SocketAddr, awg: Option<AwgFraming>) {
-    if awg.is_some() && is_warp_cloudflare_ip(peer.ip()) {
-        log::warn!(
-            "[wg] AETHER_AWG_* framing is enabled against Cloudflare WARP peer {peer}; standard WARP rejects custom AWG headers (use AWG only with custom AmneziaWG peers)"
-        );
-    }
 }
 
 /// Official BoringTun contract: after `decapsulate` returns `WriteToNetwork`, repeat with an empty
@@ -256,14 +106,13 @@ fn warn_if_awg_against_warp(peer: SocketAddr, awg: Option<AwgFraming>) {
 fn drain_queued_network_packets(
     tunn: &mut Tunn,
     client_id: &[u8; 3],
-    awg: Option<AwgFraming>,
     tmp: &mut [u8],
     net_out: &mut Vec<Vec<u8>>,
 ) {
     for _ in 0..MAX_DRAIN_PACKETS {
         match tunn.decapsulate(None, &[], tmp) {
             TunnResult::WriteToNetwork(pkt) => {
-                net_out.push(encode_wire(pkt, client_id, awg));
+                net_out.push(encode_wire(pkt, client_id));
             }
             TunnResult::Done => break,
             TunnResult::Err(e) => {
@@ -306,13 +155,9 @@ fn is_data_type(raw_wg_type: u8) -> bool {
     raw_wg_type == WG_MSG_TYPE_DATA
 }
 
-fn decode_wire(buf: &mut [u8], awg: Option<AwgFraming>) -> Option<&[u8]> {
-    if let Some(f) = awg {
-        f.decode_inbound(buf)
-    } else {
-        strip_client_id(buf);
-        Some(buf)
-    }
+fn decode_wire(buf: &mut [u8]) -> &[u8] {
+    strip_client_id(buf);
+    buf
 }
 
 pub struct WgTunnel {
@@ -401,8 +246,6 @@ impl WgTunnel {
         let client_id_h = self.client_id;
         let peer = self.peer;
         let local_ipv4 = self.local_ipv4;
-        let awg = AwgFraming::from_env();
-        warn_if_awg_against_warp(peer, awg);
 
         let last_inner_rx: Arc<StdMutex<Instant>> = Arc::new(StdMutex::new(Instant::now()));
         let last_inner_rx_r = last_inner_rx.clone();
@@ -552,16 +395,14 @@ impl WgTunnel {
                 {
                     let mut tunn = tunn_r.lock();
                     for (_, mut datagram) in rx_batch.drain(..) {
-                        let Some(wire) = decode_wire(&mut datagram, awg) else {
-                            continue;
-                        };
+                        let wire = decode_wire(&mut datagram);
                         match tunn.decapsulate(Some(peer.ip()), wire, &mut tmp) {
                             TunnResult::Done => {}
                             TunnResult::Err(e) => {
                                 log::trace!("[wg] decapsulate error: {e:?}");
                             }
                             TunnResult::WriteToNetwork(pkt) => {
-                                net_out.push(encode_wire(pkt, &client_id, awg));
+                                net_out.push(encode_wire(pkt, &client_id));
                                 need_drain = true;
                             }
                             TunnResult::WriteToTunnelV4(pkt, _)
@@ -575,7 +416,6 @@ impl WgTunnel {
                         drain_queued_network_packets(
                             &mut tunn,
                             &client_id,
-                            awg,
                             &mut tmp,
                             &mut net_out,
                         );
@@ -659,7 +499,7 @@ impl WgTunnel {
                         match tunn.encapsulate(&ip_packet, &mut out_buf) {
                             TunnResult::WriteToNetwork(pkt) => {
                                 let raw_ty = pkt.first().copied().unwrap_or(0);
-                                encode_wire_into(pkt, &client_id, awg, &mut wire_scratch);
+                                encode_wire_into(pkt, &client_id, &mut wire_scratch);
                                 let start = tx_arena.len();
                                 tx_arena.extend_from_slice(&wire_scratch);
                                 tx_spans.push((raw_ty, start, wire_scratch.len()));
@@ -802,7 +642,7 @@ impl WgTunnel {
                     match tunn.update_timers(&mut tmp) {
                         TunnResult::WriteToNetwork(pkt) => {
                             let raw_ty = pkt.first().copied().unwrap_or(0);
-                            TimerAction::Send(raw_ty, encode_wire(pkt, &client_id, awg))
+                            TimerAction::Send(raw_ty, encode_wire(pkt, &client_id))
                         }
                         TunnResult::Err(BoringTunError::ConnectionExpired) => TimerAction::Expired,
                         TunnResult::Err(e) => {
@@ -892,7 +732,7 @@ impl WgTunnel {
                     let mut tunn = tunn_h.lock();
                     match tunn.encapsulate(&probe, &mut out_buf) {
                         TunnResult::WriteToNetwork(pkt) => {
-                            Ok(Some(encode_wire(pkt, &client_id_h, awg)))
+                            Ok(Some(encode_wire(pkt, &client_id_h)))
                         }
                         TunnResult::Err(e) => Err(AetherError::from(
                             WireGuardError::Encapsulation(format!("{e:?}")),
@@ -1056,13 +896,12 @@ async fn send_dataplane_probe(
     sock: &UdpSocket,
     tunn: &mut Tunn,
     client_id: &[u8; 3],
-    awg: Option<AwgFraming>,
     probe: &[u8],
     out_buf: &mut [u8],
 ) -> Result<()> {
     match tunn.encapsulate(probe, out_buf) {
         TunnResult::WriteToNetwork(pkt) => {
-            let v = encode_wire(pkt, client_id, awg);
+            let v = encode_wire(pkt, client_id);
             send_udp_reliable(sock, &v, None).await?;
         }
         TunnResult::Err(e) => {
@@ -1081,7 +920,6 @@ async fn verify_dataplane(
     sock: &UdpSocket,
     tunn: &mut Tunn,
     probe_cfg: &Probe<'_>,
-    awg: Option<AwgFraming>,
     start: Instant,
     deadline: Instant,
 ) -> Result<Duration> {
@@ -1095,7 +933,7 @@ async fn verify_dataplane(
     let mut net_out = Vec::new();
 
     let mut successes: u32 = 0;
-    send_dataplane_probe(sock, tunn, client_id, awg, &probe, &mut out_buf).await?;
+    send_dataplane_probe(sock, tunn, client_id, &probe, &mut out_buf).await?;
     let mut resend_at = Instant::now() + Duration::from_millis(700);
 
     loop {
@@ -1109,7 +947,7 @@ async fn verify_dataplane(
             return Err(AetherError::from(WireGuardError::DataPlaneTimeout));
         }
         if now >= resend_at {
-            let _ = send_dataplane_probe(sock, tunn, client_id, awg, &probe, &mut out_buf).await;
+            let _ = send_dataplane_probe(sock, tunn, client_id, &probe, &mut out_buf).await;
             resend_at = now + Duration::from_millis(700);
         }
         let wait = deadline
@@ -1119,9 +957,7 @@ async fn verify_dataplane(
         tokio::select! {
             r = sock.recv(&mut recv_buf) => {
                 let n = r?;
-                let Some(wire) = decode_wire(&mut recv_buf[..n], awg) else {
-                    continue;
-                };
+                let wire = decode_wire(&mut recv_buf[..n]);
                 match tunn.decapsulate(Some(peer_ip), wire, &mut tmp_buf) {
                     TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
                         successes += 1;
@@ -1136,13 +972,13 @@ async fn verify_dataplane(
                         }
                         // Chain a fresh second probe immediately instead of sleeping 600ms.
                         probe = build_dataplane_probe(local_ipv4);
-                        let _ = send_dataplane_probe(sock, tunn, client_id, awg, &probe, &mut out_buf).await;
+                        let _ = send_dataplane_probe(sock, tunn, client_id, &probe, &mut out_buf).await;
                         resend_at = Instant::now() + Duration::from_millis(700);
                     }
                     TunnResult::WriteToNetwork(pkt) => {
                         net_out.clear();
-                        net_out.push(encode_wire(pkt, client_id, awg));
-                        drain_queued_network_packets(tunn, client_id, awg, &mut tmp_buf, &mut net_out);
+                        net_out.push(encode_wire(pkt, client_id));
+                        drain_queued_network_packets(tunn, client_id, &mut tmp_buf, &mut net_out);
                         for v in net_out.drain(..) {
                             let _ = send_udp_reliable(sock, &v, None).await;
                         }
@@ -1189,8 +1025,6 @@ pub async fn verify_endpoint_keep_session(
         keepalive,
     } = *probe;
     let data_check = data_check_enabled();
-    let awg = AwgFraming::from_env();
-    warn_if_awg_against_warp(peer, awg);
     log::trace!(
         "[wg] verify {} obf={} data_check={}",
         peer,
@@ -1225,7 +1059,7 @@ pub async fn verify_endpoint_keep_session(
     let mut net_out = Vec::new();
 
     let init_packet = match tunn.encapsulate(&[], &mut out_buf) {
-        TunnResult::WriteToNetwork(pkt) => encode_wire(pkt, &client_id, awg),
+        TunnResult::WriteToNetwork(pkt) => encode_wire(pkt, &client_id),
         other => {
             log::warn!("[wg] unexpected encap result: {:?}", other);
             return Err(AetherError::from(WireGuardError::HandshakeInit));
@@ -1257,16 +1091,14 @@ pub async fn verify_endpoint_keep_session(
                     continue;
                 }
                 log::trace!("[wg] recv {} bytes (attempt {})", n, attempts);
-                let Some(wire) = decode_wire(&mut recv_buf[..n], awg) else {
-                    continue;
-                };
+                let wire = decode_wire(&mut recv_buf[..n]);
 
                 match tunn.decapsulate(Some(peer.ip()), wire, &mut tmp_buf) {
                     TunnResult::Done => {
                         let elapsed = start.elapsed();
                         log::trace!("[wg] handshake done in {:?}", elapsed);
                         if data_check {
-                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, probe, awg, start, deadline).await?;
+                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, probe, start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
                                 tunn: Arc::new(StdMutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
@@ -1285,8 +1117,8 @@ pub async fn verify_endpoint_keep_session(
                     }
                     TunnResult::WriteToNetwork(pkt) => {
                         net_out.clear();
-                        net_out.push(encode_wire(pkt, &client_id, awg));
-                        drain_queued_network_packets(&mut tunn, &client_id, awg, &mut tmp_buf, &mut net_out);
+                        net_out.push(encode_wire(pkt, &client_id));
+                        drain_queued_network_packets(&mut tunn, &client_id, &mut tmp_buf, &mut net_out);
                         for pkt_vec in net_out.drain(..) {
                             log::trace!("[wg] sending response {} bytes", pkt_vec.len());
                             send_udp_reliable(&sock, &pkt_vec, None).await?;
@@ -1294,7 +1126,7 @@ pub async fn verify_endpoint_keep_session(
                         let elapsed = start.elapsed();
                         log::trace!("[wg] handshake success in {:?}", elapsed);
                         if data_check {
-                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, probe, awg, start, deadline).await?;
+                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, probe, start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
                                 tunn: Arc::new(StdMutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
@@ -1336,7 +1168,7 @@ pub async fn verify_endpoint_keep_session(
 
                 match tunn.update_timers(&mut out_buf) {
                     TunnResult::WriteToNetwork(pkt) => {
-                        let pkt_vec = encode_wire(pkt, &client_id, awg);
+                        let pkt_vec = encode_wire(pkt, &client_id);
                         log::trace!("[wg] timer generated {} byte handshake packet", pkt_vec.len());
                         send_udp_reliable(&sock, &pkt_vec, None).await?;
                     }
@@ -1562,92 +1394,6 @@ mod tests {
     }
 
     #[test]
-    fn awg_framing_round_trips_in_place_and_validates_lengths() {
-        let awg = AwgFraming {
-            h1: 0x1111_2222,
-            h2: 0x3333_4444,
-            h3: 0x5555_6666,
-            h4: 0x7777_8888,
-            s1: 24,
-            s2: 16,
-        };
-
-        let mut init = vec![0u8; 148];
-        init[0] = 1;
-        init[10] = 0xab;
-        let mut enc_init = awg.encode_outbound(&init);
-        assert_eq!(enc_init.len(), 148 + 24);
-        let base_ptr = enc_init.as_ptr();
-        let dec_init = awg.decode_inbound(&mut enc_init).expect("valid init");
-        assert_eq!(dec_init, init.as_slice());
-        assert_eq!(dec_init.as_ptr(), base_ptr.wrapping_add(24));
-
-        let mut resp = vec![0u8; 92];
-        resp[0] = 2;
-        resp[12] = 0xef;
-        let mut enc_resp = awg.encode_outbound(&resp);
-        assert_eq!(enc_resp.len(), 92 + 16);
-        assert_eq!(awg.decode_inbound(&mut enc_resp), Some(resp.as_slice()));
-
-        let mut cookie = vec![0u8; 64];
-        cookie[0] = 3;
-        cookie[8] = 0x42;
-        let mut enc_cookie = awg.encode_outbound(&cookie);
-        assert_eq!(enc_cookie.len(), 64);
-        assert_eq!(awg.decode_inbound(&mut enc_cookie), Some(cookie.as_slice()));
-
-        let mut data = vec![0u8; 32];
-        data[0] = 4;
-        data[20] = 0xcd;
-        let mut enc_data = awg.encode_outbound(&data);
-        assert_eq!(enc_data.len(), 32);
-        assert_eq!(awg.decode_inbound(&mut enc_data), Some(data.as_slice()));
-
-        let mut short_init = vec![0u8; 147 + 24];
-        short_init[24..28].copy_from_slice(&awg.h1.to_le_bytes());
-        assert_eq!(awg.decode_inbound(&mut short_init), None);
-
-        let mut long_resp = vec![0u8; 93 + 16];
-        long_resp[16..20].copy_from_slice(&awg.h2.to_le_bytes());
-        assert_eq!(awg.decode_inbound(&mut long_resp), None);
-
-        let mut wrong_cookie = vec![0u8; 63];
-        wrong_cookie[..4].copy_from_slice(&awg.h3.to_le_bytes());
-        assert_eq!(awg.decode_inbound(&mut wrong_cookie), None);
-
-        let mut short_data = vec![0u8; 31];
-        short_data[..4].copy_from_slice(&awg.h4.to_le_bytes());
-        assert_eq!(awg.decode_inbound(&mut short_data), None);
-
-        let mut tiny = vec![0u8; 3];
-        assert_eq!(awg.decode_inbound(&mut tiny), None);
-    }
-
-    #[test]
-    fn awg_framing_validates_distinct_headers_and_clamps_padding() {
-        assert_eq!(AwgFraming::from_raw(None, None, None, None, 0, 0), None);
-        assert_eq!(
-            AwgFraming::from_raw(Some(100), Some(200), None, None, 20, 2000),
-            Some(AwgFraming {
-                h1: 100,
-                h2: 200,
-                h3: 3,
-                h4: 4,
-                s1: 20,
-                s2: 1132,
-            })
-        );
-        assert_eq!(
-            AwgFraming::from_raw(Some(100), Some(100), None, None, 0, 0),
-            None
-        );
-        assert_eq!(
-            AwgFraming::from_raw(Some(3), Some(200), None, None, 0, 0),
-            None
-        );
-    }
-
-    #[test]
     fn health_probe_skip_keeps_budget_for_two_probes_before_stale() {
         let stale = Duration::from_secs(DEFAULT_WG_STALE_SECS);
         let pause = WG_HEALTHCHECK_INTERVAL + WG_HEALTHCHECK_JITTER;
@@ -1699,18 +1445,18 @@ mod tests {
         ));
 
         // Responder processes Handshake Initiation -> returns Handshake Response.
-        let hs_resp = match responder.decapsulate(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &hs_init, &mut tmp) {
+        let hs_resp = match responder.decapsulate(Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)), &hs_init, &mut tmp) {
             TunnResult::WriteToNetwork(p) => p.to_vec(),
             other => panic!("expected handshake response, got {other:?}"),
         };
 
         // Initiator processes Handshake Response -> emits keepalive, then drain flushes pkt1 & pkt2.
         let mut net_out = Vec::new();
-        match initiator.decapsulate(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &hs_resp, &mut tmp) {
+        match initiator.decapsulate(Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)), &hs_resp, &mut tmp) {
             TunnResult::WriteToNetwork(p) => {
                 assert!(is_data_type(p[0]));
-                net_out.push(encode_wire(p, &cid, None));
-                drain_queued_network_packets(&mut initiator, &cid, None, &mut tmp, &mut net_out);
+                net_out.push(encode_wire(p, &cid));
+                drain_queued_network_packets(&mut initiator, &cid, &mut tmp, &mut net_out);
             }
             other => panic!("expected keepalive WriteToNetwork, got {other:?}"),
         }
@@ -1720,9 +1466,9 @@ mod tests {
 
         let mut decrypted = Vec::new();
         for mut frame in net_out {
-            let wire = decode_wire(&mut frame, None).unwrap();
+            let wire = decode_wire(&mut frame);
             if let TunnResult::WriteToTunnelV4(ip, _) =
-                responder.decapsulate(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), wire, &mut tmp)
+                responder.decapsulate(Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)), wire, &mut tmp)
             {
                 decrypted.push(ip.to_vec());
             }
@@ -1731,40 +1477,11 @@ mod tests {
     }
 
     #[test]
-    fn packet_type_helpers_and_warp_ip_guard_classify_correctly() {
+    fn packet_type_helpers_classify_handshake_and_data() {
         assert!(is_handshake_init_type(1));
         assert!(!is_handshake_init_type(4));
         assert!(is_data_type(4));
         assert!(!is_data_type(0));
-
-        assert!(is_warp_cloudflare_ip("162.159.192.1".parse().unwrap()));
-        assert!(is_warp_cloudflare_ip("188.114.96.1".parse().unwrap()));
-        assert!(is_warp_cloudflare_ip("2606:4700:d0::1".parse().unwrap()));
-        assert!(!is_warp_cloudflare_ip("198.51.100.10".parse().unwrap()));
-    }
-
-    #[test]
-    fn awg_encode_outbound_into_reuses_scratch_without_trailing_bytes() {
-        let awg = AwgFraming {
-            h1: 0x1010_2020,
-            h2: 0x3030_4040,
-            h3: 0x5050_6060,
-            h4: 0x7070_8080,
-            s1: 16,
-            s2: 8,
-        };
-        let mut scratch = Vec::new();
-        let mut init = vec![0u8; 148];
-        init[0] = 1;
-        awg.encode_outbound_into(&init, &mut scratch);
-        assert_eq!(scratch.len(), 148 + 16);
-
-        let mut data = vec![0u8; 32];
-        data[0] = 4;
-        data[5] = 0x5a;
-        awg.encode_outbound_into(&data, &mut scratch);
-        assert_eq!(scratch.len(), 32);
-        assert_eq!(awg.decode_inbound(&mut scratch), Some(data.as_slice()));
     }
 
     #[tokio::test]
