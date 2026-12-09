@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boring::pkey::PKey;
@@ -9,6 +11,7 @@ use boring::ssl::{SslConnector, SslMethod};
 use boring::x509::X509;
 use bytes::{Bytes, BytesMut};
 use http::Method;
+use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -17,7 +20,7 @@ use crate::consts;
 use crate::error::{AetherError, Result};
 use crate::fragment::{FragmentConfig, FragmentMode, TcpFragmentStream};
 use crate::masque::{self, Capsule, CapsuleParser};
-use crate::quic::{AssignedAddr, Control, Internals};
+use crate::quic::{AssignedAddr, Control, Internals, OutboundFairQueue};
 use crate::tls::{self, ALPN_H2_HTTP1};
 
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +33,7 @@ pub enum H2Error {
 /// minimum of 16 KiB, so a fast stream pays four times the frame headers and
 /// four times the wakeups it needs to.
 const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+const H2_HEADER_TABLE_SIZE: u32 = 65_536;
 const H2_MAX_HEADER_LIST_SIZE: u32 = 256 * 1024;
 
 /// How much a single write to the edge may carry. Every capsule sent on its own
@@ -40,6 +44,43 @@ const H2_SEND_BATCH_BYTES: usize = 32 * 1024;
 const H2_WRITE_BUF_BYTES: usize = 64 * 1024;
 const H2_PROBE_WRITE_BUF_BYTES: usize = 16 * 1024;
 const H2_PROBE_WINDOW_BYTES: u32 = 64 * 1024;
+
+/// Per-stage TCP dial and TLS handshake bounds so a DPI silent drop advances
+/// to the next fragmentation stage instead of waiting for OS SYN/TLS timeouts.
+const H2_STAGE_DIAL_TIMEOUT: Duration = Duration::from_secs(4);
+const H2_STAGE_TLS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fast PING timeout used when `Control::Migrate` notifies H2 of a network change.
+const H2_MIGRATE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const H2_XRAY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Remembers the last TLS fragmentation fallback stage that bypassed on-path DPI
+/// so subsequent connections, pool slots, and reconnects skip repeated stage-0 RSTs.
+static LEARNED_FRAGMENT_STAGE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_learned_fragment_stage() {
+    LEARNED_FRAGMENT_STAGE.store(0, Ordering::Relaxed);
+}
+
+#[derive(Default)]
+struct H2Stats {
+    tx_bytes: AtomicU64,
+    rx_bytes: AtomicU64,
+    sfq_hi: AtomicU64,
+    sfq_bulk: AtomicU64,
+}
+
+fn jittered_keepalive(base: Duration) -> Duration {
+    let base_ms = base.as_millis() as u64;
+    if base_ms < 100 {
+        return base;
+    }
+    let delta = (base_ms / 5).max(1);
+    let lo = base_ms.saturating_sub(delta).max(1);
+    let hi = base_ms.saturating_add(delta);
+    Duration::from_millis(rand::rng().random_range(lo..=hi))
+}
 
 /// How long the tunnel waits, on a clean shutdown, for the send task to put the
 /// closing frame on the wire.
@@ -72,7 +113,9 @@ impl Drop for AbortOnDrop {
 fn h2_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder
+        .header_table_size(H2_HEADER_TABLE_SIZE)
         .enable_push(false)
+        .max_concurrent_streams(0)
         .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
         .max_send_buffer_size(crate::sysprofile::h2_max_send_buffer_bytes())
         .initial_window_size(crate::sysprofile::h2_stream_window_bytes())
@@ -84,7 +127,9 @@ fn h2_builder() -> h2::client::Builder {
 fn h2_probe_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder
+        .header_table_size(H2_HEADER_TABLE_SIZE)
         .enable_push(false)
+        .max_concurrent_streams(0)
         .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
         .initial_window_size(H2_PROBE_WINDOW_BYTES)
         .initial_connection_window_size(H2_PROBE_WINDOW_BYTES);
@@ -256,6 +301,29 @@ pub async fn dial(peer: std::net::SocketAddr) -> Result<TcpStream> {
     }
 }
 
+fn stage_fragment_config(stage: u8, ech: bool, base: FragmentConfig) -> FragmentConfig {
+    match stage {
+        0 if ech && !base.enabled => FragmentConfig::tcp_header_only(1),
+        0 => base,
+        1 if ech => FragmentConfig::tls_record_byte1(),
+        1 => FragmentConfig::tcp_header_sni(),
+        2 => FragmentConfig::tcp_header_only(2),
+        _ => FragmentConfig::tcp_oob_byte1(),
+    }
+}
+
+fn stage_plan(start: u8, max_stage: u8) -> Vec<u8> {
+    let start = start.min(max_stage);
+    let mut stages = Vec::with_capacity((max_stage + 1) as usize);
+    stages.push(start);
+    for s in 0..=max_stage {
+        if s != start {
+            stages.push(s);
+        }
+    }
+    stages
+}
+
 /// Opens the TLS connection the HTTP/2 carrier runs on: dials the peer and shakes
 /// hands, offering the ECHConfigList of `cfg` when it has one. A server that turns that
 /// config down hands back the one it holds now; the handshake is made once more with
@@ -266,10 +334,20 @@ async fn connect_tls(
 ) -> Result<tokio_boring::SslStream<TcpFragmentStream>> {
     let mut ech = cfg.ech_config_list.clone();
     let mut retried_ech = false;
-    let mut fallback_stage: u8 = 0;
     let is_local = cfg.peer.ip().is_loopback();
     let allow_oob = crate::upstream::configured().is_none() && !is_local;
+    let use_sticky = !is_local && ech.is_none() && !fragment.enabled;
+    let max_stage: u8 = if allow_oob && ech.is_none() { 3 } else { 2 };
+    let initial_stage = if use_sticky {
+        LEARNED_FRAGMENT_STAGE.load(Ordering::Relaxed).min(max_stage)
+    } else {
+        0
+    };
+    let stages = stage_plan(initial_stage, max_stage);
+    let mut stage_idx: usize = 0;
+
     loop {
+        let fallback_stage = stages[stage_idx];
         let mut tls_config = build_tls(cfg)?;
         if let Some(list) = &ech {
             // BoringSSL takes a key it offers nothing from, and the name would go in the clear.
@@ -284,18 +362,26 @@ async fn connect_tls(
         } else {
             cfg.sni.as_str()
         };
-        let tcp = dial(cfg.peer).await?;
-        let _ = tcp.set_nodelay(true);
-        let active_fragment = match fallback_stage {
-            0 if ech.is_some() && !fragment.enabled => FragmentConfig::tcp_header_only(1),
-            0 => fragment,
-            1 if ech.is_some() => FragmentConfig::tls_record_byte1(),
-            1 => FragmentConfig::tcp_header_sni(),
-            _ => FragmentConfig::tcp_header_only(2),
+        let tcp = match tokio::time::timeout(H2_STAGE_DIAL_TIMEOUT, dial(cfg.peer)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(AetherError::Tls(format!(
+                    "h2 tcp connect to {} timed out after {:?}",
+                    cfg.peer, H2_STAGE_DIAL_TIMEOUT
+                )));
+            }
         };
+        let _ = tcp.set_nodelay(true);
+        let active_fragment = stage_fragment_config(fallback_stage, ech.is_some(), fragment);
         let stream = TcpFragmentStream::new(tcp, active_fragment, allow_oob);
-        match tokio_boring::connect(tls_config, connect_sni, stream).await {
-            Ok(tls) => {
+        let handshake = tokio::time::timeout(
+            H2_STAGE_TLS_TIMEOUT,
+            tokio_boring::connect(tls_config, connect_sni, stream),
+        )
+        .await;
+        match handshake {
+            Ok(Ok(tls)) => {
                 if ech.is_some() {
                     // Nothing goes over a handshake that went without the key it was given.
                     if !tls.ssl().ech_accepted() {
@@ -304,9 +390,12 @@ async fn connect_tls(
                     log_or_debug(cfg.quiet, "[h2] ech accepted".to_string());
                 }
                 verify_alpn_h2(tls.ssl().selected_alpn_protocol())?;
+                if use_sticky {
+                    LEARNED_FRAGMENT_STAGE.store(fallback_stage, Ordering::Relaxed);
+                }
                 return Ok(tls);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let message = e.to_string();
                 let retry = if !retried_ech && ech.is_some() && rejected_ech(&message) {
                     e.ssl()
@@ -330,18 +419,45 @@ async fn connect_tls(
                     continue;
                 }
                 let can_fallback = !is_local
-                    && fallback_stage < 2
+                    && stage_idx + 1 < stages.len()
                     && crate::fragment::is_dpi_handshake_error(&message)
-                    && (fallback_stage > 0
+                    && (stage_idx > 0
+                        || fallback_stage > 0
                         || ech.is_some()
                         || !fragment.enabled
                         || fragment.mode == FragmentMode::TlsRecord);
                 if can_fallback {
-                    fallback_stage += 1;
+                    stage_idx += 1;
+                    let next_stage = stages[stage_idx];
                     log_or_debug(
                         cfg.quiet,
                         format!(
-                            "[h2] handshake failed ({message}); retrying with TCP header split stage {fallback_stage}"
+                            "[h2] handshake failed ({message}); retrying with TCP header split stage {next_stage}"
+                        ),
+                    );
+                    continue;
+                }
+                return Err(AetherError::Tls(format!("h2 tls handshake: {message}")));
+            }
+            Err(_) => {
+                let message = format!(
+                    "TLS handshake timed out after {:?}",
+                    H2_STAGE_TLS_TIMEOUT
+                );
+                let can_fallback = !is_local
+                    && stage_idx + 1 < stages.len()
+                    && (stage_idx > 0
+                        || fallback_stage > 0
+                        || ech.is_some()
+                        || !fragment.enabled
+                        || fragment.mode == FragmentMode::TlsRecord);
+                if can_fallback {
+                    stage_idx += 1;
+                    let next_stage = stages[stage_idx];
+                    log_or_debug(
+                        cfg.quiet,
+                        format!(
+                            "[h2] handshake failed ({message}); retrying with TCP header split stage {next_stage}"
                         ),
                     );
                     continue;
@@ -417,8 +533,9 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
 
         let mut recv_body = response.into_body();
         let mut capsules = CapsuleParser::new();
-        let probe = masque::build_dns_probe_packet(cfg.local_ipv4);
-        let framed = masque::encode_datagram_capsule(&probe);
+        // Each probe uses a fresh IP ID, UDP src port, and DNS tx_id so edge/1.1.1.1
+        // never deduplicates the follow-up probe and stalls on the 700ms resend timer.
+        let framed = masque::encode_datagram_capsule(&masque::build_dns_probe_packet(cfg.local_ipv4));
         send_capsule_driving(&mut send_stream, Bytes::from(framed), &mut connection).await?;
 
         let mut probe_successes: u32 = 0;
@@ -460,7 +577,9 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                                             let _ = tokio::time::timeout(PROBE_CLOSE_GRACE, &mut connection).await;
                                             return Ok(rtt);
                                         }
-                                        let framed = masque::encode_datagram_capsule(&probe);
+                                        let framed = masque::encode_datagram_capsule(
+                                            &masque::build_dns_probe_packet(cfg.local_ipv4),
+                                        );
                                         send_capsule_driving(&mut send_stream, Bytes::from(framed), &mut connection).await?;
                                         resend.reset();
                                     }
@@ -479,7 +598,9 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                 }
 
                 _ = resend.tick() => {
-                    let framed = masque::encode_datagram_capsule(&probe);
+                    let framed = masque::encode_datagram_capsule(
+                        &masque::build_dns_probe_packet(cfg.local_ipv4),
+                    );
                     send_capsule_driving(&mut send_stream, Bytes::from(framed), &mut connection).await?;
                 }
             }
@@ -605,9 +726,9 @@ where
 {
     let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
     let quiet = cfg.quiet;
-    let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
     let mut ready_fired = false;
     let mut validate_successes: u32 = 0;
+    let stats = Arc::new(H2Stats::default());
 
     let buffered = BufWriter::with_capacity(H2_WRITE_BUF_BYTES, io);
     let (h2, mut connection) = builder
@@ -670,14 +791,16 @@ where
     // polled as well, so a busy upload would stall the download alongside it.
     let (sender_tx, sender_rx) = mpsc::channel::<Bytes>(16);
     let (outcome_tx, mut sender_outcome) = oneshot::channel::<Result<()>>();
+    let pump_stats = Arc::clone(&stats);
     let sender_task = tokio::spawn(async move {
-        let _ = outcome_tx.send(pump_outbound(send_stream, outbound_rx, sender_rx).await);
+        let _ = outcome_tx.send(pump_outbound(send_stream, outbound_rx, sender_rx, pump_stats).await);
     });
     let _sender_guard = AbortOnDrop(sender_task.abort_handle());
 
     let mut validate_deadline: Option<tokio::time::Instant> = None;
     if data_check {
-        let framed = masque::encode_datagram_capsule(&probe_packet);
+        let framed =
+            masque::encode_datagram_capsule(&masque::build_dns_probe_packet(cfg.local_ipv4));
         if sender_tx.send(Bytes::from(framed)).await.is_err() {
             log::debug!("[h2] initial data-plane probe: the send path is gone");
         }
@@ -699,13 +822,16 @@ where
     );
     probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut keepalive_interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + keepalive_period,
-        keepalive_period,
-    );
-    keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_keepalive = tokio::time::Instant::now() + jittered_keepalive(keepalive_period);
     let mut awaiting_pong = false;
     let mut pong_deadline: Option<tokio::time::Instant> = None;
+    let mut ping_sent_at: Option<Instant> = None;
+    let mut last_rtt_ms: Option<u64> = None;
+    let mut xray_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + H2_XRAY_INTERVAL,
+        H2_XRAY_INTERVAL,
+    );
+    xray_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         if data_check && !ready_fired {
@@ -766,10 +892,11 @@ where
                 };
             }
 
-            _ = keepalive_interval.tick(), if ready_fired && !awaiting_pong => {
+            _ = tokio::time::sleep_until(next_keepalive), if ready_fired && !awaiting_pong => {
                 match ping_pong.send_ping(h2::Ping::opaque()) {
                     Ok(()) => {
                         awaiting_pong = true;
+                        ping_sent_at = Some(Instant::now());
                         pong_deadline = Some(tokio::time::Instant::now() + keepalive_timeout);
                         log::debug!("[h2] keepalive ping sent");
                     }
@@ -793,7 +920,11 @@ where
                     Ok(_) => {
                         awaiting_pong = false;
                         pong_deadline = None;
-                        log::debug!("[h2] keepalive pong received");
+                        if let Some(sent) = ping_sent_at.take() {
+                            last_rtt_ms = Some(sent.elapsed().as_millis() as u64);
+                        }
+                        next_keepalive = tokio::time::Instant::now() + jittered_keepalive(keepalive_period);
+                        log::debug!("[h2] keepalive pong received (rtt_ms={:?})", last_rtt_ms);
                     }
                     Err(e) => {
                         log::warn!("[h2] keepalive ping failed: {e}");
@@ -810,8 +941,29 @@ where
                 }
             }
 
+            _ = xray_interval.tick(), if ready_fired => {
+                if log::log_enabled!(log::Level::Debug) {
+                    let rtt = last_rtt_ms
+                        .map(|ms| ms.to_string())
+                        .unwrap_or_else(|| "na".to_string());
+                    log::debug!(
+                        "[h2] xray peer={} rtt_ms={} tx_b={} rx_b={} sfq_hi={} sfq_bulk={} pending_in={} frag_stage={}",
+                        cfg.peer,
+                        rtt,
+                        stats.tx_bytes.load(Ordering::Relaxed),
+                        stats.rx_bytes.load(Ordering::Relaxed),
+                        stats.sfq_hi.load(Ordering::Relaxed),
+                        stats.sfq_bulk.load(Ordering::Relaxed),
+                        pending_inbound.len(),
+                        LEARNED_FRAGMENT_STAGE.load(Ordering::Relaxed),
+                    );
+                }
+            }
+
             _ = probe_interval.tick(), if data_check && !ready_fired => {
-                let framed = masque::encode_datagram_capsule(&probe_packet);
+                let framed = masque::encode_datagram_capsule(
+                    &masque::build_dns_probe_packet(cfg.local_ipv4),
+                );
                 if sender_tx.try_send(Bytes::from(framed)).is_err() {
                     log::trace!("[h2] data-plane probe resend was dropped");
                 }
@@ -835,7 +987,41 @@ where
                         log_or_debug(quiet, "[h2] closing tunnel".to_string());
                         return Ok(());
                     }
-                    Some(Control::Migrate) => {}
+                    Some(Control::Migrate) => {
+                        // TCP cannot migrate across IP changes; probe immediately with a short
+                        // PING deadline so a broken path reconnects in ~3s instead of 35s.
+                        if ready_fired {
+                            let fast_dl = tokio::time::Instant::now()
+                                + keepalive_timeout.min(H2_MIGRATE_PROBE_TIMEOUT);
+                            if awaiting_pong {
+                                pong_deadline = Some(match pong_deadline {
+                                    Some(existing) => existing.min(fast_dl),
+                                    None => fast_dl,
+                                });
+                            } else {
+                                match ping_pong.send_ping(h2::Ping::opaque()) {
+                                    Ok(()) => {
+                                        awaiting_pong = true;
+                                        ping_sent_at = Some(Instant::now());
+                                        pong_deadline = Some(fast_dl);
+                                        log::debug!("[h2] network change: probing connection liveness with PING");
+                                    }
+                                    Err(e) => {
+                                        log::warn!("[h2] migrate liveness ping failed: {e}");
+                                        shutdown_connection(
+                                            sender_tx,
+                                            recv_body,
+                                            &mut sender_outcome,
+                                            h2,
+                                            &mut connection,
+                                        )
+                                        .await;
+                                        return Err(AetherError::Masque(format!("h2 migrate ping: {e}")));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -896,6 +1082,7 @@ where
                 match data {
                     Some(Ok(chunk)) => {
                         let chunk_len = chunk.len();
+                        stats.rx_bytes.fetch_add(chunk_len as u64, Ordering::Relaxed);
                         if let Err(e) = capsules.push(&chunk) {
                             shutdown_connection(
                                 sender_tx,
@@ -948,10 +1135,13 @@ where
                                 }
                                 log_or_debug(quiet, "[h2] tunnel validated (end-to-end data confirmed); exposing socks5".to_string());
                             } else {
-                                let framed = masque::encode_datagram_capsule(&probe_packet);
+                                let framed = masque::encode_datagram_capsule(
+                                    &masque::build_dns_probe_packet(cfg.local_ipv4),
+                                );
                                 if sender_tx.try_send(Bytes::from(framed)).is_err() {
                                     log::trace!("[h2] follow-up data-plane probe was dropped");
                                 }
+                                probe_interval.reset();
                             }
                         }
                     }
@@ -1051,45 +1241,101 @@ async fn shutdown_connection<IO>(
 
 /// Owns the request stream and is the only thing that writes to it, so capsules
 /// cannot interleave and a wait for send capacity costs nothing but upload.
+/// Uses `OutboundFairQueue` so small interactive/control packets (DNS, TCP SYN/ACK)
+/// preempt saturated bulk uploads instead of queueing FIFO behind them.
 async fn pump_outbound(
     mut send: h2::SendStream<Bytes>,
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
     mut control_rx: mpsc::Receiver<Bytes>,
+    stats: Arc<H2Stats>,
 ) -> Result<()> {
     let mut batch = BytesMut::with_capacity(H2_SEND_BATCH_BYTES);
+    let mut sfq = OutboundFairQueue::new();
 
     loop {
-        tokio::select! {
-            biased;
+        if sfq.is_empty() {
+            tokio::select! {
+                biased;
 
-            msg = control_rx.recv() => {
-                match msg {
-                    Some(framed) => send_capsule(&mut send, framed).await?,
-                    None => {
+                msg = control_rx.recv() => {
+                    match msg {
+                        Some(framed) => {
+                            stats.tx_bytes.fetch_add(framed.len() as u64, Ordering::Relaxed);
+                            send_capsule(&mut send, framed).await?;
+                        }
+                        None => {
+                            let _ = send.send_data(Bytes::new(), true);
+                            return Ok(());
+                        }
+                    }
+                    continue;
+                }
+
+                packet = outbound_rx.recv() => {
+                    let Some(packet) = packet else {
                         let _ = send.send_data(Bytes::new(), true);
                         return Ok(());
-                    }
+                    };
+                    let _ = sfq.push(packet);
                 }
             }
+        }
 
-            packet = outbound_rx.recv() => {
-                let Some(packet) = packet else {
+        // Drain any control capsules waiting ahead of outbound data.
+        loop {
+            match control_rx.try_recv() {
+                Ok(framed) => {
+                    stats.tx_bytes.fetch_add(framed.len() as u64, Ordering::Relaxed);
+                    send_capsule(&mut send, framed).await?;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
                     let _ = send.send_data(Bytes::new(), true);
                     return Ok(());
-                };
+                }
+            }
+        }
 
-                masque::append_datagram_capsule_bytes(&mut batch, &packet);
-
-                // Anything already queued behind this packet rides along, so a
-                // burst costs one frame rather than one frame per packet.
-                while batch.len() < H2_SEND_BATCH_BYTES {
-                    match outbound_rx.try_recv() {
-                        Ok(next) => masque::append_datagram_capsule_bytes(&mut batch, &next),
-                        Err(_) => break,
+        // Pull immediately-available packets so priority traffic jumps ahead of queued bulk.
+        for _ in 0..64 {
+            match outbound_rx.try_recv() {
+                Ok(next) => {
+                    if !sfq.push(next) {
+                        break;
                     }
                 }
+                Err(_) => break,
+            }
+        }
 
+        if sfq.hi_len() > 0 {
+            let mut hi_count = 0u64;
+            while batch.len() < H2_SEND_BATCH_BYTES {
+                let Some(pkt) = sfq.pop_hi() else {
+                    break;
+                };
+                masque::append_datagram_capsule_bytes(&mut batch, &pkt);
+                hi_count += 1;
+            }
+            if !batch.is_empty() {
                 let framed = batch.split().freeze();
+                stats.tx_bytes.fetch_add(framed.len() as u64, Ordering::Relaxed);
+                stats.sfq_hi.fetch_add(hi_count, Ordering::Relaxed);
+                send_capsule(&mut send, framed).await?;
+            }
+        } else {
+            let mut bulk_count = 0u64;
+            while batch.len() < H2_SEND_BATCH_BYTES {
+                let Some((_, pkt)) = sfq.pop_bulk() else {
+                    break;
+                };
+                masque::append_datagram_capsule_bytes(&mut batch, &pkt);
+                bulk_count += 1;
+            }
+            if !batch.is_empty() {
+                let framed = batch.split().freeze();
+                stats.tx_bytes.fetch_add(framed.len() as u64, Ordering::Relaxed);
+                stats.sfq_bulk.fetch_add(bulk_count, Ordering::Relaxed);
                 send_capsule(&mut send, framed).await?;
             }
         }
@@ -1555,6 +1801,182 @@ mod tests {
         .await
         .expect("GOAWAY must terminate run_over_io promptly");
         assert!(res.is_err(), "abrupt GOAWAY error should surface: {res:?}");
+        server.abort();
+    }
+
+    #[test]
+    fn stage_plan_starts_at_learned_stage_and_covers_all_fallbacks() {
+        reset_learned_fragment_stage();
+        assert_eq!(stage_plan(0, 3), vec![0, 1, 2, 3]);
+        assert_eq!(stage_plan(1, 3), vec![1, 0, 2, 3]);
+        assert_eq!(stage_plan(3, 3), vec![3, 0, 1, 2]);
+        assert_eq!(stage_plan(9, 2), vec![2, 0, 1]);
+
+        let oob = stage_fragment_config(3, false, FragmentConfig::disabled());
+        assert_eq!(oob.mode, FragmentMode::Oob);
+        assert!(oob.enabled);
+        let sni = stage_fragment_config(1, false, FragmentConfig::disabled());
+        assert_eq!(sni.mode, FragmentMode::Tcp);
+        assert!(sni.sni_split);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outbound_sfq_prioritizes_small_control_packets_ahead_of_bulk_upload() {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut sb = h2::server::Builder::new();
+            sb.initial_window_size(2048)
+                .initial_connection_window_size(2048);
+            let mut conn = sb.handshake::<_, Bytes>(server_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut body = req.into_body();
+            let resp = http::Response::builder().status(200).body(()).unwrap();
+            let _send = respond.send_response(resp, false).unwrap();
+
+            let driver = tokio::spawn(async move {
+                while let Some(res) = conn.accept().await {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // Hold capacity closed until the client has queued bulk + priority packets.
+            let _ = gate_rx.await;
+
+            let mut capsules = CapsuleParser::new();
+            let mut seqs = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                capsules.push(&chunk).unwrap();
+                while let Some(cap) = capsules.next_capsule().unwrap() {
+                    if let Capsule::Datagram(payload) = cap {
+                        if let Some(pkt) = masque::strip_datagram_context_owned(payload) {
+                            seqs.push(u16::from_be_bytes([pkt[4], pkt[5]]));
+                        }
+                    }
+                }
+                if seqs.len() >= 13 {
+                    break;
+                }
+            }
+            driver.abort();
+            seqs
+        });
+
+        let (outbound_tx, _inbound_rx, ctrl_tx, internals) = test_channels(16, 64);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let cfg = dummy_cfg("cloudflareaccess.com");
+        let client = tokio::spawn(async move {
+            run_over_io(
+                client_io,
+                &cfg,
+                internals,
+                None,
+                Some(ready_tx),
+                false,
+                Duration::from_secs(60),
+                Duration::from_secs(5),
+                h2_builder(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // First 2 bulk packets saturate the 2 KiB peer window so pump_outbound pauses in poll_capacity.
+        outbound_tx.send(fake_ipv4_packet(1, 1200)).await.unwrap();
+        outbound_tx.send(fake_ipv4_packet(2, 1200)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Now queue 10 bulk packets followed by 1 small 60-byte priority packet (seq 999).
+        for seq in 3u16..=12 {
+            outbound_tx.send(fake_ipv4_packet(seq, 1200)).await.unwrap();
+        }
+        outbound_tx.send(fake_ipv4_packet(999, 40)).await.unwrap();
+        let _ = gate_tx.send(());
+
+        let seqs = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server received all packets")
+            .unwrap();
+        let pos_ctrl = seqs.iter().position(|&s| s == 999).expect("control packet arrived");
+        assert!(
+            pos_ctrl < 12,
+            "priority control packet (seq 999) must jump ahead of queued bulk: {seqs:?}"
+        );
+
+        let _ = ctrl_tx.send(Control::Close).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), client).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_migrate_keeps_live_peer_and_fails_stalled_peer_fast() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (freeze_tx, mut freeze_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let resp = http::Response::builder().status(200).body(()).unwrap();
+            let _send = respond.send_response(resp, false).unwrap();
+            loop {
+                tokio::select! {
+                    _ = &mut freeze_rx => {
+                        // Hold connection open without driving it (simulates a TCP blackhole).
+                        std::future::pending::<()>().await;
+                    }
+                    res = conn.accept() => {
+                        if !matches!(res, Some(Ok(_))) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (_outbound_tx, _inbound_rx, ctrl_tx, internals) = test_channels(16, 16);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let cfg = dummy_cfg("cloudflareaccess.com");
+        let client = tokio::spawn(async move {
+            run_over_io(
+                client_io,
+                &cfg,
+                internals,
+                None,
+                Some(ready_tx),
+                false,
+                Duration::from_secs(60),
+                Duration::from_millis(200),
+                h2_builder(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Live server answers PING promptly -> tunnel remains healthy.
+        ctrl_tx.send(Control::Migrate).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!client.is_finished(), "live peer must survive Control::Migrate");
+
+        // Blackhole the peer (no PONG, socket stays open) -> Migrate must trip keepalive timeout fast.
+        let _ = freeze_tx.send(());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ctrl_tx.send(Control::Migrate).await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), client)
+            .await
+            .expect("stalled peer must time out promptly after Control::Migrate")
+            .unwrap()
+            .expect_err("expected keepalive timeout error");
+        assert!(err.to_string().contains("keepalive timeout"), "{err}");
         server.abort();
     }
 }

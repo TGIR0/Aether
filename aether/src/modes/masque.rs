@@ -691,23 +691,25 @@ pub(crate) async fn run_masque_tunnel(
     }
 
     let mut _netmon_guard = TaskGuard::new();
-    if !h2 {
-        let (mut net_rx, net_abort) = crate::tun::spawn_net_monitor_for(
-            std::time::Duration::from_secs(3),
-            Some(dial.ip()),
-        );
-        _netmon_guard.push(net_abort);
-        let ctrl = hop.ctrl.clone();
-        let migrate_task = tokio::spawn(async move {
-            while net_rx.changed().await.is_ok() {
-                if ctrl.send(quic::Control::Migrate).await.is_err() {
-                    break;
-                }
+    let (mut net_rx, net_abort) = crate::tun::spawn_net_monitor_for(
+        std::time::Duration::from_secs(3),
+        Some(dial.ip()),
+    );
+    _netmon_guard.push(net_abort);
+    let ctrl = hop.ctrl.clone();
+    let migrate_task = tokio::spawn(async move {
+        while net_rx.changed().await.is_ok() {
+            if ctrl.send(quic::Control::Migrate).await.is_err() {
+                break;
+            }
+            if h2 {
+                log::info!("[*] triggered HTTP/2 liveness probe after network change");
+            } else {
                 log::info!("[*] triggered QUIC path migration after network change");
             }
-        });
-        _netmon_guard.push(migrate_task.abort_handle());
-    }
+        }
+    });
+    _netmon_guard.push(migrate_task.abort_handle());
 
     let tunnel_result = tokio::select! {
         result = &mut hop.exit => result,
@@ -719,6 +721,18 @@ pub(crate) async fn run_masque_tunnel(
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(AetherError::from(TunnelError::Exited(e.to_string()))),
         Err(e) => Err(AetherError::from(TunnelError::Join(e.to_string()))),
+    }
+}
+
+const H2_POOL_SLOT_RESPAWN_MAX_FAILS: u32 = 4;
+const H2_POOL_SLOT_HEALTHY_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn h2_pool_respawn_backoff(consecutive_fails: u32) -> std::time::Duration {
+    match consecutive_fails {
+        0 | 1 => std::time::Duration::from_secs(1),
+        2 => std::time::Duration::from_secs(2),
+        3 => std::time::Duration::from_secs(5),
+        _ => std::time::Duration::from_secs(10),
     }
 }
 
@@ -788,10 +802,9 @@ async fn run_masque_h2_pool(
         return Err(first_err.unwrap_or_else(|| AetherError::Masque("empty h2 pool".into())));
     }
 
+    let pool_len = hops.len();
     log::info!(
-        "[+] masque h2 pool: {}/{} tunnels ready (flow-sharded)",
-        hops.len(),
-        want
+        "[+] masque h2 pool: {pool_len}/{want} tunnels ready (flow-sharded)"
     );
 
     let stacks: Vec<netstack::StackHandle> = hops.iter().map(|h| h.stack.clone()).collect();
@@ -801,8 +814,39 @@ async fn run_masque_h2_pool(
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&primary_stack, &policy, "masque").await?;
 
+    let make_exit = |idx: usize, exit: TunnelExit| async move { (idx, exit.await) };
+    let make_respawn = |idx: usize, delay: std::time::Duration| {
+        let ech_i = ech.clone();
+        let noize_i = noize.clone();
+        async move {
+            tokio::time::sleep(delay).await;
+            let label = format!("masque-h2-{idx}");
+            let outcome = establish_masque(
+                identity,
+                Hop {
+                    peer: primary,
+                    ech: ech_i,
+                    noize: noize_i,
+                    h2: true,
+                    mtu,
+                    datagram: quic::MAX_DATAGRAM_SIZE,
+                    version_bait: false,
+                    fragment: true,
+                    startup,
+                    label: &label,
+                    tun: None,
+                },
+            )
+            .await;
+            (idx, outcome)
+        }
+    };
+
     let mut exits: FuturesUnordered<_> = FuturesUnordered::new();
-    let mut guards = Vec::with_capacity(hops.len());
+    let mut respawns: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut guards = Vec::with_capacity(pool_len);
+    let mut slot_started = vec![Instant::now(); pool_len];
+    let mut slot_fails = vec![0u32; pool_len];
     for (idx, hop) in hops.into_iter().enumerate() {
         let MasqueHop {
             stack: _,
@@ -812,8 +856,15 @@ async fn run_masque_h2_pool(
             _guard,
         } = hop;
         guards.push(Some((ctrl, tun_guard, _guard)));
-        exits.push(async move { (idx, exit.await) });
+        exits.push(make_exit(idx, exit));
     }
+
+    let mut _netmon_guard = TaskGuard::new();
+    let (mut net_rx, net_abort) = crate::tun::spawn_net_monitor_for(
+        std::time::Duration::from_secs(3),
+        Some(primary.ip()),
+    );
+    _netmon_guard.push(net_abort);
 
     let make_guard = |stack: netstack::StackHandle, pol: Option<exitloc::Policy>| {
         Box::pin(async move { exit_policy_guard(&stack, &pol).await })
@@ -823,9 +874,25 @@ async fn run_masque_h2_pool(
     let serve = listeners.serve_pool(&pool);
     tokio::pin!(serve);
     let mut watched_slot: usize = 0;
+    let mut netmon_open = true;
     let mut policy_guard = make_guard(primary_stack, policy.clone());
     loop {
         tokio::select! {
+            changed = net_rx.changed(), if netmon_open => {
+                if changed.is_ok() {
+                    let mut notified = 0usize;
+                    for slot in guards.iter().flatten() {
+                        if slot.0.try_send(quic::Control::Migrate).is_ok() {
+                            notified += 1;
+                        }
+                    }
+                    if notified > 0 {
+                        log::info!("[*] triggered HTTP/2 liveness probe on {notified} pool slots after network change");
+                    }
+                } else {
+                    netmon_open = false;
+                }
+            }
             done = exits.next() => {
                 match done {
                     Some((idx, res)) => {
@@ -838,13 +905,12 @@ async fn run_masque_h2_pool(
                             Ok(Err(e)) => e.to_string(),
                             Err(e) => e.to_string(),
                         };
-                        // shortcut: dead slots are not respawned individually; reconnect triggers once all slots exit.
+                        let alive = pool.alive_count();
                         log::warn!(
-                            "[-] masque h2 pool slot {idx} ended ({detail}; {} slots remaining)",
-                            pool.alive_count()
+                            "[-] masque h2 pool slot {idx} ended ({detail}; {alive}/{pool_len} slots remaining)"
                         );
                         last_exit = Some(res);
-                        if pool.alive_count() == 0 {
+                        if alive == 0 {
                             break;
                         }
                         if idx == watched_slot {
@@ -853,8 +919,53 @@ async fn run_masque_h2_pool(
                                 policy_guard = make_guard(next_stack, policy.clone());
                             }
                         }
+                        if slot_started[idx].elapsed() >= H2_POOL_SLOT_HEALTHY_AGE {
+                            slot_fails[idx] = 0;
+                        } else {
+                            slot_fails[idx] = slot_fails[idx].saturating_add(1);
+                        }
+                        if slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
+                            let delay = h2_pool_respawn_backoff(slot_fails[idx]);
+                            respawns.push(make_respawn(idx, delay));
+                        }
                     }
                     None => break,
+                }
+            }
+            respawned = respawns.next(), if !respawns.is_empty() => {
+                if let Some((idx, outcome)) = respawned {
+                    match outcome {
+                        Ok(new_hop) => {
+                            let MasqueHop {
+                                stack,
+                                exit,
+                                ctrl,
+                                tun_guard,
+                                _guard,
+                            } = new_hop;
+                            pool.replace_slot(idx, stack);
+                            if let Some(slot_guard) = guards.get_mut(idx) {
+                                *slot_guard = Some((ctrl, tun_guard, _guard));
+                            }
+                            slot_started[idx] = Instant::now();
+                            exits.push(make_exit(idx, exit));
+                            log::info!(
+                                "[+] masque h2 pool slot {idx} restored ({}/{pool_len} active)",
+                                pool.alive_count()
+                            );
+                        }
+                        Err(e) => {
+                            slot_fails[idx] = slot_fails[idx].saturating_add(1);
+                            log::warn!(
+                                "[-] masque h2 pool slot {idx} respawn failed ({}/{H2_POOL_SLOT_RESPAWN_MAX_FAILS}): {e}",
+                                slot_fails[idx]
+                            );
+                            if pool.alive_count() > 0 && slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
+                                let delay = h2_pool_respawn_backoff(slot_fails[idx]);
+                                respawns.push(make_respawn(idx, delay));
+                            }
+                        }
+                    }
                 }
             }
             reason = &mut policy_guard => return Err(reason),
@@ -877,6 +988,16 @@ mod tests {
     use crate::upstream;
 
     const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[test]
+    fn h2_pool_respawn_backoff_grows_and_caps() {
+        assert_eq!(h2_pool_respawn_backoff(0), std::time::Duration::from_secs(1));
+        assert_eq!(h2_pool_respawn_backoff(1), std::time::Duration::from_secs(1));
+        assert_eq!(h2_pool_respawn_backoff(2), std::time::Duration::from_secs(2));
+        assert_eq!(h2_pool_respawn_backoff(3), std::time::Duration::from_secs(5));
+        assert_eq!(h2_pool_respawn_backoff(4), std::time::Duration::from_secs(10));
+        assert_eq!(h2_pool_respawn_backoff(99), std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn a_masque_gateway_is_left_once_its_tunnel_ended_twice_in_a_row() {

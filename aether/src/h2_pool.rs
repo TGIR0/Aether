@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use parking_lot::RwLock;
+
 use crate::netstack::StackHandle;
 
 pub const MAX_H2_POOL: usize = 8;
@@ -14,7 +16,7 @@ pub fn configured_pool_size() -> usize {
 }
 
 struct PoolSlot {
-    stack: StackHandle,
+    stack: RwLock<StackHandle>,
     active: AtomicUsize,
     alive: AtomicBool,
 }
@@ -50,7 +52,7 @@ impl StackPool {
         let slots = stacks
             .into_iter()
             .map(|stack| PoolSlot {
-                stack,
+                stack: RwLock::new(stack),
                 active: AtomicUsize::new(0),
                 alive: AtomicBool::new(true),
             })
@@ -75,6 +77,13 @@ impl StackPool {
         }
     }
 
+    pub fn replace_slot(&self, index: usize, stack: StackHandle) {
+        if let Some(slot) = self.slots.get(index) {
+            *slot.stack.write() = stack;
+            slot.alive.store(true, Ordering::Release);
+        }
+    }
+
     pub fn alive_count(&self) -> usize {
         self.slots
             .iter()
@@ -87,7 +96,7 @@ impl StackPool {
             .iter()
             .enumerate()
             .find(|(_, s)| s.alive.load(Ordering::Acquire))
-            .map(|(i, s)| (i, s.stack.clone()))
+            .map(|(i, s)| (i, s.stack.read().clone()))
     }
 
     #[cfg(test)]
@@ -121,7 +130,7 @@ impl StackPool {
         let (idx, _) = chosen?;
         self.slots[idx].active.fetch_add(1, Ordering::Relaxed);
         Some((
-            self.slots[idx].stack.clone(),
+            self.slots[idx].stack.read().clone(),
             SlotGuard {
                 slots: Arc::clone(&self.slots),
                 index: idx,
@@ -281,6 +290,24 @@ mod tests {
         assert_eq!(pool.first_alive().map(|(i, _)| i), Some(2));
         pool.mark_dead(2);
         assert!(pool.first_alive().is_none());
+    }
+
+    #[tokio::test]
+    async fn stack_pool_replace_slot_revives_dead_slot_and_serves_new_stack() {
+        let pool = StackPool::new(vec![dummy_stack(), dummy_stack()]);
+        pool.mark_dead(0);
+        assert_eq!(pool.alive_count(), 1);
+        assert_eq!(pool.first_alive().map(|(i, _)| i), Some(1));
+
+        pool.replace_slot(0, dummy_stack());
+        assert_eq!(pool.alive_count(), 2);
+        assert_eq!(pool.first_alive().map(|(i, _)| i), Some(0));
+
+        let (_, g0) = pool.pick().expect("slot 0 alive again");
+        let (_, g1) = pool.pick().expect("slot 1 alive");
+        assert_ne!(g0.slot_index(), g1.slot_index());
+        drop(g0);
+        drop(g1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
