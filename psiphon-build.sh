@@ -179,8 +179,17 @@ mkdir -p "$out"
 
 (
     cd "$src"
-    export GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 GOFLAGS=-mod=vendor
-    go build -trimpath -ldflags "-s -w" -o "$out/psiphon-tunnel-core$ext" ./ConsoleClient
+    if [ "$goos" = "android" ]; then
+        if [ -z "${CC:-}" ]; then
+            echo "psiphon-build: GOOS=android requires CC (Android NDK clang)" >&2
+            exit 2
+        fi
+        export GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=1 GOFLAGS=-mod=vendor
+        go build -buildmode=pie -trimpath -ldflags "-s -w -checklinkname=0" -o "$out/psiphon-tunnel-core$ext" ./ConsoleClient
+    else
+        export GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 GOFLAGS=-mod=vendor
+        go build -trimpath -ldflags "-s -w" -o "$out/psiphon-tunnel-core$ext" ./ConsoleClient
+    fi
     if [ -n "$licensedir" ]; then
         go_notices psiphon-tunnel-core ./ConsoleClient \
             "$licensedir/psiphon-tunnel-core-THIRD-PARTY-NOTICES.txt"
