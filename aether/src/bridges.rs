@@ -452,8 +452,7 @@ fn http_client_with_local_proxy(
     through: Option<std::net::SocketAddr>,
     egress_http_proxy: Option<std::net::SocketAddr>,
 ) -> Result<reqwest::Client> {
-    crate::init_rustls_ring();
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::reqwest_client_builder()
         .user_agent(crate::consts::UA_REGISTER)
         .timeout(REQUEST_TIMEOUT);
 
