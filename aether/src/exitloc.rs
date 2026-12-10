@@ -479,7 +479,7 @@ async fn read_trace(stack: &StackHandle) -> Result<String> {
         let (client_io, bridge_io) = tokio::io::duplex(16 * 1024);
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_io);
 
-        let up = tokio::spawn(async move {
+        let up = crate::context::spawn(async move {
             let mut buf = [0u8; 4096];
             while let Ok(n) = bridge_rd.read(&mut buf).await {
                 if n == 0 || sender.send(buf[..n].to_vec()).await.is_err() {
@@ -488,7 +488,7 @@ async fn read_trace(stack: &StackHandle) -> Result<String> {
             }
             sender.close().await;
         });
-        let down = tokio::spawn(async move {
+        let down = crate::context::spawn(async move {
             while let Some(chunk) = from_stack.recv().await {
                 if bridge_wr.write_all(&chunk).await.is_err() {
                     break;
@@ -516,7 +516,7 @@ pub async fn settle(stack: &StackHandle, policy: &Option<Policy>, what: &str) ->
     let Some(policy) = policy else {
         let stack = stack.clone();
         let what = what.to_string();
-        tokio::spawn(async move {
+        crate::context::spawn(async move {
             report(&stack, &what).await;
         });
         return Ok(());

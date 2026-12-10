@@ -52,7 +52,7 @@ fn spawn_direct_reader(
     actual_local: SocketAddr,
     net_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::context::spawn(async move {
         let mut buf = vec![0u8; 65535];
         let mut transient_errors = 0u32;
         loop {
@@ -280,8 +280,9 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
             ech_config_list: cfg.ech_config_list.clone(),
             fragment: true,
         };
-        let mut task =
-            tokio::spawn(async move { masque_h2::run(h2_cfg, internals, None, Some(ready_tx)).await });
+        let mut task = crate::context::spawn(async move {
+            masque_h2::run(h2_cfg, internals, None, Some(ready_tx)).await
+        });
         match tokio::time::timeout(OOB_H2_STARTUP_TIMEOUT, ready_rx).await {
             Ok(Ok(())) => {
                 return Ok(BootstrapH2 {

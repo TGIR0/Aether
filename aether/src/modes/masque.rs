@@ -808,7 +808,7 @@ pub(crate) async fn run_masque_tunnel_with_peers(
     _netmon_guard.push(net_abort);
     let ctrl = hop.ctrl.clone();
     let dial_ip = dial.ip();
-    let migrate_task = tokio::spawn(async move {
+    let migrate_task = crate::context::spawn(async move {
         while net_rx.changed().await.is_ok() {
             if net_rx.borrow().is_offline() {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;

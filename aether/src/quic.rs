@@ -1285,7 +1285,7 @@ fn spawn_reader(
     logical_local: SocketAddr,
     tx: mpsc::Sender<NetBatch>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::context::spawn(async move {
         let mut buf = vec![0u8; 65535];
         let mut transient_errors = 0u32;
         let mut gro_enabled = udp_offload::enable_udp_gro(&sock);
@@ -2132,6 +2132,13 @@ pub async fn run(
                 );
             } else if !ready_fired {
                 ready_fired = true;
+                if let Some(ps) = conn.path_stats().next() {
+                    crate::context::set_active_endpoint(
+                        "masque-h3",
+                        Some(peer.to_string()),
+                        Some(ps.rtt.as_millis().min(u32::MAX as u128) as u32),
+                    );
+                }
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(());
                 }
@@ -2182,6 +2189,13 @@ pub async fn run(
             if validate_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
                 ready_fired = true;
                 validate_deadline = None;
+                if let Some(ps) = conn.path_stats().next() {
+                    crate::context::set_active_endpoint(
+                        "masque-h3",
+                        Some(peer.to_string()),
+                        Some(ps.rtt.as_millis().min(u32::MAX as u128) as u32),
+                    );
+                }
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(());
                 }
@@ -3779,7 +3793,7 @@ mod quic_datapath_tests {
                     let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("dpi back"));
                     let back_rx = back.clone();
                     let front_tx = front.clone();
-                    tokio::spawn(async move {
+                    crate::context::spawn(async move {
                         let mut rbuf = vec![0u8; 65535];
                         while let Ok((rn, _)) = back_rx.recv_from(&mut rbuf).await {
                             let _ = front_tx.send_to(&rbuf[..rn], client_addr).await;
@@ -4177,7 +4191,7 @@ mod quic_datapath_tests {
                     let loss = policy.loss_pct;
                     let mut rx_rng = policy.seed ^ 0xa5a5_5a5a;
                     let mut rx_pkts = 0u64;
-                    tokio::spawn(async move {
+                    crate::context::spawn(async move {
                         let mut rbuf = vec![0u8; 65535];
                         while let Ok((rn, _)) = back_rx.recv_from(&mut rbuf).await {
                             if max_len.is_some_and(|cap| rn > cap) {

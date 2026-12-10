@@ -39,7 +39,7 @@ pub(crate) fn watch_chain(
     guard: &mut TaskGuard,
 ) {
     let chain_task = chain.abort_handle();
-    let watch = tokio::spawn(async move {
+    let watch = crate::context::spawn(async move {
         let e = match chain.await {
             Ok(Err(e)) => e,
             Ok(Ok(())) => AetherError::from(CarrierError::Stopped {
@@ -133,7 +133,7 @@ pub(crate) fn supervise_chain<F, Fut>(
     F: FnMut() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
-    let supervisor = tokio::spawn(async move {
+    let supervisor = crate::context::spawn(async move {
         let mut restarts = 0usize;
         let initial = policy.initial_backoff.min(policy.max_backoff);
         let mut backoff = initial;
@@ -142,7 +142,7 @@ pub(crate) fn supervise_chain<F, Fut>(
             let started = Instant::now();
             // Keep the child abort handle in a local TaskGuard so aborting the supervisor
             // immediately cancels the inner carrier task instead of detaching it.
-            let child = tokio::spawn(spawn_chain());
+            let child = crate::context::spawn(spawn_chain());
             let mut child_guard = TaskGuard::new();
             child_guard.push(child.abort_handle());
             let outcome = child.await;

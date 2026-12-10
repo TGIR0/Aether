@@ -1134,7 +1134,7 @@ where
 
     tokio::time::timeout(budget, async {
         let mut in_flight: tokio::task::JoinSet<Result<T>> = tokio::task::JoinSet::new();
-        in_flight.spawn(dial(candidates[0]));
+        in_flight.spawn(crate::context::inherit(dial(candidates[0])));
         let mut next = 1usize;
         let mut last_err: Option<AetherError> = None;
 
@@ -1153,14 +1153,14 @@ where
                             Some(Ok(Err(e))) => {
                                 last_err = Some(e);
                                 // Fast failure triggers next candidate immediately (RFC 8305 §5).
-                                in_flight.spawn(dial(candidates[next]));
+                                in_flight.spawn(crate::context::inherit(dial(candidates[next])));
                                 next += 1;
                             }
                             _ => {}
                         }
                     }
                     _ = &mut timer => {
-                        in_flight.spawn(dial(candidates[next]));
+                        in_flight.spawn(crate::context::inherit(dial(candidates[next])));
                         next += 1;
                     }
                 }
@@ -1767,7 +1767,7 @@ where
 
                 let connect = connect.clone();
                 let answers_tx = answers_tx.clone();
-                tokio::spawn(async move {
+                crate::context::spawn(async move {
                     let _permit = permit;
                     let exchange = async {
                         let stream = connect(resolver.ip().to_string(), resolver.port()).await?;
@@ -2434,7 +2434,7 @@ async fn handle_udp_associate(
                                 let rev = Arc::clone(&fake_rev);
                                 let body = payload.1;
                                 let mux = crate::resolver::current_mux();
-                                tokio::spawn(async move {
+                                crate::context::spawn(async move {
                                     let _permit = permit;
                                     let fut = async {
                                         if let Ok(ip) = dns_resolve(&st, &name).await {

@@ -406,7 +406,7 @@ pub(crate) async fn run_wireguard(
                 for peer in ring.into_iter().take(4) {
                     let prof_clone = profile.clone();
                     let cid = identity.client_id;
-                    race_set.spawn(async move {
+                    race_set.spawn(crate::context::inherit(async move {
                         log::info!("[*] verifying cached WireGuard endpoint {peer} before reuse");
                         let r = wireguard::verify_endpoint_keep_session(
                             &wireguard::Probe {
@@ -422,7 +422,7 @@ pub(crate) async fn run_wireguard(
                         )
                         .await;
                         (peer, r)
-                    });
+                    }));
                 }
                 while let Some(joined) = race_set.join_next().await {
                     match joined {
@@ -877,7 +877,7 @@ pub(crate) async fn establish_wg(
     };
 
     log::info!("[*] [{label}] validating WireGuard tunnel with {peer} (handshake + data-plane)...");
-    let (_, session) = wireguard::verify_endpoint_keep_session(
+    let (rtt, session) = wireguard::verify_endpoint_keep_session(
         &wireguard::Probe {
             peer,
             private_key,
@@ -897,7 +897,11 @@ pub(crate) async fn establish_wg(
         })
     })?;
     log::info!("[+] [{label}] wireguard tunnel validated (end-to-end data confirmed)");
-    crate::context::set_active_endpoint("wireguard", Some(peer.to_string()), None);
+    crate::context::set_active_endpoint(
+        "wireguard",
+        Some(peer.to_string()),
+        Some(rtt.as_millis().min(u32::MAX as u128) as u32),
+    );
 
     let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
     let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());

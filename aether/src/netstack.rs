@@ -786,7 +786,7 @@ fn spawn_with_limits(
         pmtu_backoff: PMTU_INITIAL_RECOVERY,
     };
 
-    tokio::spawn(run(
+    crate::context::spawn(run(
         stack,
         cmd_rx,
         data_in_rx,

@@ -607,7 +607,7 @@ pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()
                 let udp = Arc::clone(&listener.udp);
                 let st = stack.clone();
                 let rl = Arc::clone(&rules);
-                tokio::spawn(async move {
+                crate::context::spawn(async move {
                     let _permit = permit;
                     let fakeip = use_fakeip.then_some(fakeip_pool());
                     let resp = answer_query(&packet, &st, &rl, fakeip).await;
@@ -632,7 +632,7 @@ pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()
                 };
                 let st = stack.clone();
                 let rl = Arc::clone(&rules);
-                tokio::spawn(async move {
+                crate::context::spawn(async move {
                     let _permit = permit;
                     handle_tcp_dns_client(stream, st, rl, use_fakeip).await;
                 });

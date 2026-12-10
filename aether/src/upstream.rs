@@ -720,7 +720,7 @@ async fn attach_detour_via(
         relay.relay()
     );
 
-    let task = tokio::spawn(async move {
+    let task = crate::context::spawn(async move {
         if let Err(error) = pump(shim, client, peer, relay).await {
             log::warn!("[-] the upstream udp relay for {peer} stopped: {error}");
         }

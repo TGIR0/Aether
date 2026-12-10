@@ -331,7 +331,12 @@ fn ask(path: &Path) -> Option<Vec<String>> {
 
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let state = std::env::temp_dir().join(format!(
+    let base_tmp = crate::settings::var("AETHER_CONFIG_DIR")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let state = base_tmp.join(format!(
         "aether-pt-probe-{}-{seq}-{:016x}",
         std::process::id(),
         rand::random::<u64>()
@@ -345,16 +350,26 @@ fn ask(path: &Path) -> Option<Vec<String>> {
     }
     let _cleanup = TempDirGuard(state.clone());
 
-    let mut child = Command::new(path)
-        .env("TOR_PT_MANAGED_TRANSPORT_VER", "1")
+    let mut cmd = Command::new(path);
+    cmd.env("TOR_PT_MANAGED_TRANSPORT_VER", "1")
         .env("TOR_PT_STATE_LOCATION", &state)
         .env("TOR_PT_EXIT_ON_STDIN_CLOSE", "1")
         .env("TOR_PT_CLIENT_TRANSPORTS", ASKABLE.join(","))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::process::CommandExt;
+        // Ensure a SIGKILL on the parent app never leaves an orphan PT probe child behind.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
 
     let stdout = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::channel();

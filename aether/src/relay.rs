@@ -95,7 +95,7 @@ pub(crate) async fn spawn_udp_forwarder(
 
     let up_sock = sock.clone();
     let up_peer = inner_peer.clone();
-    let up_task = tokio::spawn(async move {
+    let up_task = crate::context::spawn(async move {
         const MAX_RELAY_BATCH: usize = 32;
         let mut buf = vec![0u8; 65536];
         let mut batch: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(MAX_RELAY_BATCH);
@@ -136,7 +136,7 @@ pub(crate) async fn spawn_udp_forwarder(
 
     let down_sock = sock.clone();
     let down_peer = inner_peer.clone();
-    let down_task = tokio::spawn(async move {
+    let down_task = crate::context::spawn(async move {
         const MAX_TX_RETRIES: u32 = 200;
         while let Some((_src, first)) = udp_rx.recv().await {
             let mut pending = vec![first];

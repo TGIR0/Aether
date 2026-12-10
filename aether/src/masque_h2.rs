@@ -830,6 +830,7 @@ where
     let mut h2 = drive_until(&mut connection, h2.ready(), "h2 ready").await?;
     let req = build_connect_request(cfg)?;
 
+    let connect_ip_sent = Instant::now();
     let (resp_fut, send_stream) = h2
         .send_request(req, false)
         .map_err(|e| AetherError::Masque(format!("send_request: {e}")))?;
@@ -839,6 +840,10 @@ where
     );
 
     let response = drive_until(&mut connection, resp_fut, "await response").await?;
+    let initial_rtt_ms = connect_ip_sent
+        .elapsed()
+        .as_millis()
+        .min(u32::MAX as u128) as u32;
     let status = response.status();
     log_or_debug(
         quiet,
@@ -862,7 +867,7 @@ where
     let (sender_tx, sender_rx) = mpsc::channel::<Bytes>(16);
     let (outcome_tx, mut sender_outcome) = oneshot::channel::<Result<()>>();
     let pump_stats = Arc::clone(&stats);
-    let sender_task = tokio::spawn(async move {
+    let sender_task = crate::context::spawn(async move {
         let _ = outcome_tx.send(pump_outbound(send_stream, outbound_rx, sender_rx, pump_stats).await);
     });
     let _sender_guard = AbortOnDrop(sender_task.abort_handle());
@@ -881,6 +886,11 @@ where
         );
     } else if !ready_fired {
         ready_fired = true;
+        crate::context::set_active_endpoint(
+            "masque-h2",
+            Some(cfg.peer.to_string()),
+            Some(initial_rtt_ms),
+        );
         if let Some(tx) = ready_tx.take() {
             let _ = tx.send(());
         }
@@ -1212,6 +1222,11 @@ where
                             if validate_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
                                 ready_fired = true;
                                 validate_deadline = None;
+                                crate::context::set_active_endpoint(
+                                    "masque-h2",
+                                    Some(cfg.peer.to_string()),
+                                    Some(initial_rtt_ms),
+                                );
                                 if let Some(tx) = ready_tx.take() {
                                     let _ = tx.send(());
                                 }

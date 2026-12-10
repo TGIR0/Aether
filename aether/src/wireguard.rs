@@ -276,7 +276,7 @@ impl WgTunnel {
         let gro_r = gro_gauge.clone();
         let gso_w = gso_gauge.clone();
 
-        let recv_task = tokio::spawn(async move {
+        let recv_task = crate::context::spawn(async move {
             let mut gro_enabled = udp_offload::enable_udp_gro(&sock_r);
             gro_r.store(gro_enabled, Ordering::Relaxed);
             let mut buf = vec![0u8; MAX_PACKET];
@@ -458,7 +458,7 @@ impl WgTunnel {
             }
         });
 
-        let send_task = tokio::spawn(async move {
+        let send_task = crate::context::spawn(async move {
             let mut out_buf = vec![0u8; MAX_PACKET];
             let mut wire_scratch = Vec::with_capacity(2048);
             let mut tx_arena: Vec<u8> = Vec::with_capacity(MAX_GSO_BYTES);

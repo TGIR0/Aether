@@ -1713,7 +1713,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
     let (to_os, mut to_os_rx) = mpsc::channel::<Vec<u8>>(TUN_CHANNEL_CAPACITY);
 
     let r_fd = Arc::clone(&async_fd);
-    let reader = tokio::spawn(async move {
+    let reader = crate::context::spawn(async move {
         let mut buf = vec![0u8; MAX_IP_PACKET + 4];
         loop {
             let Ok(mut guard) = r_fd.readable().await else {
@@ -1750,7 +1750,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
     .abort_handle();
 
     let w_fd = Arc::clone(&async_fd);
-    let writer = tokio::spawn(async move {
+    let writer = crate::context::spawn(async move {
         let mut frame = Vec::with_capacity(2048);
         while let Some(pkt) = to_os_rx.recv().await {
             let af: u32 = match pkt.first().map(|b| b >> 4) {
@@ -2643,7 +2643,7 @@ pub fn spawn_net_monitor_for(
 ) -> (watch::Receiver<NetSnapshot>, tokio::task::AbortHandle) {
     let initial = local_egress_snapshot_for(peer);
     let (tx, rx) = watch::channel(initial.clone());
-    let task = tokio::spawn(async move {
+    let task = crate::context::spawn(async move {
         let mut last = initial;
         let poll = interval.max(Duration::from_millis(500));
         loop {
