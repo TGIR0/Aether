@@ -1084,26 +1084,29 @@ pub fn configured_primer() -> QuicPrimer {
     QuicPrimer::Polymorphic
 }
 
-fn build_stun_primer() -> [u8; 20] {
-    let mut pkt = [0u8; 20];
-    pkt[1] = 0x01;
-    pkt[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
-    rand::rng().fill_bytes(&mut pkt[8..20]);
-    pkt
+fn primer_explicitly_configured() -> bool {
+    crate::settings::var("AETHER_QUIC_PRIMER")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        || crate::settings::var("AETHER_QUIC_V2")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
 }
 
-fn build_zero_rtt_primer() -> [u8; 48] {
-    let mut rng = rand::rng();
-    let mut pkt = [0u8; 48];
-    pkt[0] = 0xd3;
-    pkt[1..5].copy_from_slice(&quiche::PROTOCOL_VERSION.to_be_bytes());
-    pkt[5] = 8;
-    rng.fill_bytes(&mut pkt[6..14]);
-    pkt[14] = 8;
-    rng.fill_bytes(&mut pkt[15..23]);
-    pkt[23] = 24;
-    rng.fill_bytes(&mut pkt[24..48]);
-    pkt
+fn build_stun_primer() -> Vec<u8> {
+    crate::aethernoize::build_stun_binding_request()
+}
+
+fn build_zero_rtt_primer() -> Vec<u8> {
+    crate::aethernoize::build_quic_zero_rtt()
+}
+
+fn jittered_keepalive_delay(base_secs: u64) -> Duration {
+    let base_ms = base_secs.saturating_mul(1000).max(1000);
+    let spread = (base_ms / 4).max(250);
+    let lo = base_ms.saturating_sub(spread);
+    let hi = base_ms.saturating_add(spread);
+    Duration::from_millis(rand::rng().random_range(lo..=hi))
 }
 
 async fn send_datagram_raw(sock: &UdpSocket, target: SocketAddr, pkt: &[u8]) {
@@ -1143,6 +1146,30 @@ async fn send_primer(
         QuicPrimer::V2Bait => {
             send_version_bait(sock, target, v2_wait, v2_tries).await;
         }
+    }
+}
+
+/// Coordinated pre-handshake obfuscation pipeline: avoids emitting conflicting double openers
+/// when both `--noize` and default `--quic-primer` are active.
+async fn send_pre_handshake_evasion(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    peer: SocketAddr,
+    primer: QuicPrimer,
+    noize_cfg: &NoizeConfig,
+    v2_wait: Duration,
+    v2_tries: usize,
+) {
+    if primer_explicitly_configured() {
+        if primer == QuicPrimer::Off {
+            noize::pre_handshake(sock, peer, noize_cfg).await;
+        } else {
+            send_primer(sock, target, primer, v2_wait, v2_tries).await;
+        }
+    } else if noize_cfg.is_enabled() {
+        noize::pre_handshake(sock, peer, noize_cfg).await;
+    } else {
+        send_primer(sock, target, primer, v2_wait, v2_tries).await;
     }
 }
 
@@ -1666,7 +1693,16 @@ pub async fn run(
     let init_sock = Arc::new(init_sock);
 
     let target = crate::upstream::relay_target(logical_local, peer);
-    send_primer(&init_sock, target, primer, QUIC_V2_BAIT_WAIT, 2).await;
+    send_pre_handshake_evasion(
+        &init_sock,
+        target,
+        peer,
+        primer,
+        &cfg.noize,
+        QUIC_V2_BAIT_WAIT,
+        2,
+    )
+    .await;
 
     let _timer_guard = WinTimerGuard::acquire();
     let (net_tx, mut net_rx) = mpsc::channel::<NetBatch>(net_queue().max(256));
@@ -1723,8 +1759,6 @@ pub async fn run(
     let mut ech_retried = false;
     let mut session_cached = false;
 
-    noize::pre_handshake(active_sock.as_ref(), peer, &cfg.noize).await;
-
     let mut h3_body_buf = vec![0u8; 65535];
     let mut enc_buf = Vec::with_capacity(datagram);
     let mut tx_pacer = PacedTx::new(datagram);
@@ -1743,8 +1777,8 @@ pub async fn run(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|s| s.clamp(5, 300))
         .unwrap_or(15);
-    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(keepalive_secs));
-    keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_keepalive = tokio::time::Instant::now() + jittered_keepalive_delay(keepalive_secs);
+    let mut last_user_tx = Instant::now();
 
     let mut probe_interval = tokio::time::interval(Duration::from_millis(700));
     probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1860,10 +1894,14 @@ pub async fn run(
         }
 
         tokio::select! {
-            _ = keepalive_interval.tick() => {
+            _ = tokio::time::sleep_until(next_keepalive) => {
+                next_keepalive =
+                    tokio::time::Instant::now() + jittered_keepalive_delay(keepalive_secs);
                 if conn.is_established() {
-                    if let Err(e) = conn.send_ack_eliciting() {
-                        log::debug!("keepalive ping failed: {e}");
+                    if last_user_tx.elapsed() >= Duration::from_secs((keepalive_secs / 2).max(2)) {
+                        if let Err(e) = conn.send_ack_eliciting() {
+                            log::debug!("keepalive ping failed: {e}");
+                        }
                     }
                     if log::log_enabled!(log::Level::Debug) {
                         let st = conn.stats();
@@ -1960,6 +1998,7 @@ pub async fn run(
             pkt = internals.outbound_rx.recv(), if outbound_open => {
                 match pkt {
                     Some(ip_packet) => {
+                        last_user_tx = Instant::now();
                         if !outbound_fq.push(ip_packet) {
                             bulk_aqm_drops = bulk_aqm_drops.saturating_add(1);
                         }
@@ -2904,16 +2943,16 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let start = Instant::now();
     let deadline = start + p.timeout;
 
-    send_primer(
+    send_pre_handshake_evasion(
         &sock,
         p.peer,
+        p.peer,
         configured_primer(),
+        &p.noize,
         Duration::from_millis(500),
         1,
     )
     .await;
-
-    noize::pre_handshake(&sock, p.peer, &p.noize).await;
 
     let mut tx_out = vec![0u8; MAX_DATAGRAM_SIZE];
     flush_ooo_initial_connected(&mut conn, &sock).await?;
@@ -3761,22 +3800,26 @@ mod quic_datapath_tests {
     fn primer_wire_formats_and_config_precedence() {
         let stun_a = build_stun_primer();
         let stun_b = build_stun_primer();
-        assert_eq!(stun_a.len(), 20);
-        assert_eq!(
-            &stun_a[0..8],
-            &[0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42]
-        );
+        assert!(stun_a.len() >= 20 && stun_a.len() <= 64);
+        assert_eq!(&stun_a[0..2], &[0x00, 0x01]);
+        assert_eq!(&stun_a[4..8], &[0x21, 0x12, 0xa4, 0x42]);
         assert_ne!(&stun_a[8..20], &stun_b[8..20]);
 
         let zrtt_a = build_zero_rtt_primer();
         let zrtt_b = build_zero_rtt_primer();
-        assert_eq!(zrtt_a.len(), 48);
-        assert_eq!(zrtt_a[0], 0xd3);
+        assert!(zrtt_a.len() >= 48 && zrtt_a.len() <= 220);
+        assert_eq!(zrtt_a[0] & 0xfc, 0xd0);
         assert_eq!(&zrtt_a[1..5], &quiche::PROTOCOL_VERSION.to_be_bytes());
-        assert_eq!(zrtt_a[5], 8);
-        assert_eq!(zrtt_a[14], 8);
-        assert_eq!(zrtt_a[23], 24);
+        assert!((8..=16).contains(&zrtt_a[5]));
         assert_ne!(&zrtt_a[6..14], &zrtt_b[6..14]);
+
+        let mut ka_samples = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let d = jittered_keepalive_delay(15);
+            assert!(d >= Duration::from_millis(11_250) && d <= Duration::from_millis(18_750));
+            ka_samples.insert(d.as_millis());
+        }
+        assert!(ka_samples.len() > 1, "keepalive delay must be jittered");
 
         assert_eq!(QuicPrimer::parse("stun"), Some(QuicPrimer::Stun));
         assert_eq!(QuicPrimer::parse("0rtt"), Some(QuicPrimer::ZeroRtt));
@@ -3908,11 +3951,11 @@ mod quic_datapath_tests {
             .get(&port_after)
             .cloned()
             .unwrap_or_default();
-        assert_eq!(first_on_new.len(), 20);
-        assert_eq!(
-            &first_on_new[0..8],
-            &[0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42]
-        );
+        assert!(first_on_new.len() >= 20 && first_on_new.len() <= 64);
+        assert_eq!(&first_on_new[0..2], &[0x00, 0x01]);
+        let stun_attr_len = u16::from_be_bytes([first_on_new[2], first_on_new[3]]) as usize;
+        assert_eq!(20 + stun_attr_len, first_on_new.len());
+        assert_eq!(&first_on_new[4..8], &[0x21, 0x12, 0xa4, 0x42]);
 
         server
             .inject_old_port_tx

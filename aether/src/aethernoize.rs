@@ -201,12 +201,14 @@ pub fn from_profile(name: &str) -> AetherNoizeConfig {
     }
 }
 
-/// Complete RFC 7296 IKE_SA_INIT: HDR (28B) -> SAi1 (33) -> KEi (34) -> Ni (40) -> Notify NAT-D (41).
-/// Uses AEAD proposal (ENCR_AES_GCM_16 256-bit, PRF_HMAC_SHA2_256, DH group; no INTEG per RFC 7296 §3.3).
-fn build_ikev2_init(dh_group: u16, ke_bytes: usize) -> Vec<u8> {
+/// Complete RFC 7296 IKE_SA_INIT: HDR (28B) -> SAi1 (33) -> KEi (34) -> Ni (40) -> Notify NAT-D (41)
+/// with optional second NAT_DETECTION_DESTINATION_IP (0x4005) for natural length variation.
+pub(crate) fn build_ikev2_init(dh_group: u16, ke_bytes: usize) -> Vec<u8> {
+    let mut rng = rand::rng();
     let mut initiator_spi = [0u8; 8];
-    rand::rng().fill_bytes(&mut initiator_spi);
+    rng.fill_bytes(&mut initiator_spi);
     let dh_be = dh_group.to_be_bytes();
+    let include_dst_natd = rng.random::<bool>();
 
     let sa_body: [u8; 36] = [
         0x00, 0x00, 0x00, 0x24, 0x01, 0x01, 0x00, 0x03, // Last=0, Len=36, Prop#1, IKE, SPI=0, 3 transforms
@@ -215,17 +217,24 @@ fn build_ikev2_init(dh_group: u16, ke_bytes: usize) -> Vec<u8> {
         0x00, 0x00, 0x00, 0x08, 0x04, 0x00, dh_be[0], dh_be[1], // DH Group
     ];
     let mut ke_data = vec![0u8; ke_bytes];
-    rand::rng().fill_bytes(&mut ke_data);
+    rng.fill_bytes(&mut ke_data);
     let mut nonce = [0u8; 32];
-    rand::rng().fill_bytes(&mut nonce);
-    let mut nat_hash = [0u8; 20];
-    rand::rng().fill_bytes(&mut nat_hash);
+    rng.fill_bytes(&mut nonce);
+    let mut nat_src_hash = [0u8; 20];
+    rng.fill_bytes(&mut nat_src_hash);
+    let mut nat_dst_hash = [0u8; 20];
+    rng.fill_bytes(&mut nat_dst_hash);
 
     let sa_len = (4 + sa_body.len()) as u16;
     let ke_len = (8 + ke_data.len()) as u16;
     let ni_len = (4 + nonce.len()) as u16;
-    let nat_len = (8 + nat_hash.len()) as u16;
-    let total_length = 28u32 + sa_len as u32 + ke_len as u32 + ni_len as u32 + nat_len as u32;
+    let nat_len = (8 + nat_src_hash.len()) as u16;
+    let total_length = 28u32
+        + sa_len as u32
+        + ke_len as u32
+        + ni_len as u32
+        + nat_len as u32
+        + if include_dst_natd { nat_len as u32 } else { 0 };
 
     let mut pkt = Vec::with_capacity(total_length as usize);
     // IKE Header (28B): Next=33 (SA), Version=2.0, Exchange=34 (IKE_SA_INIT), Flags=0x08 (Initiator)
@@ -247,15 +256,22 @@ fn build_ikev2_init(dh_group: u16, ke_bytes: usize) -> Vec<u8> {
     pkt.extend_from_slice(&[41, 0x00]);
     pkt.extend_from_slice(&ni_len.to_be_bytes());
     pkt.extend_from_slice(&nonce);
-    // Notify NAT_DETECTION_SOURCE_IP (type 16388 = 0x4004, next=0)
-    pkt.extend_from_slice(&[0x00, 0x00]);
+    // Notify NAT_DETECTION_SOURCE_IP (type 16388 = 0x4004)
+    pkt.extend_from_slice(&[if include_dst_natd { 41 } else { 0 }, 0x00]);
     pkt.extend_from_slice(&nat_len.to_be_bytes());
     pkt.extend_from_slice(&[0x00, 0x00, 0x40, 0x04]);
-    pkt.extend_from_slice(&nat_hash);
+    pkt.extend_from_slice(&nat_src_hash);
+    if include_dst_natd {
+        // Notify NAT_DETECTION_DESTINATION_IP (type 16389 = 0x4005, next=0)
+        pkt.extend_from_slice(&[0x00, 0x00]);
+        pkt.extend_from_slice(&nat_len.to_be_bytes());
+        pkt.extend_from_slice(&[0x00, 0x00, 0x40, 0x05]);
+        pkt.extend_from_slice(&nat_dst_hash);
+    }
     pkt
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in data {
         crc ^= b as u32;
@@ -270,43 +286,130 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// RFC 5389/8489 STUN Binding Request with SOFTWARE and valid CRC-32 FINGERPRINT attributes.
-fn build_stun_binding_request() -> Vec<u8> {
+const STUN_SOFTWARE_LABELS: &[&[u8]] = &[
+    b"libwebrtc",
+    b"Chrome/154",
+    b"Coturn-4.6",
+    b"pion/stun",
+    b"Mozilla/160",
+];
+
+/// RFC 5389/8489 STUN Binding Request with variable real-world shapes:
+/// bare 20B, FINGERPRINT-only 28B, or rotated SOFTWARE + CRC-32 FINGERPRINT (36..56B).
+pub(crate) fn build_stun_binding_request() -> Vec<u8> {
+    let mut rng = rand::rng();
     let mut txid = [0u8; 12];
-    rand::rng().fill_bytes(&mut txid);
-    let mut pkt = Vec::with_capacity(40);
+    rng.fill_bytes(&mut txid);
+    let shape: u8 = rng.random_range(0..3);
+
+    let mut attrs = Vec::with_capacity(32);
+    if shape == 2 {
+        let label = STUN_SOFTWARE_LABELS[rng.random_range(0..STUN_SOFTWARE_LABELS.len())];
+        attrs.extend_from_slice(&[0x80, 0x22]); // SOFTWARE
+        attrs.extend_from_slice(&(label.len() as u16).to_be_bytes());
+        attrs.extend_from_slice(label);
+        let pad = (4 - (label.len() % 4)) % 4;
+        attrs.resize(attrs.len() + pad, 0);
+    }
+    let with_fingerprint = shape >= 1;
+    let total_attr_len = attrs.len() + if with_fingerprint { 8 } else { 0 };
+
+    let mut pkt = Vec::with_capacity(20 + total_attr_len);
     pkt.extend_from_slice(&[0x00, 0x01]); // Binding Request
-    pkt.extend_from_slice(&20u16.to_be_bytes()); // Attributes length (12B SOFTWARE + 8B FINGERPRINT)
+    pkt.extend_from_slice(&(total_attr_len as u16).to_be_bytes());
     pkt.extend_from_slice(&0x2112_a442u32.to_be_bytes()); // Magic cookie
     pkt.extend_from_slice(&txid);
-    pkt.extend_from_slice(&[0x80, 0x22, 0x00, 0x08]); // SOFTWARE (len 8)
-    pkt.extend_from_slice(b"WebRTC/1");
-    let fp = crc32_ieee(&pkt) ^ 0x5354_554e;
-    pkt.extend_from_slice(&[0x80, 0x28, 0x00, 0x04]); // FINGERPRINT (len 4)
-    pkt.extend_from_slice(&fp.to_be_bytes());
+    pkt.extend_from_slice(&attrs);
+    if with_fingerprint {
+        let fp = crc32_ieee(&pkt) ^ 0x5354_554e;
+        pkt.extend_from_slice(&[0x80, 0x28, 0x00, 0x04]); // FINGERPRINT (len 4)
+        pkt.extend_from_slice(&fp.to_be_bytes());
+    }
     pkt
 }
 
-/// RFC 5389 STUN Binding Indication (20B) used by WebRTC/ICE for NAT keepalive.
-fn build_stun_binding_indication() -> Vec<u8> {
+/// RFC 5389 STUN Binding Indication (20B or 28B with CRC-32 FINGERPRINT).
+pub(crate) fn build_stun_binding_indication() -> Vec<u8> {
+    let mut rng = rand::rng();
     let mut txid = [0u8; 12];
-    rand::rng().fill_bytes(&mut txid);
-    let mut pkt = Vec::with_capacity(20);
-    pkt.extend_from_slice(&[0x00, 0x11, 0x00, 0x00]); // Binding Indication, length 0
+    rng.fill_bytes(&mut txid);
+    let with_fp = rng.random::<bool>();
+    let attr_len: u16 = if with_fp { 8 } else { 0 };
+    let mut pkt = Vec::with_capacity(20 + attr_len as usize);
+    pkt.extend_from_slice(&[0x00, 0x11]); // Binding Indication
+    pkt.extend_from_slice(&attr_len.to_be_bytes());
     pkt.extend_from_slice(&0x2112_a442u32.to_be_bytes());
     pkt.extend_from_slice(&txid);
+    if with_fp {
+        let fp = crc32_ieee(&pkt) ^ 0x5354_554e;
+        pkt.extend_from_slice(&[0x80, 0x28, 0x00, 0x04]);
+        pkt.extend_from_slice(&fp.to_be_bytes());
+    }
     pkt
 }
 
-/// RFC 6347 DTLS 1.2 WebRTC ClientHello (`16 fe fd`) with `use_srtp` extension.
-fn build_dtls12_client_hello() -> Vec<u8> {
-    let mut random = [0u8; 32];
-    rand::rng().fill_bytes(&mut random);
+/// RFC 9000 §17.2.3 QUIC v1 0-RTT Long Header with variable CID lengths and payload size (48..220B).
+pub(crate) fn build_quic_zero_rtt() -> Vec<u8> {
+    let mut rng = rand::rng();
+    let dcid_len = rng.random_range(8..=16usize);
+    let scid_len = rng.random_range(0..=8usize);
+    let payload_len = rng.random_range(32..=180usize);
+    let mut pkt = Vec::with_capacity(7 + dcid_len + scid_len + 2 + payload_len);
+    pkt.push(0xd0 | (rng.random::<u8>() & 0x03)); // Long Header, Fixed=1, Type=01 (0-RTT)
+    pkt.extend_from_slice(&0x0000_0001u32.to_be_bytes()); // QUIC v1
+    pkt.push(dcid_len as u8);
+    let dcid_start = pkt.len();
+    pkt.resize(dcid_start + dcid_len, 0);
+    rng.fill_bytes(&mut pkt[dcid_start..]);
+    pkt.push(scid_len as u8);
+    if scid_len > 0 {
+        let scid_start = pkt.len();
+        pkt.resize(scid_start + scid_len, 0);
+        rng.fill_bytes(&mut pkt[scid_start..]);
+    }
+    // 2-byte QUIC variable-length integer for Length (valid for 0..=16383)
+    pkt.extend_from_slice(&((payload_len as u16) | 0x4000).to_be_bytes());
+    let pay_start = pkt.len();
+    pkt.resize(pay_start + payload_len, 0);
+    rng.fill_bytes(&mut pkt[pay_start..]);
+    pkt
+}
 
-    let mut body = Vec::with_capacity(96);
+/// RFC 9000 §17.3 QUIC 1-RTT Short Header decoy (fixed bit = 1, never Long Header).
+pub(crate) fn build_quic_short_header_decoy(min_len: usize, max_len: usize) -> Vec<u8> {
+    let mut rng = rand::rng();
+    let lo = min_len.max(36);
+    let hi = max_len.max(lo);
+    let len = if hi == lo {
+        lo
+    } else {
+        rng.random_range(lo..=hi)
+    };
+    let mut pkt = vec![0u8; len];
+    rng.fill_bytes(&mut pkt);
+    pkt[0] = 0x40 | (pkt[0] & 0x3f);
+    pkt
+}
+
+/// RFC 6347 DTLS 1.2 WebRTC ClientHello (`16 fe fd`) with `use_srtp` and natural length variation.
+pub(crate) fn build_dtls12_client_hello() -> Vec<u8> {
+    let mut rng = rand::rng();
+    let mut random = [0u8; 32];
+    rng.fill_bytes(&mut random);
+    let with_session_id = rng.random::<bool>();
+    let pad_ext_len: usize = rng.random_range(0..=48);
+
+    let mut body = Vec::with_capacity(160 + pad_ext_len);
     body.extend_from_slice(&[0xfe, 0xfd]); // DTLS 1.2
     body.extend_from_slice(&random);
-    body.push(0); // session_id_len
+    if with_session_id {
+        body.push(32);
+        let sid_start = body.len();
+        body.resize(sid_start + 32, 0);
+        rng.fill_bytes(&mut body[sid_start..]);
+    } else {
+        body.push(0); // session_id_len
+    }
     body.push(0); // cookie_len
     let ciphers: [u16; 4] = [0xc02b, 0xc02f, 0xcca9, 0xcca8];
     body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
@@ -314,14 +417,21 @@ fn build_dtls12_client_hello() -> Vec<u8> {
         body.extend_from_slice(&c.to_be_bytes());
     }
     body.extend_from_slice(&[0x01, 0x00]); // compression: null
-    let exts: &[u8] = &[
+    let base_exts: &[u8] = &[
         0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17, // supported_groups: x25519, p256
         0x00, 0x0b, 0x00, 0x02, 0x01, 0x00, // ec_point_formats: uncompressed
         0x00, 0x0e, 0x00, 0x05, 0x00, 0x02, 0x00, 0x07, 0x00, // use_srtp: AEAD_AES_128_GCM
         0x00, 0x17, 0x00, 0x00, // extended_master_secret
     ];
-    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
-    body.extend_from_slice(exts);
+    let total_exts_len = base_exts.len() + if pad_ext_len > 0 { 4 + pad_ext_len } else { 0 };
+    body.extend_from_slice(&(total_exts_len as u16).to_be_bytes());
+    body.extend_from_slice(base_exts);
+    if pad_ext_len > 0 {
+        // RFC 7685 TLS Padding extension (type 0x0015, zero-filled)
+        body.extend_from_slice(&0x0015u16.to_be_bytes());
+        body.extend_from_slice(&(pad_ext_len as u16).to_be_bytes());
+        body.resize(body.len() + pad_ext_len, 0);
+    }
 
     let bl = body.len() as u32;
     let mut hs = Vec::with_capacity(12 + body.len());
@@ -342,13 +452,17 @@ fn build_dtls12_client_hello() -> Vec<u8> {
     rec
 }
 
-/// RFC 3550 short RTCP Receiver Report (28B) matching a DTLS/WebRTC session keepalive.
-fn build_rtcp_keepalive() -> Vec<u8> {
-    let mut pkt = vec![0u8; 28];
+/// RFC 3550 short RTCP Receiver Report (28..52B) matching a DTLS/WebRTC session keepalive.
+pub(crate) fn build_rtcp_keepalive() -> Vec<u8> {
+    let mut rng = rand::rng();
+    let extra_words = rng.random_range(0..=6usize);
+    let len = 28 + extra_words * 4;
+    let mut pkt = vec![0u8; len];
     pkt[0] = 0x80; // V=2, P=0, RC=0
     pkt[1] = 201; // PT=201 (RTCP Receiver Report)
-    pkt[2..4].copy_from_slice(&6u16.to_be_bytes()); // length in 32-bit words minus 1 (7 words = 28B)
-    rand::rng().fill_bytes(&mut pkt[4..]);
+    let words_minus_one = ((len / 4) - 1) as u16;
+    pkt[2..4].copy_from_slice(&words_minus_one.to_be_bytes());
+    rng.fill_bytes(&mut pkt[4..]);
     pkt
 }
 
@@ -469,22 +583,49 @@ fn build_quic_v1_initial(sni: &str) -> Vec<u8> {
     pkt
 }
 
-/// RFC 1035 DNS A query with EDNS0 OPT record.
-fn build_dns_query() -> Vec<u8> {
-    let txid: u16 = rand::random();
-    let mut q = Vec::with_capacity(48);
-    q.extend_from_slice(&txid.to_be_bytes());
+const DNS_DECOY_DOMAINS: &[&str] = &[
+    "ocsp.digicert.com",
+    "time.apple.com",
+    "crl.globalsign.com",
+    "ocsp.sectigo.com",
+    "www.cloudflare.com",
+];
+
+/// RFC 1035 DNS A query with rotated benign domain and optional RFC 7830 EDNS0 padding.
+pub(crate) fn build_dns_query() -> Vec<u8> {
+    let mut rng = rand::rng();
+    let domain = DNS_DECOY_DOMAINS[rng.random_range(0..DNS_DECOY_DOMAINS.len())];
+    let pad_len: usize = if rng.random::<bool>() {
+        rng.random_range(8..=48)
+    } else {
+        0
+    };
+    // Keep txid high byte outside WG types (1..=4) and QUIC Long Header (>= 0xc0).
+    let txid_hi = rng.random_range(0x10..=0x7fu8);
+    let txid_lo: u8 = rng.random();
+    let mut q = Vec::with_capacity(48 + domain.len() + pad_len);
+    q.extend_from_slice(&[txid_hi, txid_lo]);
     q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
-    q.extend_from_slice(&[
-        3, b'w', b'w', b'w', 10, b'c', b'l', b'o', b'u', b'd', b'f', b'l', b'a', b'r', b'e', 3,
-        b'c', b'o', b'm', 0, 0x00, 0x01, 0x00, 0x01, // EDNS0 OPT (4096 UDP payload)
-        0x00, 0x00, 0x29, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ]);
+    for label in domain.split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0x00);
+    q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+    // EDNS0 OPT record (UDP payload 1232)
+    let rdlen: u16 = if pad_len > 0 { (4 + pad_len) as u16 } else { 0 };
+    q.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00]);
+    q.extend_from_slice(&rdlen.to_be_bytes());
+    if pad_len > 0 {
+        q.extend_from_slice(&12u16.to_be_bytes()); // EDNS0 Padding option (RFC 7830)
+        q.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        q.resize(q.len() + pad_len, 0);
+    }
     q
 }
 
 /// RFC 5905 NTPv4 48-byte client request.
-fn build_ntp_v4_request() -> Vec<u8> {
+pub(crate) fn build_ntp_v4_request() -> Vec<u8> {
     let mut pkt = vec![0u8; 48];
     pkt[0] = 0x23; // LI=0, VN=4, Mode=3 (Client)
     let secs = SystemTime::now()
@@ -498,25 +639,77 @@ fn build_ntp_v4_request() -> Vec<u8> {
     pkt
 }
 
-/// Generates a non-WireGuard padding packet whose first byte is outside `1..=4` and whose length
-/// never collides with WireGuard control/keepalive lengths (32, 64, 92, 148).
-fn safe_pad_packet(min_size: usize, max_size: usize) -> Vec<u8> {
+const PRINTABLE_ASCII: &[u8] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-._~/:=?& ";
+
+/// Generates an entropy-safe padding packet that stays below fully-encrypted UDP classifier
+/// thresholds (printable-ASCII weighted, zero `0x0d0a0d0a`), never starts with WireGuard
+/// message types `1..=4`, never uses WireGuard signature lengths `{32, 64, 92, 148}`, and
+/// never collides with QUIC Long Header bits (`0xc0`).
+pub(crate) fn safe_pad_packet(min_size: usize, max_size: usize) -> Vec<u8> {
+    let mut rng = rand::rng();
     let lo = min_size.max(24);
     let hi = max_size.max(lo);
     let mut size = if hi == lo {
         lo
     } else {
-        rand::rng().random_range(lo..=hi)
+        rng.random_range(lo..=hi)
     };
     if WG_SIGNATURE_LENS.contains(&size) {
         size += 5;
     }
     let mut buf = vec![0u8; size];
-    rand::rng().fill_bytes(&mut buf);
-    if (1..=4).contains(&buf[0]) {
-        buf[0] = buf[0].wrapping_add(0x40);
+    // Printable ASCII prefix + weighted body satisfies USENIX '23 Ex1-Ex5 exemptions
+    // (printable ASCII > 50%, first 6+ bytes printable) while keeping byte 0 in 0x30..0x7a.
+    for b in &mut buf {
+        *b = PRINTABLE_ASCII[rng.random_range(0..PRINTABLE_ASCII.len())];
+    }
+    // Guarantee byte 0 never collides with WG (1..=4) or QUIC Long Header (>= 0xc0).
+    if (1..=4).contains(&buf[0]) || (buf[0] & 0xc0) == 0xc0 {
+        buf[0] = b'a';
     }
     buf
+}
+
+/// Protocol-coherent follow-up packet for clearing multi-packet stateful DPI windows without
+/// emitting raw high-entropy noise.
+pub(crate) fn build_followup_packet(
+    protocol: DecoyProtocol,
+    min_size: usize,
+    max_size: usize,
+) -> Vec<u8> {
+    let mut rng = rand::rng();
+    match protocol {
+        DecoyProtocol::Stun => {
+            if rng.random::<bool>() {
+                build_stun_binding_indication()
+            } else {
+                safe_pad_packet(min_size, max_size)
+            }
+        }
+        DecoyProtocol::Dtls12 => {
+            if rng.random::<bool>() {
+                build_rtcp_keepalive()
+            } else {
+                safe_pad_packet(min_size, max_size)
+            }
+        }
+        DecoyProtocol::Dns => {
+            if rng.random::<bool>() {
+                build_dns_query()
+            } else {
+                safe_pad_packet(min_size, max_size)
+            }
+        }
+        DecoyProtocol::QuicInitial => {
+            if rng.random::<bool>() {
+                build_quic_short_header_decoy(min_size, max_size)
+            } else {
+                safe_pad_packet(min_size, max_size)
+            }
+        }
+        _ => safe_pad_packet(min_size, max_size),
+    }
 }
 
 fn build_opener_packet(protocol: DecoyProtocol) -> Option<Vec<u8>> {
@@ -579,7 +772,7 @@ pub async fn apply_obfuscation(sock: &UdpSocket, _peer: SocketAddr, cfg: &Aether
 
     for _ in 0..cfg.pre_pad_count {
         sleep_jitter(1, 3).await;
-        let pad = safe_pad_packet(cfg.pad_min, cfg.pad_max);
+        let pad = build_followup_packet(cfg.protocol, cfg.pad_min, cfg.pad_max);
         send_connected(sock, &pad).await;
     }
 
@@ -596,7 +789,7 @@ pub async fn send_post_handshake_junk(
     }
     for _ in 0..cfg.jc_after_hs {
         sleep_jitter(2, 6).await;
-        let pad = safe_pad_packet(cfg.pad_min, cfg.pad_max);
+        let pad = build_followup_packet(cfg.protocol, cfg.pad_min, cfg.pad_max);
         send_connected(sock, &pad).await;
     }
 }
@@ -660,36 +853,74 @@ mod tests {
             assert_eq!(pkt[ni_off], 41, "Nonce next payload must be Notify (41)");
             let ni_len = u16::from_be_bytes([pkt[ni_off + 2], pkt[ni_off + 3]]) as usize;
             let nat_off = ni_off + ni_len;
-            assert_eq!(pkt[nat_off], 0, "Notify must be final payload");
             let nat_len = u16::from_be_bytes([pkt[nat_off + 2], pkt[nat_off + 3]]) as usize;
-            assert_eq!(nat_off + nat_len, pkt.len());
+            if pkt[nat_off] == 41 {
+                let nat2_off = nat_off + nat_len;
+                assert_eq!(pkt[nat2_off], 0, "second Notify must be final payload");
+                let nat2_len = u16::from_be_bytes([pkt[nat2_off + 2], pkt[nat2_off + 3]]) as usize;
+                assert_eq!(nat2_off + nat2_len, pkt.len());
+            } else {
+                assert_eq!(pkt[nat_off], 0, "Notify must be final payload");
+                assert_eq!(nat_off + nat_len, pkt.len());
+            }
         }
     }
 
     #[test]
     fn dtls12_quic_stun_dns_ntp_openers_match_rfc_wire_formats() {
-        let dtls = build_dtls12_client_hello();
-        assert_eq!(dtls[0], 0x16);
-        assert_eq!(&dtls[1..3], &[0xfe, 0xfd]);
-        let rec_len = u16::from_be_bytes([dtls[11], dtls[12]]) as usize;
-        assert_eq!(13 + rec_len, dtls.len());
-        assert_eq!(dtls[13], 0x01, "DTLS ClientHello");
+        let mut dtls_lens = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let dtls = build_dtls12_client_hello();
+            assert_eq!(dtls[0], 0x16);
+            assert_eq!(&dtls[1..3], &[0xfe, 0xfd]);
+            let rec_len = u16::from_be_bytes([dtls[11], dtls[12]]) as usize;
+            assert_eq!(13 + rec_len, dtls.len());
+            assert_eq!(dtls[13], 0x01, "DTLS ClientHello");
+            dtls_lens.insert(dtls.len());
+        }
+        assert!(dtls_lens.len() > 1, "DTLS opener length should vary");
 
         let quic = build_quic_v1_initial("www.cloudflare.com");
         assert_eq!(quic.len(), 1200, "RFC 9000 §14.1 minimum Initial UDP size");
         assert_eq!(quic[0] & 0xf0, 0xc0, "QUIC Long Header Initial");
         assert_eq!(&quic[1..5], &[0x00, 0x00, 0x00, 0x01], "QUIC v1");
 
-        let stun = build_stun_binding_request();
-        assert_eq!(stun.len(), 40);
-        assert_eq!(&stun[0..2], &[0x00, 0x01]);
-        assert_eq!(&stun[4..8], &0x2112_a442u32.to_be_bytes());
-        let expected_fp = crc32_ieee(&stun[..32]) ^ 0x5354_554e;
-        assert_eq!(&stun[36..40], &expected_fp.to_be_bytes());
+        let mut zrtt_lens = std::collections::HashSet::new();
+        for _ in 0..24 {
+            let zrtt = build_quic_zero_rtt();
+            assert_eq!(zrtt[0] & 0xfc, 0xd0, "QUIC 0-RTT Long Header");
+            assert_eq!(&zrtt[1..5], &[0x00, 0x00, 0x00, 0x01], "QUIC v1");
+            assert!(zrtt.len() >= 48 && zrtt.len() <= 220);
+            zrtt_lens.insert(zrtt.len());
+        }
+        assert!(zrtt_lens.len() > 1, "0-RTT opener length should vary");
 
-        let dns = build_dns_query();
-        assert_eq!(&dns[2..6], &[0x01, 0x00, 0x00, 0x01]);
-        assert_eq!(&dns[10..12], &[0x00, 0x01], "EDNS0 OPT ARCOUNT=1");
+        let mut stun_lens = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let stun = build_stun_binding_request();
+            assert!(stun.len() >= 20 && stun.len() <= 64);
+            assert_eq!(&stun[0..2], &[0x00, 0x01]);
+            let attr_len = u16::from_be_bytes([stun[2], stun[3]]) as usize;
+            assert_eq!(20 + attr_len, stun.len());
+            assert_eq!(&stun[4..8], &0x2112_a442u32.to_be_bytes());
+            if stun.len() >= 28
+                && stun[stun.len() - 8..stun.len() - 4] == [0x80, 0x28, 0x00, 0x04]
+            {
+                let expected_fp = crc32_ieee(&stun[..stun.len() - 8]) ^ 0x5354_554e;
+                assert_eq!(&stun[stun.len() - 4..], &expected_fp.to_be_bytes());
+            }
+            stun_lens.insert(stun.len());
+        }
+        assert!(stun_lens.len() > 1, "STUN opener shape should vary");
+
+        let mut dns_lens = std::collections::HashSet::new();
+        for _ in 0..24 {
+            let dns = build_dns_query();
+            assert_eq!(&dns[2..6], &[0x01, 0x00, 0x00, 0x01]);
+            assert_eq!(&dns[10..12], &[0x00, 0x01], "EDNS0 OPT ARCOUNT=1");
+            dns_lens.insert(dns.len());
+        }
+        assert!(dns_lens.len() > 1, "DNS decoy length should vary");
 
         let ntp = build_ntp_v4_request();
         assert_eq!(ntp.len(), 48);
@@ -705,11 +936,17 @@ mod tests {
                 "pad first byte collided with WG type: {}",
                 p[0]
             );
+            assert_ne!(p[0] & 0xc0, 0xc0, "pad must not collide with QUIC Long Header");
             assert!(
                 !WG_SIGNATURE_LENS.contains(&p.len()),
                 "pad length collided with WG size: {}",
                 p.len()
             );
+            assert!(
+                p.iter().all(|&b| (0x20..=0x7e).contains(&b)),
+                "entropy-safe pad must stay printable ASCII"
+            );
+            assert!(!p.windows(4).any(|w| w == [0x0d, 0x0a, 0x0d, 0x0a]));
         }
     }
 
@@ -721,10 +958,10 @@ mod tests {
             Some(vec![0xff])
         );
         let stun_ka = build_keepalive_decoy(DecoyProtocol::Stun).unwrap();
-        assert_eq!(stun_ka.len(), 20);
+        assert!(stun_ka.len() == 20 || stun_ka.len() == 28);
         assert_eq!(&stun_ka[0..2], &[0x00, 0x11]);
         let dtls_ka = build_keepalive_decoy(DecoyProtocol::Dtls12).unwrap();
-        assert_eq!(dtls_ka.len(), 28);
+        assert!(dtls_ka.len() >= 28 && dtls_ka.len().is_multiple_of(4));
         assert_eq!(dtls_ka[1], 201);
         let quic_ka = build_keepalive_decoy(DecoyProtocol::QuicInitial).unwrap();
         assert_eq!(quic_ka[0] & 0xc0, 0x40);

@@ -114,6 +114,8 @@ pub struct TransportProfile {
     #[serde(default = "default_frag_mode")]
     pub frag_mode: String,
     #[serde(default)]
+    pub noize_profile: String,
+    #[serde(default)]
     pub rtt_ms: u64,
 }
 
@@ -134,6 +136,22 @@ impl TransportProfile {
         family_matches
             && matches!(self.transport.as_str(), "h2" | "h3")
             && matches!(self.frag_mode.as_str(), "off" | "sni" | "chunk")
+            && matches!(
+                self.noize_profile.as_str(),
+                "" | "off"
+                    | "light"
+                    | "stealth"
+                    | "firewall"
+                    | "balanced"
+                    | "gfw"
+                    | "aggressive"
+                    | "stun"
+                    | "0rtt"
+                    | "dtls"
+                    | "dns"
+                    | "ntp"
+                    | "ikev2"
+            )
     }
 
     pub fn peer_addr(&self) -> Option<SocketAddr> {
@@ -215,6 +233,7 @@ pub struct StrategyWave {
     pub ports: Vec<u16>,
     pub snis: Vec<String>,
     pub frag_mode: &'static str,
+    pub noize_profile: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,9 +273,18 @@ pub fn build_waves(
         waves.push(StrategyWave {
             label: "h3-dedicated",
             transport: "h3",
+            ports: h3_ports.clone(),
+            snis: snis.iter().take(2).cloned().collect(),
+            frag_mode: "off",
+            noize_profile: "stealth",
+        });
+        waves.push(StrategyWave {
+            label: "h3-aggressive",
+            transport: "h3",
             ports: h3_ports,
             snis: snis.iter().take(2).cloned().collect(),
             frag_mode: "off",
+            noize_profile: "gfw",
         });
     }
     if transport_pref != TransportPreference::H3Only {
@@ -266,6 +294,7 @@ pub fn build_waves(
             ports: h2_dedicated,
             snis: snis.iter().take(4).cloned().collect(),
             frag_mode: "off",
+            noize_profile: "",
         });
         waves.push(StrategyWave {
             label: "h2-sni-fragment",
@@ -273,6 +302,7 @@ pub fn build_waves(
             ports: h2_all.clone(),
             snis: snis.iter().take(4).cloned().collect(),
             frag_mode: "sni",
+            noize_profile: "",
         });
         waves.push(StrategyWave {
             label: "h2-chunk-fragment",
@@ -280,6 +310,7 @@ pub fn build_waves(
             ports: h2_all,
             snis: snis.iter().take(4).cloned().collect(),
             frag_mode: "chunk",
+            noize_profile: "",
         });
     }
     waves
@@ -292,6 +323,14 @@ pub fn apply_profile_settings(profile: &TransportProfile) {
     );
     if !profile.sni.is_empty() {
         crate::settings::set("AETHER_MASQUE_SNI", &profile.sni);
+    }
+    if profile.transport == "h3" && !profile.noize_profile.is_empty() {
+        crate::settings::set("AETHER_NOIZE", &profile.noize_profile);
+        if profile.noize_profile == "gfw" || profile.noize_profile == "aggressive" {
+            crate::settings::set("AETHER_QUIC_OOO_INIT", "1");
+        } else {
+            crate::settings::remove("AETHER_QUIC_OOO_INIT");
+        }
     }
     match profile.frag_mode.as_str() {
         "sni" => {
@@ -491,12 +530,30 @@ async fn probe_wave_step(
         .collect()
 }
 
+fn effective_noize_for_profile(
+    profile: &TransportProfile,
+    user_noize: Option<&str>,
+    fallback: &noize::NoizeConfig,
+) -> (String, noize::NoizeConfig) {
+    if let Some(pinned) = user_noize {
+        return (pinned.to_string(), noize::from_profile(pinned));
+    }
+    if !profile.noize_profile.is_empty() {
+        return (
+            profile.noize_profile.clone(),
+            noize::from_profile(&profile.noize_profile),
+        );
+    }
+    ("firewall".to_string(), fallback.clone())
+}
+
 async fn discover_profile(
     identity: &account::Identity,
     ip_families: &[&str],
     waves: &[StrategyWave],
     start_wave: usize,
     forced_peer: Option<SocketAddr>,
+    user_noize: Option<&str>,
     noize_cfg: &noize::NoizeConfig,
 ) -> Option<(TransportProfile, usize, Vec<(SocketAddr, u64)>)> {
     if waves.is_empty() || ip_families.is_empty() {
@@ -510,12 +567,22 @@ async fn discover_profile(
             if peers.is_empty() {
                 continue;
             }
+            let wave_noize = if let Some(pinned) = user_noize {
+                if wave.label == "h3-aggressive" {
+                    "gfw".to_string()
+                } else {
+                    pinned.to_string()
+                }
+            } else {
+                wave.noize_profile.to_string()
+            };
             log::info!(
-                "[*] auto wave {} ({}/{}, frag={}): probing {} candidate(s)",
+                "[*] auto wave {} ({}/{}, frag={}, noize={}): probing {} candidate(s)",
                 wave.label,
                 ip_family,
                 wave.transport,
                 wave.frag_mode,
+                if wave_noize.is_empty() { "-" } else { wave_noize.as_str() },
                 peers.len()
             );
             for sni in &wave.snis {
@@ -525,10 +592,13 @@ async fn discover_profile(
                     peer: peers[0].to_string(),
                     sni: sni.clone(),
                     frag_mode: wave.frag_mode.to_string(),
+                    noize_profile: wave_noize.clone(),
                     rtt_ms: 0,
                 };
                 apply_profile_settings(&probe_profile);
-                let winners = probe_wave_step(identity, &peers, noize_cfg).await;
+                let (_, step_noize) =
+                    effective_noize_for_profile(&probe_profile, None, noize_cfg);
+                let winners = probe_wave_step(identity, &peers, &step_noize).await;
                 if let Some(&(winner, rtt_ms)) = winners.first() {
                     let profile = TransportProfile {
                         peer: winner.to_string(),
@@ -567,6 +637,10 @@ pub(crate) async fn run(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let ip_families = configured_ip_families(ip_auto_v6, forced_peer);
+    let user_noize = crate::settings::var("AETHER_NOIZE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let (noize_profile, noize_cfg) = configured_noize();
     let profile_file = strategy_path(&lastconn_path);
     let waves = build_waves(transport_pref, user_sni.as_deref(), forced_peer);
@@ -597,11 +671,13 @@ pub(crate) async fn run(
                     saved.frag_mode
                 );
                 apply_profile_settings(&saved);
+                let (_, verify_noize) =
+                    effective_noize_for_profile(&saved, user_noize.as_deref(), &noize_cfg);
                 if let Some(live_rtt_dur) = quick_verify_masque_peer_rtt(
                     &identity,
                     peer,
                     tls::session_ech(),
-                    noize_cfg.clone(),
+                    verify_noize,
                 )
                 .await
                 {
@@ -639,18 +715,24 @@ pub(crate) async fn run(
                 &waves,
                 next_wave,
                 forced_peer,
+                user_noize.as_deref(),
                 &noize_cfg,
             )
             .await
             {
                 Some((found, idx, winners)) => {
                     log::info!(
-                        "[+] auto selected transport: {}/{} peer={} sni={} frag={} ({}ms)",
+                        "[+] auto selected transport: {}/{} peer={} sni={} frag={} noize={} ({}ms)",
                         found.ip_family,
                         found.transport,
                         found.peer,
                         found.sni,
                         found.frag_mode,
+                        if found.noize_profile.is_empty() {
+                            noize_profile.as_str()
+                        } else {
+                            found.noize_profile.as_str()
+                        },
                         found.rtt_ms
                     );
                     save_profile(&profile_file, &found);
@@ -659,12 +741,17 @@ pub(crate) async fn run(
                     } else {
                         lastconn::CARRIER_MASQUE_H3
                     };
+                    let save_noize = if found.noize_profile.is_empty() {
+                        noize_profile.as_str()
+                    } else {
+                        found.noize_profile.as_str()
+                    };
                     if forced_peer.is_none() {
                         for &(addr, rtt_ms) in winners.iter().take(3).rev() {
                             lastconn::save_with_rtt(
                                 &lastconn_path,
                                 &addr.to_string(),
-                                &noize_profile,
+                                save_noize,
                                 carrier,
                                 Some(rtt_ms),
                             );
@@ -697,12 +784,14 @@ pub(crate) async fn run(
 
         let started = Instant::now();
         let extra_peers = h2_pool_extra_peers(&lastconn_path, peer, forced_peer.is_some());
+        let (_, run_noize) =
+            effective_noize_for_profile(&profile, user_noize.as_deref(), &noize_cfg);
         let ended = run_masque_tunnel_with_peers(
             &identity,
             peer,
             &extra_peers,
             tls::session_ech(),
-            noize_cfg.clone(),
+            run_noize,
             &listeners,
         )
         .await;
@@ -753,6 +842,8 @@ mod tests {
             "AETHER_MASQUE_H2_FRAGMENT_SIZE",
             "AETHER_MASQUE_H2_FRAGMENT_DELAY",
             "AETHER_TLS_GROUPS",
+            "AETHER_NOIZE",
+            "AETHER_QUIC_OOO_INIT",
         ] {
             crate::settings::remove(key);
         }
@@ -766,6 +857,7 @@ mod tests {
             peer: "162.159.199.2:4443".into(),
             sni: "chatgpt.com".into(),
             frag_mode: "sni".into(),
+            noize_profile: "stealth".into(),
             rtt_ms: 88,
         };
         assert!(profile.is_valid());
@@ -837,14 +929,17 @@ mod tests {
     #[test]
     fn build_waves_orders_escalation_and_honors_user_preferences() {
         let all = build_waves(TransportPreference::Any, None, None);
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 5);
         assert_eq!(all[0].label, "h3-dedicated");
-        assert_eq!(all[1].label, "h2-dedicated-clean");
-        assert_eq!(all[1].ports, vec![4443, 8095]);
-        assert_eq!(all[2].label, "h2-sni-fragment");
-        assert_eq!(all[2].frag_mode, "sni");
-        assert_eq!(all[3].label, "h2-chunk-fragment");
-        assert_eq!(all[3].frag_mode, "chunk");
+        assert_eq!(all[0].noize_profile, "stealth");
+        assert_eq!(all[1].label, "h3-aggressive");
+        assert_eq!(all[1].noize_profile, "gfw");
+        assert_eq!(all[2].label, "h2-dedicated-clean");
+        assert_eq!(all[2].ports, vec![4443, 8095]);
+        assert_eq!(all[3].label, "h2-sni-fragment");
+        assert_eq!(all[3].frag_mode, "sni");
+        assert_eq!(all[4].label, "h2-chunk-fragment");
+        assert_eq!(all[4].frag_mode, "chunk");
 
         let h2_only = build_waves(
             TransportPreference::H2Only,
@@ -857,7 +952,9 @@ mod tests {
         assert_eq!(h2_only[0].snis[0], "custom.example.com");
 
         let h3_only = build_waves(TransportPreference::H3Only, None, None);
-        assert_eq!(h3_only.len(), 1);
+        assert_eq!(h3_only.len(), 2);
+        assert_eq!(h3_only[0].label, "h3-dedicated");
+        assert_eq!(h3_only[1].label, "h3-aggressive");
         assert!(h3_only.iter().all(|w| w.transport == "h3"));
     }
 
@@ -872,6 +969,7 @@ mod tests {
             peer: "[2606:4700:103::1]:4443".into(),
             sni: "chatgpt.com".into(),
             frag_mode: "sni".into(),
+            noize_profile: String::new(),
             rtt_ms: 42,
         };
         assert!(profile_matches_constraints(
@@ -973,8 +1071,15 @@ mod tests {
             peer: "162.159.199.2:4443".into(),
             sni: "chatgpt.com".into(),
             frag_mode: "chunk".into(),
+            noize_profile: String::new(),
             rtt_ms: 55,
         };
+        // Legacy strategy.toml without `noize_profile` must remain valid.
+        let legacy_parsed = parse_profile(
+            "ip_family = \"v4\"\ntransport = \"h3\"\npeer = \"162.159.199.1:4443\"\nsni = \"www.cloudflare.com\"\nfrag_mode = \"off\"\nrtt_ms = 95\n",
+        )
+        .expect("legacy profile without noize_profile must parse");
+        assert!(legacy_parsed.noize_profile.is_empty());
         apply_profile_settings(&chunk_profile);
         assert_eq!(
             crate::settings::var("AETHER_MASQUE_HTTP2").as_deref(),

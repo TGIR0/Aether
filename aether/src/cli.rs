@@ -174,9 +174,9 @@ HTTP/2 connection pool:
                            default 1; scales throughput when UDP is blocked)
 
 Obfuscation:
-  --noize <profile>        off | light | firewall (ikev2) | dtls (gfw) | quic |
-                           stun | dns | ntp | aggressive
-                           firewall (RFC 7296 IKEv2) is the default for both
+  --noize <profile>        off | stealth (light) | firewall (default) | dtls (gfw) |
+                           stun | 0rtt | dns | ntp | ikev2 | quic | aggressive
+                           RFC-authentic decoy openers + entropy-safe follow-ups for H3 and WG
                            MASQUE and WireGuard; try dtls, quic, or stun on ISPs
                            that filter IKEv2
                            does not get through
