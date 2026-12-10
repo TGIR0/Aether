@@ -224,15 +224,25 @@ impl Listeners {
     }
 
     async fn serve_pool(&self, pool: &crate::h2_pool::StackPool) -> std::convert::Infallible {
+        let _ready = crate::control::ReadyGuard::acquire();
         let http = async {
             match &self.http {
                 Some(listener) => socks::serve_http_pool(listener, pool.clone()).await,
                 None => std::future::pending().await,
             }
         };
+        let dns = async {
+            match (&self.dns, pool.first_alive()) {
+                (Some(listener), Some((_, stack))) => {
+                    crate::local_dns::serve(listener, stack).await
+                }
+                _ => std::future::pending().await,
+            }
+        };
         let (what, stopped) = tokio::select! {
             stopped = socks::serve_pool(&self.socks, pool.clone()) => ("socks5 server", stopped),
             stopped = http => ("http proxy", stopped),
+            stopped = dns => ("local dns server", stopped),
         };
         let _ = self
             .broken

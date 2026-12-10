@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
             live_cfg,
             sizeof(live_cfg),
             "{\"schema_version\":2,\"inbound\":{\"socks\":\"127.0.0.1:18197\"},"
-            "\"transport\":{\"protocol\":\"masque\",\"ip\":\"v4\",\"scan\":\"turbo\",\"quick_reconnect\":true},"
+            "\"transport\":{\"protocol\":\"masque\",\"ip\":\"v4\",\"scan\":{\"mode\":\"turbo\"}},"
             "\"storage\":{\"data_dir\":\"%s\"}}",
             live_data_dir
         );
