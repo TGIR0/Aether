@@ -639,8 +639,15 @@ pub(crate) async fn establish_masque(
             version_bait,
         };
         if crate::oob_quic::enabled_for_hop(version_bait) {
+            let mode_tag = match crate::oob_quic::oob_region() {
+                Some(r) => format!("OOB-Region={r} bootstrap -> direct UDP"),
+                None if crate::oob_quic::oob_proxy().is_some() => {
+                    "OOB-Proxy bootstrap -> direct UDP".to_string()
+                }
+                None => "OOB-H2 bootstrap".to_string(),
+            };
             log::info!(
-                "[+] [{label}] MASQUE transport: HTTP/3 (QUIC, OOB-H2 bootstrap) to {peer} (inner mtu {mtu}, datagram {})",
+                "[+] [{label}] MASQUE transport: HTTP/3 (QUIC, {mode_tag}) to {peer} (inner mtu {mtu}, datagram {})",
                 cfg.datagram_budget()
             );
             crate::context::spawn(crate::oob_quic::run(
@@ -659,7 +666,14 @@ pub(crate) async fn establish_masque(
     };
     guard.push(tunnel_task.abort_handle());
 
-    let startup_timeout = startup;
+    let startup_timeout = if !h2
+        && crate::oob_quic::enabled_for_hop(version_bait)
+        && crate::oob_quic::oob_region().is_some()
+    {
+        startup.max(std::time::Duration::from_secs(45))
+    } else {
+        startup
+    };
     match tokio::time::timeout(startup_timeout, ready_rx).await {
         Ok(Ok(())) => {
             crate::context::set_active_endpoint(

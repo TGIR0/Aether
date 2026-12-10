@@ -90,8 +90,29 @@ fn spawn_direct_reader(
     })
 }
 
+pub fn oob_region() -> Option<String> {
+    let raw = crate::settings::var("AETHER_OOB_REGION").ok()?;
+    let trimmed = raw.trim().to_ascii_uppercase();
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+pub fn oob_proxy() -> Option<String> {
+    crate::settings::var("AETHER_OOB_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn enabled() -> bool {
-    crate::settings::flag("AETHER_QUIC_OOB_H2")
+    crate::settings::flag("AETHER_QUIC_OOB_H2") || oob_region().is_some() || oob_proxy().is_some()
+}
+
+pub fn enabled_for_ping() -> bool {
+    crate::settings::flag("AETHER_QUIC_OOB_H2") && oob_region().is_none() && oob_proxy().is_none()
 }
 
 pub fn enabled_for_hop(outer_hop: bool) -> bool {
@@ -239,11 +260,18 @@ async fn bind_direct_udp(peer: SocketAddr) -> Result<UdpSocket> {
     quic::bind_udp_fast(quic::bind_addr_for(&peer)).await
 }
 
+struct OobEphemeralHelper {
+    _psiphon: Option<crate::psiphon::Running>,
+    _outer_ctrl: Option<mpsc::Sender<Control>>,
+    _tasks: crate::relay::TaskGuard,
+}
+
 struct BootstrapH2 {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     inbound_rx: mpsc::Receiver<Vec<u8>>,
     ctrl_tx: mpsc::Sender<Control>,
     task: tokio::task::JoinHandle<Result<()>>,
+    _helper: Option<OobEphemeralHelper>,
 }
 
 impl BootstrapH2 {
@@ -251,6 +279,8 @@ impl BootstrapH2 {
         let _ = self.ctrl_tx.try_send(Control::Close);
         let _ = tokio::time::timeout(Duration::from_millis(250), &mut self.task).await;
         self.task.abort();
+        // Dropping `_helper` immediately terminates any ephemeral Psiphon child and outer carrier.
+        drop(self._helper.take());
     }
 }
 
@@ -260,10 +290,148 @@ impl Drop for BootstrapH2 {
     }
 }
 
+async fn open_ephemeral_region_proxy(
+    cfg: &TunnelConfig,
+    region: &str,
+) -> Result<(crate::upstream::Upstream, OobEphemeralHelper)> {
+    let mut tasks = crate::relay::TaskGuard::new();
+    let mut outer_ctrl: Option<mpsc::Sender<Control>> = None;
+    let psi_upstream = if let Some(existing) = crate::upstream::configured() {
+        Some(existing.url())
+    } else {
+        // Open a brief outer MASQUE H3 tunnel so Psiphon can reach its foreign region past ISP DPI.
+        let (chans, internals) = quic::channels();
+        let quic::Channels {
+            outbound_tx,
+            inbound_rx,
+            ctrl_tx,
+        } = chans;
+        outer_ctrl = Some(ctrl_tx);
+        let (outer_ready_tx, outer_ready_rx) = oneshot::channel();
+        let outer_cfg = TunnelConfig {
+            peer: cfg.peer,
+            sni: cfg.sni.clone(),
+            authority: cfg.authority.clone(),
+            path: cfg.path.clone(),
+            cert_pem: cfg.cert_pem.clone(),
+            key_pem: cfg.key_pem.clone(),
+            ech_config_list: cfg.ech_config_list.clone(),
+            noize: cfg.noize.clone(),
+            local_ipv4: cfg.local_ipv4,
+            quiet: true,
+            max_datagram: cfg.max_datagram,
+            version_bait: false,
+        };
+        let stack = crate::netstack::spawn(
+            &format!("{}/32", cfg.local_ipv4),
+            "2606:4700:110::2/128",
+            1280,
+            inbound_rx,
+            outbound_tx,
+        )?;
+        let (addr_tx, mut addr_rx) = mpsc::channel::<AssignedAddr>(8);
+        let bridge_stack = stack.clone();
+        let addr_task = crate::context::spawn(async move {
+            while let Some(a) = addr_rx.recv().await {
+                match a.ip {
+                    IpAddr::V4(v4) => {
+                        let _ = bridge_stack.set_addrs(Some((v4, a.prefix)), None).await;
+                    }
+                    IpAddr::V6(v6) => {
+                        let _ = bridge_stack.set_addrs(None, Some((v6, a.prefix))).await;
+                    }
+                }
+            }
+        });
+        tasks.push(addr_task.abort_handle());
+        let outer_task = crate::context::spawn(quic::run(
+            outer_cfg,
+            internals,
+            Some(addr_tx),
+            Some(outer_ready_tx),
+        ));
+        tasks.push(outer_task.abort_handle());
+        tokio::time::timeout(Duration::from_secs(12), outer_ready_rx)
+            .await
+            .map_err(|_| {
+                AetherError::Masque(format!(
+                    "oob-region={region} outer carrier to {} timed out",
+                    cfg.peer
+                ))
+            })?
+            .map_err(|_| {
+                AetherError::Masque(format!(
+                    "oob-region={region} outer carrier exited before ready"
+                ))
+            })?;
+        let listener = crate::socks::bind_listener(
+            "oob-region outer socks5",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            "--oob-region",
+        )
+        .await?;
+        let outer_addr = listener.local_addr()?;
+        let socks_task = crate::context::spawn(async move {
+            let _ = crate::socks::serve(listener, stack).await;
+        });
+        tasks.push(socks_task.abort_handle());
+        Some(format!("socks5://{outer_addr}"))
+    };
+
+    let base_cfg = crate::schema::resolve_base_config_path("aether.toml");
+    let state_dir = crate::psiphon::state_dir(&base_cfg);
+    log::info!(
+        "[*] [oob-region={region}] starting ephemeral {region} bootstrap proxy (will close immediately after QUIC migration)"
+    );
+    let running = crate::psiphon::start_for_region(&state_dir, psi_upstream, region).await?;
+    let psi_addr = crate::socks::dialable(running.socks);
+    let upstream = crate::upstream::Upstream::parse(&format!("socks5://{psi_addr}"))?;
+    log::info!("[+] [oob-region={region}] ephemeral {region} bootstrap proxy ready on {psi_addr}");
+    Ok((
+        upstream,
+        OobEphemeralHelper {
+            _psiphon: Some(running),
+            _outer_ctrl: outer_ctrl,
+            _tasks: tasks,
+        },
+    ))
+}
+
 async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
-    let h2_peer = oob_h2_peer(cfg.peer);
+    let (bootstrap_upstream, helper) = if let Some(raw_proxy) = oob_proxy() {
+        (Some(crate::upstream::Upstream::parse(&raw_proxy)?), None)
+    } else if let Some(region) = oob_region() {
+        let (u, h) = open_ephemeral_region_proxy(cfg, &region).await?;
+        (Some(u), Some(h))
+    } else {
+        (None, None)
+    };
+
+    let preferred = oob_h2_peer(cfg.peer);
+    let mut candidates = Vec::with_capacity(4);
+    if matches!(preferred.port(), 4443 | 8095 | 8443)
+        || crate::settings::var("AETHER_OOB_H2_PEER").is_ok()
+    {
+        candidates.push(preferred);
+    }
+    for port in [8095u16, 4443, 8443] {
+        let same_ip = SocketAddr::new(cfg.peer.ip(), port);
+        if !candidates.contains(&same_ip) {
+            candidates.push(same_ip);
+        }
+    }
+    let alt_fallback: SocketAddr = "162.159.199.2:8095".parse().expect("static edge");
+    if !candidates.contains(&alt_fallback) {
+        candidates.push(alt_fallback);
+    }
+
+    let startup_budget = if bootstrap_upstream.is_some() {
+        Duration::from_secs(12)
+    } else {
+        OOB_H2_STARTUP_TIMEOUT
+    };
     let mut last_err = AetherError::Masque("oob-h2 bootstrap failed".into());
-    for attempt in 0..2 {
+    for (idx, h2_peer) in candidates.into_iter().enumerate() {
         let (chans, internals) = quic::channels();
         let (ready_tx, ready_rx) = oneshot::channel();
         let h2_cfg = H2TunnelConfig {
@@ -278,18 +446,29 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
             pin_endpoint: true,
             expected_pins: consts::MASQUE_PINS,
             ech_config_list: cfg.ech_config_list.clone(),
-            fragment: true,
+            fragment: bootstrap_upstream.is_none(),
         };
+        let up = bootstrap_upstream.clone();
         let mut task = crate::context::spawn(async move {
-            masque_h2::run(h2_cfg, internals, None, Some(ready_tx)).await
+            match up {
+                Some(u) => {
+                    crate::upstream::through(
+                        u,
+                        masque_h2::run(h2_cfg, internals, None, Some(ready_tx)),
+                    )
+                    .await
+                }
+                None => masque_h2::run(h2_cfg, internals, None, Some(ready_tx)).await,
+            }
         });
-        match tokio::time::timeout(OOB_H2_STARTUP_TIMEOUT, ready_rx).await {
+        match tokio::time::timeout(startup_budget, ready_rx).await {
             Ok(Ok(())) => {
                 return Ok(BootstrapH2 {
                     outbound_tx: chans.outbound_tx,
                     inbound_rx: chans.inbound_rx,
                     ctrl_tx: chans.ctrl_tx,
                     task,
+                    _helper: helper,
                 });
             }
             Ok(Err(_)) => {
@@ -311,8 +490,8 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
                     AetherError::Masque(format!("oob-h2 bootstrap carrier to {h2_peer} timed out"));
             }
         }
-        if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        if idx == 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
     Err(last_err)
@@ -683,6 +862,63 @@ async fn run_with_bootstrap(
         return Err(AetherError::Masque("oob-h2 missing h3 connection".into()));
     };
 
+    // Let connect-ip 200 ACK + 1 small data-plane probe settle over the bootstrap carrier first so
+    // the edge binds the bootstrap egress IP before we switch to direct UDP (passive migration).
+    {
+        let settle_probe = masque::build_dns_probe_packet(cfg.local_ipv4);
+        if encode_ip_datagram_into(sid, &settle_probe, &mut enc_buf).is_ok() {
+            let _ = conn.dgram_send(&enc_buf);
+        }
+        let settle_budget = if oob_region().is_some() || oob_proxy().is_some() {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_millis(450)
+        };
+        let settle_deadline = Instant::now() + settle_budget;
+        let mut settled = false;
+        while Instant::now() < settle_deadline && !settled {
+            while let Ok((w, _)) = conn.send(&mut tx_out_buf) {
+                let ip_pkt = build_ipv4_udp(
+                    cfg.local_ipv4,
+                    inner_port,
+                    peer_v4,
+                    peer_port,
+                    &tx_out_buf[..w],
+                );
+                if h2.outbound_tx.send(ip_pkt).await.is_err() {
+                    break;
+                }
+            }
+            let wait = conn
+                .timeout()
+                .unwrap_or(Duration::from_millis(30))
+                .min(Duration::from_millis(50));
+            match tokio::time::timeout(wait, h2.inbound_rx.recv()).await {
+                Ok(Some(ip_pkt)) => {
+                    if let Some((src, sp, _, dp, payload)) = parse_ipv4_udp(&ip_pkt) {
+                        if src == peer_v4 && sp == peer_port && dp == inner_port {
+                            let mut p = payload.to_vec();
+                            let _ = conn.recv(
+                                &mut p,
+                                quiche::RecvInfo {
+                                    from: peer,
+                                    to: logical_local,
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => conn.on_timeout(),
+            }
+            while let Ok(dn) = conn.dgram_recv(&mut dgram_buf) {
+                if let Ok(Some(_)) = masque::decode_ip_datagram(&dgram_buf[..dn], sid) {
+                    settled = true;
+                }
+            }
+        }
+    }
+
     let direct_sock = bind_direct_udp(peer).await?;
     let direct_detour = crate::upstream::attach_detour(&direct_sock, peer).await?;
     let active_local = direct_sock.local_addr()?;
@@ -693,7 +929,10 @@ async fn run_with_bootstrap(
         .unwrap_or_else(|| datagram.saturating_sub(64));
     let pad_target = jittered_pad_target(max_dgram);
     let padded_probe = build_padded_dns_probe(cfg.local_ipv4, pad_target);
+    let small_probe = masque::build_dns_probe_packet(cfg.local_ipv4);
     let _ = conn.send_ack_eliciting();
+    // Send a padded datagram first so strict RFC 9000 servers get >= 3x anti-amplification budget
+    // for their 1200-byte PATH_CHALLENGE on the migrated path; alternate with small_probe on retry.
     if encode_ip_datagram_into(sid, &padded_probe, &mut enc_buf).is_ok() {
         let _ = conn.dgram_send(&enc_buf);
     }
@@ -704,13 +943,20 @@ async fn run_with_bootstrap(
     let mut rbuf = vec![0u8; 65535];
     let mig_deadline = Instant::now() + migrate_timeout;
     let mut last_probe = Instant::now();
+    let mut probe_attempt: u32 = 0;
     let mut h2_open = true;
     let mut transient_recv_errors = 0u32;
 
     while Instant::now() < mig_deadline {
-        if last_probe.elapsed() >= Duration::from_millis(600) {
+        if last_probe.elapsed() >= Duration::from_millis(450) {
+            probe_attempt = probe_attempt.wrapping_add(1);
             let _ = conn.send_ack_eliciting();
-            if encode_ip_datagram_into(sid, &padded_probe, &mut enc_buf).is_ok() {
+            let chosen = if probe_attempt % 2 == 1 {
+                &small_probe
+            } else {
+                &padded_probe
+            };
+            if encode_ip_datagram_into(sid, chosen, &mut enc_buf).is_ok() {
                 let _ = conn.dgram_send(&enc_buf);
             }
             last_probe = Instant::now();
@@ -804,10 +1050,17 @@ async fn run_with_bootstrap(
         ));
     }
 
+    if let Some(ps) = conn.path_stats().next() {
+        crate::context::set_active_endpoint(
+            "masque-h3",
+            Some(peer.to_string()),
+            Some(ps.rtt.as_millis().min(u32::MAX as u128) as u32),
+        );
+    }
     quic::log_or_debug(
         quiet,
         format!(
-            "[+] [oob-h2] migrated to direct udp {active_local} -> {peer} (h2 bootstrap closed)"
+            "[+] [oob-h2] migrated to direct udp {active_local} -> {peer} (bootstrap carrier closed)"
         ),
     );
     if let Some(tx) = ready_tx {
@@ -827,6 +1080,7 @@ async fn run_with_bootstrap(
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut net_change_rx = crate::context::subscribe_network_change();
     let mut ctrl_open = true;
     let mut outbound_open = true;
 
@@ -840,6 +1094,27 @@ async fn run_with_bootstrap(
 
         tokio::select! {
             _ = keepalive_interval.tick() => {
+                if conn.is_established() {
+                    if !crate::context::is_power_idle() {
+                        let _ = conn.send_ack_eliciting();
+                    }
+                    if let Some(ps) = conn.path_stats().next() {
+                        crate::context::set_active_endpoint(
+                            "masque-h3",
+                            Some(peer.to_string()),
+                            Some(ps.rtt.as_millis().min(u32::MAX as u128) as u32),
+                        );
+                    }
+                }
+            }
+            _ = async {
+                match net_change_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 if conn.is_established() {
                     let _ = conn.send_ack_eliciting();
                 }
@@ -1206,6 +1481,7 @@ mod tests {
             inbound_rx: h2_in_rx,
             ctrl_tx: h2_ctrl_tx,
             task: h2_sim_task,
+            _helper: None,
         };
 
         let pair = crate::account::generate_masque_keypair().expect("client keypair");
@@ -1473,6 +1749,7 @@ mod tests {
                 inbound_rx: h2_in_rx,
                 ctrl_tx: h2_ctrl_tx,
                 task: h2_task,
+                _helper: None,
             },
             Duration::from_millis(450),
         )
@@ -1594,5 +1871,39 @@ mod tests {
         clear();
         assert!(crate::cli::parse_args(vec!["--oob-h2-peer".into()]).is_err());
         clear();
+    }
+
+    #[test]
+    fn oob_region_and_proxy_cli_flags_enable_migration_without_ping_recursion() {
+        let _ctx = crate::settings::fresh();
+        assert!(!enabled());
+        assert_eq!(oob_region(), None);
+        assert_eq!(oob_proxy(), None);
+
+        assert_eq!(
+            crate::cli::parse_args(vec!["--oob-region".into(), "de".into()]).unwrap(),
+            crate::cli::Parsed::Run
+        );
+        assert_eq!(oob_region().as_deref(), Some("DE"));
+        assert!(enabled());
+        assert!(!enabled_for_ping());
+        assert!(!masque_h2::enabled());
+
+        crate::settings::set("AETHER_OOB_REGION", "INVALID");
+        assert_eq!(oob_region(), None);
+
+        crate::settings::remove("AETHER_OOB_REGION");
+        crate::settings::remove("AETHER_QUIC_OOB_H2");
+        assert_eq!(
+            crate::cli::parse_args(vec![
+                "--oob-proxy".into(),
+                "socks5://127.0.0.1:18195".into()
+            ])
+            .unwrap(),
+            crate::cli::Parsed::Run
+        );
+        assert_eq!(oob_proxy().as_deref(), Some("socks5://127.0.0.1:18195"));
+        assert!(enabled());
+        assert!(!enabled_for_ping());
     }
 }

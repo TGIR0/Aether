@@ -90,6 +90,8 @@ pub struct MasqueConfig {
     pub sni_file: Option<String>,
     pub oob_h2: Option<bool>,
     pub oob_h2_peer: Option<String>,
+    pub oob_region: Option<String>,
+    pub oob_proxy: Option<String>,
     pub quic_cc: Option<String>,
     pub quic_v2: Option<bool>,
     pub quic_ooo_init: Option<bool>,
@@ -349,6 +351,8 @@ pub struct AetherConfig {
     pub h2_pool: Option<u8>,
     pub oob_h2: Option<bool>,
     pub oob_h2_peer: Option<String>,
+    pub oob_region: Option<String>,
+    pub oob_proxy: Option<String>,
     pub noize: Option<String>,
     pub wg_mtu: Option<u16>,
     pub wg_ports: Option<String>,
@@ -530,6 +534,22 @@ impl AetherConfig {
                 push(
                     "inbound.dns_server.fake_ip_cidr",
                     format!("invalid Fake-IP IPv4 CIDR '{t}'"),
+                );
+            }
+        }
+
+        if let Some(region) = self
+            .transport
+            .masque
+            .oob_region
+            .as_deref()
+            .or(self.oob_region.as_deref())
+        {
+            let r = region.trim();
+            if !r.is_empty() && (r.len() != 2 || !r.bytes().all(|b| b.is_ascii_alphabetic())) {
+                push(
+                    "transport.masque.oob_region",
+                    format!("invalid oob_region '{region}' (expected 2-letter ISO code like DE)"),
                 );
             }
         }
@@ -719,6 +739,8 @@ impl AetherConfig {
         out.str("AETHER_MASQUE_SNI_FILE", &m.sni_file, None);
         out.flag("AETHER_QUIC_OOB_H2", m.oob_h2, self.oob_h2);
         out.str("AETHER_OOB_H2_PEER", &m.oob_h2_peer, Some(&self.oob_h2_peer));
+        out.str("AETHER_OOB_REGION", &m.oob_region, Some(&self.oob_region));
+        out.str("AETHER_OOB_PROXY", &m.oob_proxy, Some(&self.oob_proxy));
         out.str("AETHER_QUIC_CC", &m.quic_cc, None);
         out.flag("AETHER_QUIC_V2", m.quic_v2, None);
         out.flag("AETHER_QUIC_OOO_INIT", m.quic_ooo_init, None);

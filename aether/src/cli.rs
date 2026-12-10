@@ -185,6 +185,12 @@ Out-of-band QUIC bootstrap:
   --oob-h2                 bootstrap the QUIC/H3 handshake inside a temporary
                            HTTP/2 tunnel, then migrate directly to UDP
   --oob-h2-peer <ip:port>  override the temporary HTTP/2 bootstrap peer
+  --oob-region <CC>        bootstrap QUIC/H3 connect-ip via an ephemeral foreign
+                           region (e.g. DE) on the same PoP, then migrate to direct
+                           UDP and tear down the bootstrap carrier (full direct speed
+                           with foreign WARP IPv4+IPv6 exit)
+  --oob-proxy <url>        use an existing SOCKS5/HTTP proxy for the temporary
+                           OOB QUIC bootstrap instead of spawning Psiphon
 
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
@@ -627,6 +633,8 @@ Environment variables:
   AETHER_GATEWAY                   --gateway
   AETHER_QUIC_OOB_H2               1 for --oob-h2 (OOB QUIC bootstrap over H2)
   AETHER_OOB_H2_PEER               --oob-h2-peer
+  AETHER_OOB_REGION                --oob-region (2-letter region code, e.g. DE)
+  AETHER_OOB_PROXY                 --oob-proxy (temporary bootstrap proxy URL)
   AETHER_ROUTE_BLOCK               --route-block
   AETHER_ROUTE_DIRECT              --route-direct
   AETHER_ROUTES_FILE               --routes
@@ -866,6 +874,24 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 }
             }
             "--oob-h2-peer" => set("AETHER_OOB_H2_PEER", next_value!()),
+            "--oob-region" => {
+                set("AETHER_OOB_REGION", next_value!());
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                    && crate::h2_pool::configured_pool_size() <= 1
+                {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
+            "--oob-proxy" => {
+                set("AETHER_OOB_PROXY", next_value!());
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                    && crate::h2_pool::configured_pool_size() <= 1
+                {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
             "--reconnect-secs" => {
                 let value = next_value!().clone();
                 set("AETHER_MASQUE_RECONNECT_SECS", &value);

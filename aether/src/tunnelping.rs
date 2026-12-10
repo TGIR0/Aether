@@ -172,7 +172,7 @@ pub async fn masque_http_ping(p: &MasquePingParams, timeout: Duration) -> Result
                 max_datagram: quic::MAX_DATAGRAM_SIZE,
                 version_bait: true,
             };
-            if crate::oob_quic::enabled() {
+            if crate::oob_quic::enabled_for_ping() {
                 AbortGuard(crate::context::spawn(crate::oob_quic::run(
                     cfg,
                     internals,
