@@ -821,6 +821,19 @@ mod job_object {
         peak_job_memory_used: usize,
     }
 
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<JobObjectBasicLimitInformation>() == 64);
+        assert!(size_of::<IoCounters>() == 48);
+        assert!(size_of::<JobObjectExtendedLimitInformation>() == 144);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(size_of::<JobObjectBasicLimitInformation>() == 48);
+        assert!(size_of::<IoCounters>() == 48);
+        assert!(size_of::<JobObjectExtendedLimitInformation>() == 112);
+    };
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;

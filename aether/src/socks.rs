@@ -337,6 +337,7 @@ fn client_limit() -> usize {
     }
 
     let by_tier = match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::UltraLow => 128,
         crate::sysprofile::Tier::Low => 512,
         crate::sysprofile::Tier::Medium => 2048,
         crate::sysprofile::Tier::High => 8192,
@@ -1829,6 +1830,7 @@ where
 
 fn relay_chunk() -> usize {
     match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::UltraLow => 8 * 1024,
         crate::sysprofile::Tier::Low => 16 * 1024,
         crate::sysprofile::Tier::Medium | crate::sysprofile::Tier::High => 64 * 1024,
     }
@@ -4469,6 +4471,8 @@ mod http_proxy_tests {
 
     #[tokio::test]
     async fn socks5_greeting_rejects_unacceptable_methods_and_request_rejects_nonzero_rsv() {
+        let _options = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_PROXY_AUTH");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
 

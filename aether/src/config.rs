@@ -254,7 +254,7 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
             std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
         }
 
-        std::fs::rename(&temporary, target)?;
+        rename_with_retry(&temporary, target)?;
         Ok(())
     })();
 
@@ -263,6 +263,139 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
     }
 
     outcome
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    )
+                    && attempt < 3 =>
+            {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Runs `f` while holding an advisory cross-process exclusive lock on a sidecar `.lock` file
+/// beside `target`, preventing read-modify-write races between concurrent Aether instances.
+pub(crate) fn with_file_lock<T>(target: &Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    if let Some(dir) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut lock_path = target.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(Path::new(&lock_path))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = lock_file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        struct UnlockGuard(libc::c_int);
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::flock(self.0, libc::LOCK_UN);
+                }
+            }
+        }
+        let _guard = UnlockGuard(fd);
+        Ok(f())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut c_void,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LockFileEx(
+                file: *mut c_void,
+                flags: u32,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
+            fn UnlockFileEx(
+                file: *mut c_void,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        let handle = lock_file.as_raw_handle();
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+        let ok = unsafe { LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut ov) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        struct UnlockGuard(*mut c_void);
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event: std::ptr::null_mut(),
+                };
+                unsafe {
+                    UnlockFileEx(self.0, 0, 1, 0, &mut ov);
+                }
+            }
+        }
+        let _guard = UnlockGuard(handle);
+        Ok(f())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = lock_file;
+        Ok(f())
+    }
 }
 
 fn write_private(path: &str, contents: &str) -> Result<()> {
@@ -667,5 +800,19 @@ wg_peer_public_key = \"AAAA\"
             "concurrent reader must be blocked by share_mode(0) before ACL lockdown"
         );
         restrict_windows_acl_handle(file.as_raw_handle()).expect("handle ACL update should succeed");
+    }
+
+    #[test]
+    fn file_lock_and_write_private_work_on_non_ascii_unicode_paths() {
+        let dir = scratch("unicode").join("پوشه تست فارسی اتر");
+        let path = dir.join("aether.toml");
+        with_file_lock(&path, || {
+            write_private_file(&path, "device_id = \"unicode-ok\"").expect("write unicode path");
+        })
+        .expect("file lock on unicode path");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read unicode path"),
+            "device_id = \"unicode-ok\""
+        );
     }
 }

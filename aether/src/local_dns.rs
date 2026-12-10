@@ -28,43 +28,9 @@ const REAL_REPLY_TTL_SECS: u32 = 120;
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(4);
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[cfg(windows)]
 fn disable_udp_connreset(sock: &UdpSocket) {
-    use std::os::windows::io::AsRawSocket;
-    const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
-    #[link(name = "ws2_32")]
-    extern "system" {
-        fn WSAIoctl(
-            s: usize,
-            dw_io_control_code: u32,
-            lpv_in_buffer: *const std::ffi::c_void,
-            cb_in_buffer: u32,
-            lpv_out_buffer: *mut std::ffi::c_void,
-            cb_out_buffer: u32,
-            lpcb_bytes_returned: *mut u32,
-            lp_overlapped: *mut std::ffi::c_void,
-            lp_completion_routine: *mut std::ffi::c_void,
-        ) -> i32;
-    }
-    let mut enable: u32 = 0;
-    let mut bytes_returned: u32 = 0;
-    unsafe {
-        WSAIoctl(
-            sock.as_raw_socket() as usize,
-            SIO_UDP_CONNRESET,
-            (&mut enable as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-    }
+    let _ = crate::egress::disable_udp_connreset(sock);
 }
-
-#[cfg(not(windows))]
-fn disable_udp_connreset(_sock: &UdpSocket) {}
 
 /// Decodes an uncompressed DNS question name starting at `start`.
 /// Rejects compression pointers so the question slice can be safely echoed and referenced by
@@ -179,6 +145,7 @@ impl FakeIpPool {
 
     pub fn tier_capacity() -> usize {
         match crate::sysprofile::tuning().tier {
+            crate::sysprofile::Tier::UltraLow => 512,
             crate::sysprofile::Tier::Low => 2048,
             crate::sysprofile::Tier::Medium => 8192,
             crate::sysprofile::Tier::High => 32_768,

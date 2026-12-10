@@ -613,11 +613,12 @@ pub fn mark() -> u32 {
 
 /// Returns true when any egress hook (`protect_fd`, `SO_MARK`, or bound interface) is active.
 pub fn has_socket_hook() -> bool {
-    if mark() != 0 || iface_configured() {
-        return true;
-    }
+    let base = mark() != 0 || iface_configured();
     #[cfg(unix)]
     {
+        if base {
+            return true;
+        }
         if let Some(ctx) = crate::context::current() {
             if !ctx.egress.protect_ctx_cb.load(Ordering::Acquire).is_null()
                 || !ctx.egress.protect_cb.load(Ordering::Acquire).is_null()
@@ -625,11 +626,12 @@ pub fn has_socket_hook() -> bool {
                 return true;
             }
         }
-        if !PROTECT_FD_CB.load(Ordering::Acquire).is_null() {
-            return true;
-        }
+        !PROTECT_FD_CB.load(Ordering::Acquire).is_null()
     }
-    false
+    #[cfg(not(unix))]
+    {
+        base
+    }
 }
 
 /// Spawns a temporary loopback-only HTTP CONNECT forwarder whose outbound TCP sockets

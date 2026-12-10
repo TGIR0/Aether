@@ -882,7 +882,11 @@ async fn run_masque_h2_pool(
     use futures::stream::{FuturesUnordered, StreamExt};
 
     let want = crate::h2_pool::configured_pool_size();
-    if crate::sysprofile::tuning().tier == crate::sysprofile::Tier::Low && want > 2 {
+    if matches!(
+        crate::sysprofile::tuning().tier,
+        crate::sysprofile::Tier::UltraLow | crate::sysprofile::Tier::Low
+    ) && want > 2
+    {
         log::warn!(
             "[-] --h2-pool {want} on a low-memory profile multiplies per-tunnel buffers; consider --h2-pool 2"
         );

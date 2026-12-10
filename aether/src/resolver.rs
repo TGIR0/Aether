@@ -1678,6 +1678,7 @@ impl DnsEngine {
 
     pub fn tier_capacity() -> usize {
         match crate::sysprofile::tuning().tier {
+            crate::sysprofile::Tier::UltraLow => 256,
             crate::sysprofile::Tier::Low => 512,
             crate::sysprofile::Tier::Medium => 2048,
             crate::sysprofile::Tier::High => 8192,

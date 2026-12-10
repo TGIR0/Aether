@@ -102,6 +102,12 @@ pub fn save(path: &str, peer: &str, profile: &str, carrier: &str) {
 }
 
 pub fn save_with_rtt(path: &str, peer: &str, profile: &str, carrier: &str, rtt_ms: Option<u64>) {
+    let _ = crate::config::with_file_lock(Path::new(path), || {
+        save_with_rtt_unlocked(path, peer, profile, carrier, rtt_ms);
+    });
+}
+
+fn save_with_rtt_unlocked(path: &str, peer: &str, profile: &str, carrier: &str, rtt_ms: Option<u64>) {
     let mut conn = load(path).unwrap_or_default();
     if !conn.carrier.is_empty() && !conn.carriers.contains_key(&conn.carrier) {
         conn.carriers.insert(
@@ -177,6 +183,12 @@ pub fn save_with_rtt(path: &str, peer: &str, profile: &str, carrier: &str, rtt_m
 }
 
 pub fn record_failure(path: &str, peer: &str, carrier: &str, cooldown_secs: u64) {
+    let _ = crate::config::with_file_lock(Path::new(path), || {
+        record_failure_unlocked(path, peer, carrier, cooldown_secs);
+    });
+}
+
+fn record_failure_unlocked(path: &str, peer: &str, carrier: &str, cooldown_secs: u64) {
     let mut conn = load(path).unwrap_or_default();
     let entry = conn.carriers.entry(carrier.to_string()).or_default();
     let now = now_unix();

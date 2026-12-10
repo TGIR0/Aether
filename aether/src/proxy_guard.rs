@@ -337,42 +337,9 @@ pub fn loopback_bind_ip(listen_ip: IpAddr, peer_local: IpAddr) -> IpAddr {
     }
 }
 
-#[cfg(target_os = "windows")]
 pub fn disable_udp_connreset(socket: &tokio::net::UdpSocket) {
-    use std::os::windows::io::AsRawSocket;
-    const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
-    extern "system" {
-        fn WSAIoctl(
-            s: usize,
-            dw_io_control_code: u32,
-            lpv_in_buffer: *const std::ffi::c_void,
-            cb_in_buffer: u32,
-            lpv_out_buffer: *mut std::ffi::c_void,
-            cb_out_buffer: u32,
-            lpcb_bytes_returned: *mut u32,
-            lp_overlapped: *mut std::ffi::c_void,
-            lp_completion_routine: *mut std::ffi::c_void,
-        ) -> i32;
-    }
-    let mut enable: u32 = 0;
-    let mut bytes_returned: u32 = 0;
-    unsafe {
-        let _ = WSAIoctl(
-            socket.as_raw_socket() as usize,
-            SIO_UDP_CONNRESET,
-            (&mut enable as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-    }
+    let _ = crate::egress::disable_udp_connreset(socket);
 }
-
-#[cfg(not(target_os = "windows"))]
-pub fn disable_udp_connreset(_socket: &tokio::net::UdpSocket) {}
 
 #[cfg(test)]
 mod tests {

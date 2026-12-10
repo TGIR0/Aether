@@ -1562,6 +1562,7 @@ pub(crate) fn quic_limits_for_tier(tier: crate::sysprofile::Tier) -> (u64, u64, 
     // High tier matches Chrome's initial transport parameters (15 MiB conn / 6 MiB streams)
     // with a deeper local datagram queue to absorb high-BDP bursts.
     match tier {
+        crate::sysprofile::Tier::UltraLow => (1_048_576, 524_288, 262_144, 128),
         crate::sysprofile::Tier::Low => (6_291_456, 2_097_152, 1_048_576, 512),
         crate::sysprofile::Tier::Medium => (10_485_760, 4_194_304, 2_097_152, 1_024),
         crate::sysprofile::Tier::High => (15_728_640, 6_291_456, 6_291_456, 4_096),

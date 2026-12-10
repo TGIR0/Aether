@@ -644,6 +644,90 @@ pub trait RouteBackend: Send + Sync {
     fn remove_peer_bypass(&self, entry: &PeerBypassEntry);
 }
 
+fn rfc1624_update_u16(csum: u16, old: u16, new: u16) -> u16 {
+    let mut sum = (!csum as u32) + ((!old) as u32) + (new as u32);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Clamps the TCP MSS option on IPv4/IPv6 SYN packets to `mtu - 40` (v4) or `mtu - 60` (v6)
+/// in place with an O(1) RFC 1624 incremental checksum update, eliminating PMTU blackholes when
+/// middleboxes drop ICMP Fragmentation Needed / Packet Too Big messages.
+pub(crate) fn clamp_tcp_syn_mss(pkt: &mut [u8], mtu: u16) -> bool {
+    if pkt.is_empty() {
+        return false;
+    }
+    let version = pkt[0] >> 4;
+    let (tcp_off, max_mss) = match version {
+        4 => {
+            if pkt.len() < 20 {
+                return false;
+            }
+            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || pkt.len() < ihl + 20 || pkt[9] != 6 {
+                return false;
+            }
+            // Skip non-initial IPv4 fragments.
+            if (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff) != 0 {
+                return false;
+            }
+            (ihl, mtu.saturating_sub(40).max(536))
+        }
+        6 => {
+            if pkt.len() < 60 || pkt[6] != 6 {
+                return false;
+            }
+            (40usize, mtu.saturating_sub(60).max(536))
+        }
+        _ => return false,
+    };
+
+    let data_off = ((pkt[tcp_off + 12] >> 4) as usize) * 4;
+    if data_off < 20 || pkt.len() < tcp_off + data_off {
+        return false;
+    }
+    // Only clamp SYN packets (SYN=0x02).
+    if (pkt[tcp_off + 13] & 0x02) == 0 {
+        return false;
+    }
+
+    let opt_end = tcp_off + data_off;
+    let mut i = tcp_off + 20;
+    while i < opt_end {
+        match pkt[i] {
+            0 => break,      // End of Option List
+            1 => i += 1,     // NOP
+            2 => {
+                if i + 4 > opt_end || pkt[i + 1] != 4 {
+                    return false;
+                }
+                let old_mss = u16::from_be_bytes([pkt[i + 2], pkt[i + 3]]);
+                if old_mss <= max_mss {
+                    return false;
+                }
+                pkt[i + 2..i + 4].copy_from_slice(&max_mss.to_be_bytes());
+                let old_csum = u16::from_be_bytes([pkt[tcp_off + 16], pkt[tcp_off + 17]]);
+                let new_csum = rfc1624_update_u16(old_csum, old_mss, max_mss);
+                pkt[tcp_off + 16..tcp_off + 18].copy_from_slice(&new_csum.to_be_bytes());
+                return true;
+            }
+            _ => {
+                if i + 1 >= opt_end {
+                    return false;
+                }
+                let len = pkt[i + 1] as usize;
+                if len < 2 || i + len > opt_end {
+                    return false;
+                }
+                i += len;
+            }
+        }
+    }
+    false
+}
+
 fn egress_loop_guard_active() -> bool {
     crate::egress::mark() != 0
         || crate::settings::var("AETHER_EGRESS_IFACE")
@@ -935,9 +1019,10 @@ impl TunRuntime {
         let active_clone = Arc::clone(&active_os_tx);
         let stats = Arc::new(TunStats::default());
         let tx_stats = Arc::clone(&stats);
+        let tun_mtu = mtu;
 
         let reader_task = crate::context::spawn(async move {
-            while let Some(pkt) = from_os.recv().await {
+            while let Some(mut pkt) = from_os.recv().await {
                 if pkt.is_empty() || pkt.len() > MAX_IP_PACKET {
                     tx_stats.malformed_packets.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -956,6 +1041,7 @@ impl TunRuntime {
                     tx_stats.bypassed_packets.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                clamp_tcp_syn_mss(&mut pkt, tun_mtu);
                 let tx = { active_clone.read().as_ref().map(|s| s.tx.clone()) };
                 let Some(tx) = tx else {
                     continue;
@@ -1016,6 +1102,7 @@ impl TunRuntime {
         let in_addrs = Arc::clone(&tunnel_addrs);
         let to_os = self.hub.to_os.clone();
         let rx_stats = Arc::clone(&self.hub.stats);
+        let rx_mtu = self.mtu;
 
         let bridge_task = crate::context::spawn(async move {
             let outbound = async move {
@@ -1078,6 +1165,7 @@ impl TunRuntime {
                     if let (Some(from_v6), Some(to_v6)) = (addrs.v6, tun_v6) {
                         rewrite_packet_ip(&mut pkt, false, IpAddr::V6(from_v6), IpAddr::V6(to_v6));
                     }
+                    clamp_tcp_syn_mss(&mut pkt, rx_mtu);
                     let len = pkt.len() as u64;
                     if to_os.try_send(pkt).is_ok() {
                         rx_stats.rx_packets.fetch_add(1, Ordering::Relaxed);
@@ -3389,6 +3477,7 @@ mod tests {
             no_route: true,
             bypass_private: true,
             wintun_dll: std::env::var("AETHER_WINTUN_DLL").ok(),
+            tun_fd: None,
         };
         let (io, backend) = open_os_tun(&cfg).expect("open wintun");
         let rt = TunRuntime::from_io(io, cfg, backend).expect("start tun runtime");
@@ -3496,5 +3585,90 @@ mod tests {
         assert_eq!(got, payload);
         drop(io);
         unsafe { libc::close(fds[1]) };
+    }
+
+    #[test]
+    fn tcp_syn_mss_clamp_rewrites_v4_and_v6_and_preserves_valid_checksums() {
+        fn tcp_checksum_v4(pkt: &[u8]) -> u16 {
+            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+            let tcp = &pkt[ihl..];
+            let mut sum: u32 = 0;
+            for &[b0, b1] in pkt[12..20].as_chunks::<2>().0 {
+                sum += u16::from_be_bytes([b0, b1]) as u32;
+            }
+            sum += 6u32 + (tcp.len() as u32);
+            let mut i = 0;
+            while i + 1 < tcp.len() {
+                sum += u16::from_be_bytes([tcp[i], tcp[i + 1]]) as u32;
+                i += 2;
+            }
+            if i < tcp.len() {
+                sum += (tcp[i] as u32) << 8;
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+
+        // IPv4 TCP SYN with MSS=1460 -> clamped to 1280 - 40 = 1240.
+        let mut pkt = vec![0u8; 44];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&44u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[172, 16, 0, 2]);
+        pkt[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        // TCP header (24 bytes, data offset = 6)
+        pkt[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[32] = 0x60; // data offset = 6 * 4 = 24
+        pkt[33] = 0x02; // SYN
+        // Option: MSS (kind=2, len=4, val=1460)
+        pkt[40] = 2;
+        pkt[41] = 4;
+        pkt[42..44].copy_from_slice(&1460u16.to_be_bytes());
+        let csum = tcp_checksum_v4(&pkt);
+        pkt[36..38].copy_from_slice(&csum.to_be_bytes());
+        assert_eq!(tcp_checksum_v4(&pkt), 0);
+
+        assert!(clamp_tcp_syn_mss(&mut pkt, 1280));
+        assert_eq!(u16::from_be_bytes([pkt[42], pkt[43]]), 1240);
+        assert_eq!(tcp_checksum_v4(&pkt), 0, "RFC 1624 incremental checksum must stay valid");
+
+        // Smaller MSS must not be raised.
+        assert!(!clamp_tcp_syn_mss(&mut pkt, 1400));
+        assert_eq!(u16::from_be_bytes([pkt[42], pkt[43]]), 1240);
+
+        // Non-SYN packets must not be modified.
+        pkt[33] = 0x10; // ACK only
+        pkt[42..44].copy_from_slice(&1460u16.to_be_bytes());
+        assert!(!clamp_tcp_syn_mss(&mut pkt, 1280));
+        assert_eq!(u16::from_be_bytes([pkt[42], pkt[43]]), 1460);
+
+        // IPv6 TCP SYN with MSS=1440 -> clamped to 1280 - 60 = 1220.
+        let mut v6 = vec![0u8; 64];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&24u16.to_be_bytes());
+        v6[6] = 6; // TCP
+        v6[7] = 64;
+        v6[52] = 0x60;
+        v6[53] = 0x12; // SYN+ACK
+        v6[60] = 2;
+        v6[61] = 4;
+        v6[62..64].copy_from_slice(&1440u16.to_be_bytes());
+        assert!(clamp_tcp_syn_mss(&mut v6, 1280));
+        assert_eq!(u16::from_be_bytes([v6[62], v6[63]]), 1220);
+
+        // Truncated/malformed options must never panic.
+        for bad_len in [0usize, 1, 20, 39, 41, 42] {
+            let mut bad = vec![0x45u8; bad_len];
+            if bad_len > 33 {
+                bad[9] = 6;
+                bad[32] = 0xf0;
+                bad[33] = 0x02;
+            }
+            let _ = clamp_tcp_syn_mss(&mut bad, 1280);
+        }
     }
 }

@@ -40,6 +40,7 @@ fn udp_buf() -> usize {
 
 fn udp_meta() -> usize {
     match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::UltraLow => 32,
         crate::sysprofile::Tier::Low => 64,
         crate::sysprofile::Tier::Medium => 128,
         crate::sysprofile::Tier::High => 256,
@@ -114,9 +115,14 @@ impl TcpLimits {
 type OpenTcpResp = oneshot::Sender<std::result::Result<TcpConn, String>>;
 type OpenUdpResp = oneshot::Sender<std::result::Result<UdpConn, String>>;
 
+const MAX_PACKET_POOL: usize = 128;
+const MAX_POOLED_BUF_CAP: usize = 4096;
+
 pub struct StackDevice {
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
+    rx_recycle: Vec<Vec<u8>>,
+    tx_pool: Vec<Vec<u8>>,
     mtu: usize,
 }
 
@@ -125,40 +131,79 @@ impl StackDevice {
         Self {
             rx: VecDeque::new(),
             tx: VecDeque::new(),
+            rx_recycle: Vec::with_capacity(MAX_PACKET_POOL),
+            tx_pool: Vec::with_capacity(MAX_PACKET_POOL),
             mtu,
         }
     }
+
+    fn refill_tx_pool(&mut self) {
+        while self.tx_pool.len() < MAX_PACKET_POOL {
+            let Some(buf) = self.rx_recycle.pop() else {
+                break;
+            };
+            self.tx_pool.push(buf);
+        }
+        self.rx_recycle.clear();
+    }
 }
 
-pub struct StackRxToken(Vec<u8>);
-pub struct StackTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+pub struct StackRxToken<'a> {
+    buf: Vec<u8>,
+    recycle: &'a mut Vec<Vec<u8>>,
+}
 
-impl RxToken for StackRxToken {
-    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+pub struct StackTxToken<'a> {
+    tx: &'a mut VecDeque<Vec<u8>>,
+    pool: &'a mut Vec<Vec<u8>>,
+}
+
+impl<'a> RxToken for StackRxToken<'a> {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(mut self, f: F) -> R {
+        let r = f(&self.buf);
+        if self.recycle.len() < MAX_PACKET_POOL && self.buf.capacity() <= MAX_POOLED_BUF_CAP {
+            self.buf.clear();
+            self.recycle.push(self.buf);
+        }
+        r
     }
 }
 
 impl<'a> TxToken for StackTxToken<'a> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut buf = vec![0u8; len];
+        let mut buf = self.pool.pop().unwrap_or_else(|| Vec::with_capacity(len));
+        buf.resize(len, 0);
         let r = f(&mut buf);
-        self.0.push_back(buf);
+        self.tx.push_back(buf);
         r
     }
 }
 
 impl Device for StackDevice {
-    type RxToken<'a> = StackRxToken;
+    type RxToken<'a> = StackRxToken<'a>;
     type TxToken<'a> = StackTxToken<'a>;
 
     fn receive(&mut self, _t: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        self.refill_tx_pool();
         let pkt = self.rx.pop_front()?;
-        Some((StackRxToken(pkt), StackTxToken(&mut self.tx)))
+        Some((
+            StackRxToken {
+                buf: pkt,
+                recycle: &mut self.rx_recycle,
+            },
+            StackTxToken {
+                tx: &mut self.tx,
+                pool: &mut self.tx_pool,
+            },
+        ))
     }
 
     fn transmit(&mut self, _t: Instant) -> Option<Self::TxToken<'_>> {
-        Some(StackTxToken(&mut self.tx))
+        self.refill_tx_pool();
+        Some(StackTxToken {
+            tx: &mut self.tx,
+            pool: &mut self.tx_pool,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -1065,8 +1110,13 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
                 let _ = resp.send(Err("ephemeral ports exhausted".into()));
                 return;
             };
-            let rx_size = rx_buf.unwrap_or_else(tcp_rx_buf);
-            let tx_size = tx_buf.unwrap_or_else(tcp_tx_buf);
+            let (auto_rx, auto_tx) = crate::sysprofile::tcp_buf_for_concurrency(
+                s.tcp_conns.len(),
+                tcp_rx_buf(),
+                tcp_tx_buf(),
+            );
+            let rx_size = rx_buf.unwrap_or(auto_rx);
+            let tx_size = tx_buf.unwrap_or(auto_tx);
             let rx_buf = tcp::SocketBuffer::new(vec![0u8; rx_size]);
             let tx_buf = tcp::SocketBuffer::new(vec![0u8; tx_size]);
             let mut socket = tcp::Socket::new(rx_buf, tx_buf);

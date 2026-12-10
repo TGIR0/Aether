@@ -238,6 +238,7 @@ pub struct Channels {
 
 fn outbound_queue() -> usize {
     match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::UltraLow => 64,
         crate::sysprofile::Tier::Low => 256,
         crate::sysprofile::Tier::Medium => 512,
         crate::sysprofile::Tier::High => 1024,
@@ -419,6 +420,19 @@ pub(crate) mod udp_offload {
             cmsg_level: i32,
             cmsg_type: i32,
         }
+
+        #[cfg(target_pointer_width = "64")]
+        const _: () = {
+            assert!(size_of::<WsaBuf>() == 16);
+            assert!(size_of::<WsaMsg>() == 56);
+            assert!(size_of::<WsaCmsgHdr>() == 16);
+        };
+        #[cfg(target_pointer_width = "32")]
+        const _: () = {
+            assert!(size_of::<WsaBuf>() == 8);
+            assert!(size_of::<WsaMsg>() == 28);
+            assert!(size_of::<WsaCmsgHdr>() == 12);
+        };
 
         type WsaRecvMsgFn = unsafe extern "system" fn(
             usize,
