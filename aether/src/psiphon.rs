@@ -147,6 +147,24 @@ pub fn binary() -> Option<PathBuf> {
         return Some(given);
     }
 
+    // Android 10+ W^X SELinux forbids execve() from writable app data directories;
+    // clients ship transports inside nativeLibraryDir as libpsiphon*.so.
+    if let Ok(native_dir) = crate::settings::var("AETHER_NATIVE_LIB_DIR") {
+        let dir = PathBuf::from(native_dir.trim());
+        if !native_dir.trim().is_empty() {
+            for name in [
+                "libpsiphon.so",
+                "libpsiphon-tunnel-core.so",
+                "psiphon-tunnel-core",
+            ] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
     let suffix = exe_suffix();
     for dir in search_dirs() {
         for name in BINARY_NAMES {
@@ -965,7 +983,7 @@ pub async fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         let parent_pid = std::process::id();
         command.pre_exec(move || {

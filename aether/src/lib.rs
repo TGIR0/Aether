@@ -7,6 +7,7 @@ mod carrier;
 pub mod cli;
 pub mod config;
 pub mod consts;
+pub mod context;
 pub mod control;
 pub mod dns;
 pub mod ech;
@@ -85,7 +86,11 @@ pub async fn run() -> Result<()> {
 
 pub async fn run_with(args: Vec<String>) -> Result<()> {
     init_rustls_ring();
-    let _settings = crate::settings::fresh();
+    let _settings = if crate::context::current().is_none() {
+        Some(crate::settings::fresh())
+    } else {
+        None
+    };
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }

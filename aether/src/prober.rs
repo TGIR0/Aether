@@ -1422,12 +1422,12 @@ mod tests {
     }
 
     async fn quic_answers(peer: SocketAddr, timeout: Duration) -> Option<Duration> {
-        let bind = if peer.is_ipv4() {
-            "0.0.0.0:0"
+        let bind: SocketAddr = if peer.is_ipv4() {
+            "0.0.0.0:0".parse().ok()?
         } else {
-            "[::]:0"
+            "[::]:0".parse().ok()?
         };
-        let sock = tokio::net::UdpSocket::bind(bind).await.ok()?;
+        let sock = crate::egress::udp_bind(bind).ok()?;
         sock.connect(peer).await.ok()?;
         let local = sock.local_addr().ok()?;
 
@@ -1462,7 +1462,7 @@ mod tests {
 
     async fn tcp_answers(peer: SocketAddr, timeout: Duration) -> Option<Duration> {
         let started = Instant::now();
-        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(peer)).await {
+        match tokio::time::timeout(timeout, crate::egress::tcp_connect(peer)).await {
             Ok(Ok(_)) => Some(started.elapsed()),
             _ => None,
         }

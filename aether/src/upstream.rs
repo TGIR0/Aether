@@ -130,8 +130,15 @@ pub fn configured() -> Option<Upstream> {
     if let Ok(proxy) = TASK_UPSTREAM.try_with(Upstream::clone) {
         return Some(proxy);
     }
-    static SEEN: std::sync::Mutex<Option<(String, Option<Upstream>)>> = std::sync::Mutex::new(None);
     let raw = crate::settings::var("AETHER_UPSTREAM").unwrap_or_default();
+    if crate::context::current().is_some() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Upstream::parse(trimmed).ok();
+    }
+    static SEEN: std::sync::Mutex<Option<(String, Option<Upstream>)>> = std::sync::Mutex::new(None);
     let mut seen = SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -580,7 +580,7 @@ pub(crate) async fn establish_masque(
 
     let (addr_tx, mut addr_rx) = tokio::sync::mpsc::channel::<quic::AssignedAddr>(8);
     let bridge_stack = stack.clone();
-    let bridge_task = tokio::spawn(async move {
+    let bridge_task = crate::context::spawn(async move {
         while let Some(a) = addr_rx.recv().await {
             if let Some(ref updater) = tun_addr_updater {
                 updater.set(a.ip);
@@ -617,7 +617,7 @@ pub(crate) async fn establish_masque(
             log::warn!("[-] --oob-h2 is ignored on HTTP/2; it only applies to HTTP/3 (QUIC)");
         }
         log::info!("[+] [{label}] MASQUE transport: HTTP/2 (TCP) to {peer} (inner mtu {mtu})");
-        tokio::spawn(masque_h2::run(
+        crate::context::spawn(masque_h2::run(
             h2cfg,
             internals,
             Some(addr_tx),
@@ -643,7 +643,7 @@ pub(crate) async fn establish_masque(
                 "[+] [{label}] MASQUE transport: HTTP/3 (QUIC, OOB-H2 bootstrap) to {peer} (inner mtu {mtu}, datagram {})",
                 cfg.datagram_budget()
             );
-            tokio::spawn(crate::oob_quic::run(
+            crate::context::spawn(crate::oob_quic::run(
                 cfg,
                 internals,
                 Some(addr_tx),
@@ -654,7 +654,7 @@ pub(crate) async fn establish_masque(
                 "[+] [{label}] MASQUE transport: HTTP/3 (QUIC) to {peer} (inner mtu {mtu}, datagram {})",
                 cfg.datagram_budget()
             );
-            tokio::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
+            crate::context::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
         }
     };
     guard.push(tunnel_task.abort_handle());

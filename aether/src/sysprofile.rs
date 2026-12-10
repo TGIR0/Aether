@@ -159,11 +159,27 @@ fn memory_tier(cpus: usize, mem_mb: Option<u64>) -> Tier {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+fn cap_mobile_tier(tier: Tier) -> Tier {
+    match tier {
+        Tier::High => Tier::Medium,
+        other => other,
+    }
+}
+
 fn detect_tiers(cpus: usize, mem_mb: Option<u64>) -> (Tier, Tier) {
     if let Some(forced) = profile_override() {
         return (forced, forced);
     }
-    (memory_tier(cpus, mem_mb), cpu_tier(cpus))
+    let (mem, cpu) = (memory_tier(cpus, mem_mb), cpu_tier(cpus));
+    // Android phones report 4-12 GB RAM and 8 big.LITTLE cores, but background VpnService
+    // processes face strict lmkd memory caps and cellular concurrency limits; cap auto-tier to Medium.
+    #[cfg(target_os = "android")]
+    {
+        return (cap_mobile_tier(mem), cap_mobile_tier(cpu));
+    }
+    #[cfg(not(target_os = "android"))]
+    (mem, cpu)
 }
 
 /// Reads a buffer size in bytes from the environment, ignoring anything
@@ -411,10 +427,21 @@ mod tests {
 
     #[test]
     fn memory_and_cpu_tiers_are_decoupled() {
-        assert_eq!(detect_tiers(2, Some(4096)), (Tier::High, Tier::Low));
-        assert_eq!(detect_tiers(2, Some(1024)), (Tier::Medium, Tier::Low));
-        assert_eq!(detect_tiers(8, Some(256)), (Tier::Low, Tier::High));
-        assert_eq!(detect_tiers(2, None), (Tier::Low, Tier::Low));
-        assert_eq!(detect_tiers(8, None), (Tier::High, Tier::High));
+        assert_eq!(cap_mobile_tier(Tier::High), Tier::Medium);
+        assert_eq!(cap_mobile_tier(Tier::Medium), Tier::Medium);
+        assert_eq!(cap_mobile_tier(Tier::Low), Tier::Low);
+        #[cfg(not(target_os = "android"))]
+        {
+            assert_eq!(detect_tiers(2, Some(4096)), (Tier::High, Tier::Low));
+            assert_eq!(detect_tiers(2, Some(1024)), (Tier::Medium, Tier::Low));
+            assert_eq!(detect_tiers(8, Some(256)), (Tier::Low, Tier::High));
+            assert_eq!(detect_tiers(2, None), (Tier::Low, Tier::Low));
+            assert_eq!(detect_tiers(8, None), (Tier::High, Tier::High));
+        }
+        #[cfg(target_os = "android")]
+        {
+            assert_eq!(detect_tiers(8, Some(8192)), (Tier::Medium, Tier::Medium));
+            assert_eq!(detect_tiers(2, Some(256)), (Tier::Low, Tier::Low));
+        }
     }
 }

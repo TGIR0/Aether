@@ -423,11 +423,11 @@ where
                 crate::control::inc_active_conns();
                 let conn_guard = ConnGuard;
                 let client = serve_one(sock, peer);
-                clients.spawn(async move {
+                clients.spawn(crate::context::inherit(async move {
                     let _conn_guard = conn_guard;
                     client.await;
                     drop(permit);
-                });
+                }));
             }
         }
     }

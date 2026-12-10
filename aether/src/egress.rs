@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ pub enum EgressError {
 }
 
 #[derive(Debug, Clone)]
-struct EgressIface {
+pub(crate) struct EgressIface {
     name: String,
     #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     index: u32,
@@ -37,6 +38,73 @@ static PROTECT_FD_CB: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 /// Contract: return `0` on success (e.g. Android `VpnService.protect(fd)` returned `true`),
 /// and a non-zero value on failure.
 pub type ProtectFdCallback = extern "C" fn(i32) -> i32;
+
+/// Per-instance platform FFI callback with opaque `user_data` pointer.
+pub type ProtectFdWithContextCallback = extern "C" fn(*mut c_void, i32) -> i32;
+
+pub(crate) struct EgressState {
+    mark: AtomicU32,
+    iface: RwLock<Option<EgressIface>>,
+    protect_cb: AtomicPtr<()>,
+    protect_ctx_cb: AtomicPtr<()>,
+    protect_ctx_user: AtomicUsize,
+}
+
+impl EgressState {
+    pub(crate) fn new() -> Self {
+        Self {
+            mark: AtomicU32::new(0),
+            iface: RwLock::new(None),
+            protect_cb: AtomicPtr::new(std::ptr::null_mut()),
+            protect_ctx_cb: AtomicPtr::new(std::ptr::null_mut()),
+            protect_ctx_user: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn set_protect_ctx(
+        &self,
+        cb: Option<ProtectFdWithContextCallback>,
+        user_data: *mut c_void,
+    ) {
+        self.protect_ctx_user
+            .store(user_data as usize, Ordering::Release);
+        let ptr = match cb {
+            Some(f) => f as *mut (),
+            None => std::ptr::null_mut(),
+        };
+        self.protect_ctx_cb.store(ptr, Ordering::Release);
+    }
+
+    pub(crate) fn set_protect_legacy(&self, cb: Option<ProtectFdCallback>) {
+        let ptr = match cb {
+            Some(f) => f as *mut (),
+            None => std::ptr::null_mut(),
+        };
+        self.protect_cb.store(ptr, Ordering::Release);
+    }
+
+    pub(crate) fn set_mark(&self, mark: u32) {
+        self.mark.store(mark, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark(&self) -> u32 {
+        self.mark.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_iface(&self, iface: Option<EgressIface>) {
+        *self
+            .iface
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = iface;
+    }
+
+    pub(crate) fn iface(&self) -> Option<EgressIface> {
+        self.iface
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
 
 fn egress_iface_slot() -> &'static RwLock<Option<EgressIface>> {
     EGRESS_IFACE.get_or_init(|| RwLock::new(None))
@@ -75,6 +143,10 @@ pub fn set_egress_iface(iface: Option<String>) -> io::Result<()> {
         Some(name) => Some(resolve_egress_iface(&name)?),
         None => None,
     };
+    if let Some(ctx) = crate::context::current() {
+        ctx.egress.set_iface(resolved);
+        return Ok(());
+    }
     *egress_iface_slot()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved;
@@ -82,6 +154,9 @@ pub fn set_egress_iface(iface: Option<String>) -> io::Result<()> {
 }
 
 pub fn egress_iface() -> Option<String> {
+    if let Some(ctx) = crate::context::current() {
+        return ctx.egress.iface().map(|entry| entry.name);
+    }
     egress_iface_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -90,6 +165,9 @@ pub fn egress_iface() -> Option<String> {
 }
 
 pub fn iface_configured() -> bool {
+    if let Some(ctx) = crate::context::current() {
+        return ctx.egress.iface().is_some();
+    }
     egress_iface_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -97,6 +175,9 @@ pub fn iface_configured() -> bool {
 }
 
 fn current_egress_iface() -> Option<EgressIface> {
+    if let Some(ctx) = crate::context::current() {
+        return ctx.egress.iface();
+    }
     egress_iface_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -104,6 +185,10 @@ fn current_egress_iface() -> Option<EgressIface> {
 }
 
 pub fn register_protect_fd_callback(cb: Option<ProtectFdCallback>) {
+    if let Some(ctx) = crate::context::current() {
+        ctx.egress.set_protect_legacy(cb);
+        return;
+    }
     let ptr = match cb {
         Some(f) => f as *mut (),
         None => std::ptr::null_mut(),
@@ -121,15 +206,45 @@ pub extern "C" fn aether_register_protect_fd_cb(cb: Option<ProtectFdCallback>) {
 fn apply_egress_protection(socket: &SockRef<'_>) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let cb_ptr = PROTECT_FD_CB.load(Ordering::Acquire);
-        if !cb_ptr.is_null() {
-            use std::os::unix::io::AsRawFd;
-            let cb: ProtectFdCallback = unsafe { std::mem::transmute(cb_ptr) };
-            let rc = cb(socket.as_raw_fd());
-            if rc != 0 {
-                return Err(io::Error::other(format!(
-                    "protect_fd callback rejected socket fd (rc={rc})"
-                )));
+        use std::os::unix::io::AsRawFd;
+        let fd = socket.as_raw_fd();
+        let mut invoked = false;
+        if let Some(ctx) = crate::context::current() {
+            let ctx_ptr = ctx.egress.protect_ctx_cb.load(Ordering::Acquire);
+            if !ctx_ptr.is_null() {
+                invoked = true;
+                let user = ctx.egress.protect_ctx_user.load(Ordering::Acquire) as *mut c_void;
+                let cb: ProtectFdWithContextCallback = unsafe { std::mem::transmute(ctx_ptr) };
+                let rc = cb(user, fd);
+                if rc != 0 {
+                    return Err(io::Error::other(format!(
+                        "protect_fd callback rejected socket fd (rc={rc})"
+                    )));
+                }
+            } else {
+                let leg_ptr = ctx.egress.protect_cb.load(Ordering::Acquire);
+                if !leg_ptr.is_null() {
+                    invoked = true;
+                    let cb: ProtectFdCallback = unsafe { std::mem::transmute(leg_ptr) };
+                    let rc = cb(fd);
+                    if rc != 0 {
+                        return Err(io::Error::other(format!(
+                            "protect_fd callback rejected socket fd (rc={rc})"
+                        )));
+                    }
+                }
+            }
+        }
+        if !invoked {
+            let cb_ptr = PROTECT_FD_CB.load(Ordering::Acquire);
+            if !cb_ptr.is_null() {
+                let cb: ProtectFdCallback = unsafe { std::mem::transmute(cb_ptr) };
+                let rc = cb(fd);
+                if rc != 0 {
+                    return Err(io::Error::other(format!(
+                        "protect_fd callback rejected socket fd (rc={rc})"
+                    )));
+                }
             }
         }
     }
@@ -428,9 +543,13 @@ pub fn init() -> Result<()> {
                     error,
                 }
             })?;
-            *egress_iface_slot()
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+            if let Some(ctx) = crate::context::current() {
+                ctx.egress.set_iface(Some(target));
+            } else {
+                *egress_iface_slot()
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+            }
             log::info!("[+] outgoing sockets bound to egress interface '{name}'");
         }
         None => {
@@ -438,10 +557,18 @@ pub fn init() -> Result<()> {
         }
     }
 
+    let set_mark_val = |m: u32| {
+        if let Some(ctx) = crate::context::current() {
+            ctx.egress.set_mark(m);
+        } else {
+            MARK.store(m, Ordering::Relaxed);
+        }
+    };
+
     let raw = match crate::settings::var("AETHER_MARK") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
-            MARK.store(0, Ordering::Relaxed);
+            set_mark_val(0);
             return Ok(());
         }
     };
@@ -449,7 +576,7 @@ pub fn init() -> Result<()> {
     let mark = parse_mark(&raw).ok_or_else(|| EgressError::NotAMark(raw.trim().to_string()))?;
 
     if mark == 0 {
-        MARK.store(0, Ordering::Relaxed);
+        set_mark_val(0);
         return Ok(());
     }
 
@@ -459,7 +586,7 @@ pub fn init() -> Result<()> {
         probe
             .set_mark(mark)
             .map_err(|error| EgressError::CannotMark { mark, error })?;
-        MARK.store(mark, Ordering::Relaxed);
+        set_mark_val(mark);
         log::info!("[+] outgoing sockets carry firewall mark {mark:#x}");
     }
 
@@ -478,14 +605,106 @@ fn parse_mark(raw: &str) -> Option<u32> {
 }
 
 pub fn mark() -> u32 {
+    if let Some(ctx) = crate::context::current() {
+        return ctx.egress.mark();
+    }
     MARK.load(Ordering::Relaxed)
+}
+
+/// Returns true when any egress hook (`protect_fd`, `SO_MARK`, or bound interface) is active.
+pub fn has_socket_hook() -> bool {
+    if mark() != 0 || iface_configured() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(ctx) = crate::context::current() {
+            if !ctx.egress.protect_ctx_cb.load(Ordering::Acquire).is_null()
+                || !ctx.egress.protect_cb.load(Ordering::Acquire).is_null()
+            {
+                return true;
+            }
+        }
+        if !PROTECT_FD_CB.load(Ordering::Acquire).is_null() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Spawns a temporary loopback-only HTTP CONNECT forwarder whose outbound TCP sockets
+/// go through `egress::tcp_connect` (triggering `VpnService.protect`, `SO_MARK`, and
+/// `SO_BINDTODEVICE` for HTTP clients like `reqwest`).
+pub(crate) async fn spawn_protected_http_proxy(
+) -> io::Result<(SocketAddr, tokio::task::AbortHandle)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let local = listener.local_addr()?;
+    let handle = crate::context::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            crate::context::spawn(async move {
+                let mut head = Vec::with_capacity(512);
+                let mut buf = [0u8; 512];
+                loop {
+                    let Ok(n) = client.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 8192 {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&head);
+                let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+                let (Some(method), Some(authority)) = (parts.next(), parts.next()) else {
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                };
+                if !method.eq_ignore_ascii_case("CONNECT") {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let Ok(mut addrs) = tokio::net::lookup_host(authority).await else {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return;
+                };
+                let mut upstream = None;
+                for addr in addrs.by_ref() {
+                    if let Ok(stream) = tcp_connect(addr).await {
+                        upstream = Some(stream);
+                        break;
+                    }
+                }
+                let Some(mut upstream) = upstream else {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return;
+                };
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    })
+    .abort_handle();
+    Ok((local, handle))
 }
 
 pub fn apply(socket: SockRef<'_>) -> io::Result<()> {
     apply_egress_protection(&socket)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let mark = MARK.load(Ordering::Relaxed);
+        let mark = mark();
         if mark != 0 {
             socket.set_mark(mark)?;
         }

@@ -269,6 +269,19 @@ fn runnable(path: &Path) -> bool {
 }
 
 fn locate(name: &str) -> Option<PathBuf> {
+    if let Ok(native_dir) = crate::settings::var("AETHER_NATIVE_LIB_DIR") {
+        let trimmed = native_dir.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            for candidate_name in [format!("lib{name}.so"), name.to_string()] {
+                let candidate = dir.join(candidate_name);
+                if runnable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
     let filenames: Vec<String> = if cfg!(windows) {
         vec![format!("{name}.exe"), name.to_string()]
     } else {
@@ -415,7 +428,15 @@ pub fn install_hint() -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn http_client(through: Option<std::net::SocketAddr>) -> Result<reqwest::Client> {
+    http_client_with_local_proxy(through, None)
+}
+
+fn http_client_with_local_proxy(
+    through: Option<std::net::SocketAddr>,
+    egress_http_proxy: Option<std::net::SocketAddr>,
+) -> Result<reqwest::Client> {
     crate::init_rustls_ring();
     let mut builder = reqwest::Client::builder()
         .user_agent(crate::consts::UA_REGISTER)
@@ -439,6 +460,14 @@ fn http_client(through: Option<std::net::SocketAddr>) -> Result<reqwest::Client>
         None => {
             if let Some(upstream) = crate::upstream::configured() {
                 builder = builder.proxy(upstream.as_reqwest_proxy()?);
+            } else if let Some(local_proxy) = egress_http_proxy {
+                let p = reqwest::Proxy::all(format!("http://{local_proxy}")).map_err(|error| {
+                    BridgeError::Proxy {
+                        proxy: local_proxy.to_string(),
+                        error,
+                    }
+                })?;
+                builder = builder.proxy(p);
             }
         }
     }
@@ -729,7 +758,29 @@ pub async fn fetch(
         return (fresh.lines.clone(), "cache");
     }
 
-    let client = match http_client(through) {
+    struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+    let (egress_proxy_addr, _egress_proxy_guard) =
+        if through.is_none() && crate::upstream::configured().is_none() && crate::egress::has_socket_hook()
+        {
+            match crate::egress::spawn_protected_http_proxy().await {
+                Ok((addr, handle)) => (Some(addr), AbortOnDrop(Some(handle))),
+                Err(e) => {
+                    log::warn!("[-] could not start egress bridge proxy: {e}");
+                    (None, AbortOnDrop(None))
+                }
+            }
+        } else {
+            (None, AbortOnDrop(None))
+        };
+
+    let client = match http_client_with_local_proxy(through, egress_proxy_addr) {
         Ok(client) => client,
         Err(e) => {
             log::warn!("[-] cannot build a client to fetch bridges: {e}");

@@ -20,6 +20,42 @@ static UDP_PACKETS_DOWN: AtomicU64 = AtomicU64::new(0);
 static RELOADS: AtomicU64 = AtomicU64::new(0);
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
+pub(crate) struct ControlState {
+    ready: AtomicBool,
+    active_conns: AtomicU64,
+    total_conns: AtomicU64,
+    reconnects: AtomicU64,
+    udp_packets_up: AtomicU64,
+    udp_packets_down: AtomicU64,
+    reloads: AtomicU64,
+    started_at: Instant,
+}
+
+impl ControlState {
+    pub(crate) fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            active_conns: AtomicU64::new(0),
+            total_conns: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+            udp_packets_up: AtomicU64::new(0),
+            udp_packets_down: AtomicU64::new(0),
+            reloads: AtomicU64::new(0),
+            started_at: Instant::now(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_conns(&self) -> u64 {
+        self.active_conns.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconnects(&self) -> u64 {
+        self.reconnects.load(Ordering::Relaxed)
+    }
+}
+
 const MAX_HTTP_REQ_BYTES: usize = 8192;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,6 +89,7 @@ pub struct AetherProfile {
 
 const ALLOWED_EXTRA_KEYS: &[&str] = &[
     "AETHER_AUTO",
+    "AETHER_DNS_FAKEIP",
     "AETHER_DNS_STRATEGY",
     "AETHER_ECH_DNS",
     "AETHER_ECH_DOMAIN",
@@ -75,13 +112,17 @@ const ALLOWED_EXTRA_KEYS: &[&str] = &[
     "AETHER_MASQUE_H2_FRAGMENT_HEADER",
     "AETHER_MASQUE_PORTS",
     "AETHER_MASQUE_VALIDATE_SECS",
+    "AETHER_MIM_INNER_H3",
+    "AETHER_NATIVE_LIB_DIR",
     "AETHER_NOIZE",
     "AETHER_NOIZE_PROFILE",
+    "AETHER_OFFLINE_GUARD",
     "AETHER_OOB_H2_PEER",
     "AETHER_PERF_PROFILE",
     "AETHER_QUIC_CC",
     "AETHER_QUIC_MIGRATE_SECS",
     "AETHER_QUIC_OOB_H2",
+    "AETHER_QUIC_OOO_INIT",
     "AETHER_QUIC_PRIMER",
     "AETHER_QUIC_V2",
     "AETHER_ROUTE_PROXY",
@@ -92,6 +133,8 @@ const ALLOWED_EXTRA_KEYS: &[&str] = &[
     "AETHER_TLS_PROFILE",
     "AETHER_UDP_IDLE_SECS",
     "AETHER_WG_ENDPOINT_COOLDOWN_SECS",
+    "AETHER_WG_MTU",
+    "AETHER_WG_PORTS",
     "AETHER_WG_STALE_SECS",
 ];
 
@@ -237,6 +280,9 @@ pub fn reload() -> Result<u64> {
         }
     }
     crate::socks::reload_routes();
+    if let Some(ctx) = crate::context::current() {
+        return Ok(ctx.control.reloads.fetch_add(1, Ordering::Relaxed) + 1);
+    }
     Ok(RELOADS.fetch_add(1, Ordering::Relaxed) + 1)
 }
 
@@ -256,24 +302,41 @@ impl Drop for ReadyGuard {
 }
 
 pub fn mark_ready(ready: bool) {
+    if let Some(ctx) = crate::context::current() {
+        ctx.control.ready.store(ready, Ordering::Release);
+        ctx.set_state(if ready { "connected" } else { "disconnected" });
+        return;
+    }
     let _ = PROCESS_START.get_or_init(Instant::now);
     READY.store(ready, Ordering::Release);
 }
 
 pub fn is_ready() -> bool {
+    if let Some(ctx) = crate::context::current() {
+        return ctx.control.ready.load(Ordering::Acquire);
+    }
     READY.load(Ordering::Acquire)
 }
 
 pub fn inc_active_conns() {
+    if let Some(ctx) = crate::context::current() {
+        ctx.control.active_conns.fetch_add(1, Ordering::Relaxed);
+        ctx.control.total_conns.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
     TOTAL_CONNS.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn dec_active_conns() {
-    let mut cur = ACTIVE_CONNS.load(Ordering::Relaxed);
+    let target = crate::context::current();
+    let atom = target
+        .as_ref()
+        .map(|c| &c.control.active_conns)
+        .unwrap_or(&ACTIVE_CONNS);
+    let mut cur = atom.load(Ordering::Relaxed);
     while cur > 0 {
-        match ACTIVE_CONNS.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed)
-        {
+        match atom.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => break,
             Err(actual) => cur = actual,
         }
@@ -281,14 +344,27 @@ pub fn dec_active_conns() {
 }
 
 pub fn inc_reconnects() {
+    if let Some(ctx) = crate::context::current() {
+        ctx.control.reconnects.fetch_add(1, Ordering::Relaxed);
+        ctx.set_state("reconnecting");
+        return;
+    }
     RECONNECTS.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn add_udp_up(packets: u64) {
+    if let Some(ctx) = crate::context::current() {
+        ctx.control.udp_packets_up.fetch_add(packets, Ordering::Relaxed);
+        return;
+    }
     UDP_PACKETS_UP.fetch_add(packets, Ordering::Relaxed);
 }
 
 pub fn add_udp_down(packets: u64) {
+    if let Some(ctx) = crate::context::current() {
+        ctx.control.udp_packets_down.fetch_add(packets, Ordering::Relaxed);
+        return;
+    }
     UDP_PACKETS_DOWN.fetch_add(packets, Ordering::Relaxed);
 }
 
@@ -296,9 +372,12 @@ pub fn add_udp_down(packets: u64) {
 pub struct TelemetrySnapshot {
     pub version: &'static str,
     pub ready: bool,
+    pub state: String,
     pub uptime_secs: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
     pub active_connections: u64,
     pub total_connections: u64,
     pub reconnects: u64,
@@ -307,6 +386,10 @@ pub struct TelemetrySnapshot {
     pub reloads: u64,
     pub protocol: String,
     pub bind: String,
+    pub peer: Option<String>,
+    pub exit_colo: Option<String>,
+    pub rtt_ms: Option<u32>,
+    pub network_state: String,
 }
 
 impl TelemetrySnapshot {
@@ -360,7 +443,56 @@ impl TelemetrySnapshot {
     }
 }
 
+pub fn snapshot_for(ctx: &crate::context::InstanceContext) -> TelemetrySnapshot {
+    let stats = ctx.stats.snapshot();
+    let uptime_secs = stats
+        .uptime
+        .as_secs()
+        .max(ctx.control.started_at.elapsed().as_secs());
+    let rt = ctx.runtime_telemetry();
+    let protocol = ctx
+        .settings
+        .snapshot()
+        .get("AETHER_PROTOCOL")
+        .cloned()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| rt.transport.clone());
+    let bind = ctx
+        .settings
+        .snapshot()
+        .get("AETHER_SOCKS")
+        .cloned()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1:1819".to_string());
+
+    TelemetrySnapshot {
+        version: env!("CARGO_PKG_VERSION"),
+        ready: ctx.control.ready.load(Ordering::Acquire),
+        state: rt.state,
+        uptime_secs,
+        bytes_up: stats.up,
+        bytes_down: stats.down,
+        tx_bps: stats.tx_bps,
+        rx_bps: stats.rx_bps,
+        active_connections: ctx.control.active_conns.load(Ordering::Relaxed),
+        total_connections: ctx.control.total_conns.load(Ordering::Relaxed),
+        reconnects: ctx.control.reconnects.load(Ordering::Relaxed),
+        udp_packets_up: ctx.control.udp_packets_up.load(Ordering::Relaxed),
+        udp_packets_down: ctx.control.udp_packets_down.load(Ordering::Relaxed),
+        reloads: ctx.control.reloads.load(Ordering::Relaxed),
+        protocol,
+        bind,
+        peer: rt.peer,
+        exit_colo: rt.exit_colo,
+        rtt_ms: rt.rtt_ms,
+        network_state: rt.network_state,
+    }
+}
+
 pub fn snapshot() -> TelemetrySnapshot {
+    if let Some(ctx) = crate::context::current() {
+        return snapshot_for(&ctx);
+    }
     let stats = crate::stats::snapshot();
     let started = PROCESS_START.get_or_init(Instant::now);
     let uptime_secs = stats.uptime.as_secs().max(started.elapsed().as_secs());
@@ -372,13 +504,21 @@ pub fn snapshot() -> TelemetrySnapshot {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:1819".to_string());
+    let ready = is_ready();
 
     TelemetrySnapshot {
         version: env!("CARGO_PKG_VERSION"),
-        ready: is_ready(),
+        ready,
+        state: if ready {
+            "connected".to_string()
+        } else {
+            "idle".to_string()
+        },
         uptime_secs,
         bytes_up: stats.up,
         bytes_down: stats.down,
+        tx_bps: stats.tx_bps,
+        rx_bps: stats.rx_bps,
         active_connections: ACTIVE_CONNS.load(Ordering::Relaxed),
         total_connections: TOTAL_CONNS.load(Ordering::Relaxed),
         reconnects: RECONNECTS.load(Ordering::Relaxed),
@@ -387,6 +527,10 @@ pub fn snapshot() -> TelemetrySnapshot {
         reloads: RELOADS.load(Ordering::Relaxed),
         protocol,
         bind,
+        peer: None,
+        exit_colo: None,
+        rtt_ms: None,
+        network_state: "online".to_string(),
     }
 }
 
@@ -428,7 +572,7 @@ pub async fn bind_and_spawn_from_env() -> Result<Option<tokio::task::AbortHandle
     let bound = listener.local_addr().unwrap_or(addr);
     log::info!("[+] control api listening on http://{bound}");
 
-    let handle = tokio::spawn(async move {
+    let handle = crate::context::spawn(async move {
         serve_listener(listener, token).await;
     });
     Ok(Some(handle.abort_handle()))
@@ -450,7 +594,7 @@ pub async fn serve_listener(listener: TcpListener, token: Option<String>) {
             }
         };
         let token = token.clone();
-        tokio::spawn(async move {
+        crate::context::spawn(async move {
             let _permit = permit;
             let _ = handle_connection(stream, token.as_deref()).await;
         });

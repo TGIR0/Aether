@@ -207,8 +207,22 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
     let fast_timeout = Duration::from_secs(FAST_PROBE_TIMEOUT_SECS);
     let mut consecutive_fails: u32 = 0;
     let mut last_rx = stack.rx_packets();
+    let mut net_rx = crate::context::subscribe_network_change();
+    let mut power_rx = crate::context::subscribe_power();
 
     loop {
+        if crate::context::is_power_idle() {
+            // Pause background health probes while the host reports Doze/low-power mode so we do
+            // not wake the cellular radio or emit false blackhole disconnects on timer freeze.
+            if let Some(ref mut prx) = power_rx {
+                let _ = prx.changed().await;
+            } else {
+                tokio::time::sleep(interval).await;
+            }
+            last_rx = stack.rx_packets();
+            consecutive_fails = 0;
+            continue;
+        }
         let wait = if consecutive_fails > 0 {
             Duration::from_secs(FAST_PROBE_RETRY_SECS).min(interval)
         } else {
@@ -217,6 +231,14 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
         let nudged = tokio::select! {
             _ = tokio::time::sleep(wait) => false,
             _ = stack.notified_stall(), if consecutive_fails == 0 => true,
+            _ = async {
+                match net_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => true,
         };
 
         let now_rx = stack.rx_packets();
@@ -341,12 +363,51 @@ fn parse_resolv_conf(contents: &str) -> Vec<IpAddr> {
     out
 }
 
+#[cfg(target_os = "android")]
+fn android_property_dns_servers() -> Vec<IpAddr> {
+    use std::ffi::CStr;
+
+    extern "C" {
+        fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+    }
+
+    let mut out = Vec::new();
+    for key in [b"net.dns1\0", b"net.dns2\0", b"net.dns3\0", b"net.dns4\0"] {
+        let mut buf = [0u8; 92];
+        let len = unsafe {
+            __system_property_get(key.as_ptr().cast(), buf.as_mut_ptr().cast())
+        };
+        if len > 0 {
+            if let Ok(text) = CStr::from_bytes_until_nul(&buf).map(|c| c.to_string_lossy()) {
+                let clean = text.trim().split('%').next().unwrap_or("");
+                if let Ok(ip) = clean.parse::<IpAddr>() {
+                    if !ip.is_unspecified() && !ip.is_loopback() && !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(unix)]
 fn system_dns_servers() -> Vec<IpAddr> {
-    match std::fs::read_to_string("/etc/resolv.conf") {
-        Ok(text) => parse_resolv_conf(&text),
-        Err(_) => Vec::new(),
+    let mut out = crate::context::injected_system_dns();
+    #[cfg(target_os = "android")]
+    for ip in android_property_dns_servers() {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
     }
+    if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
+        for ip in parse_resolv_conf(&text) {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -387,7 +448,7 @@ fn system_dns_servers() -> Vec<IpAddr> {
         return Vec::new();
     }
 
-    let mut out = Vec::new();
+    let mut out = crate::context::injected_system_dns();
     let info = unsafe { &*(buf.as_ptr().cast::<FixedInfo>()) };
     let mut cur: *const IpAddrString = &info.dns_server_list;
     for _ in 0..16 {
@@ -501,7 +562,10 @@ pub async fn classify_network_state(peer: Option<IpAddr>) -> NetworkState {
 
     let mut set = tokio::task::JoinSet::new();
     for server in targets {
-        set.spawn(probe_single_wan_dns(server, WAN_PROBE_TIMEOUT));
+        set.spawn(crate::context::inherit(probe_single_wan_dns(
+            server,
+            WAN_PROBE_TIMEOUT,
+        )));
     }
     while let Some(res) = set.join_next().await {
         if matches!(res, Ok(true)) {
@@ -523,11 +587,13 @@ pub async fn wait_if_network_offline(peer: Option<IpAddr>) -> bool {
 
     match initial {
         NetworkState::NoRoute => {
+            crate::context::set_network_state("no_route");
             log::warn!(
                 "[-] network offline (no default route); pausing reconnect and preserving active peer"
             );
         }
         NetworkState::WanOffline => {
+            crate::context::set_network_state("wan_offline");
             log::warn!(
                 "[-] network offline (local link up, WAN/DNS unreachable); pausing reconnect and preserving active peer"
             );
@@ -541,6 +607,7 @@ pub async fn wait_if_network_offline(peer: Option<IpAddr>) -> bool {
         0
     };
     let mut last_state = initial;
+    let mut net_rx = crate::context::subscribe_network_change();
 
     loop {
         let sleep_for = match last_state {
@@ -548,22 +615,37 @@ pub async fn wait_if_network_offline(peer: Option<IpAddr>) -> bool {
             NetworkState::WanOffline => OFFLINE_WAN_POLL,
             NetworkState::Online => break,
         };
-        tokio::time::sleep(sleep_for).await;
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            _ = async {
+                match net_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
 
         let state = classify_network_state(peer).await;
         match state {
             NetworkState::Online => {
+                crate::context::set_network_state("online");
                 log::info!("[+] network connectivity restored; resuming on preserved peer");
                 return true;
             }
             NetworkState::NoRoute => {
                 if last_state != NetworkState::NoRoute {
+                    crate::context::set_network_state("no_route");
                     log::warn!("[-] local network route lost; waiting for interface");
                 }
                 wan_polls = 0;
                 last_state = NetworkState::NoRoute;
             }
             NetworkState::WanOffline => {
+                if last_state != NetworkState::WanOffline {
+                    crate::context::set_network_state("wan_offline");
+                }
                 wan_polls = wan_polls.saturating_add(1);
                 last_state = NetworkState::WanOffline;
                 if wan_polls >= MAX_WAN_OFFLINE_POLLS_BEFORE_YIELD {

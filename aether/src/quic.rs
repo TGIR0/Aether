@@ -688,7 +688,7 @@ pub(crate) mod udp_offload {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     mod platform {
         use std::io;
         use std::mem::{size_of, zeroed};
@@ -699,13 +699,15 @@ pub(crate) mod udp_offload {
 
         const UDP_SEGMENT: libc::c_int = 103;
         const UDP_GRO: libc::c_int = 104;
+        // SOL_UDP == IPPROTO_UDP (17) across Linux and Android Bionic kernels.
+        const LEVEL_UDP: libc::c_int = libc::IPPROTO_UDP;
 
         pub fn enable_udp_gro(sock: &UdpSocket) -> bool {
             let enable: libc::c_int = 1;
             let rc = unsafe {
                 libc::setsockopt(
                     sock.as_raw_fd(),
-                    libc::SOL_UDP,
+                    LEVEL_UDP,
                     UDP_GRO,
                     (&enable as *const libc::c_int).cast(),
                     size_of::<libc::c_int>() as libc::socklen_t,
@@ -747,7 +749,7 @@ pub(crate) mod udp_offload {
                             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
                             while !cmsg.is_null() {
                                 let hdr = *cmsg;
-                                if hdr.cmsg_level == libc::SOL_UDP
+                                if hdr.cmsg_level == LEVEL_UDP
                                     && hdr.cmsg_type == UDP_GRO
                                     && hdr.cmsg_len >= min_len
                                 {
@@ -815,7 +817,7 @@ pub(crate) mod udp_offload {
                         return Err(io::Error::from(io::ErrorKind::Unsupported));
                     }
                     unsafe {
-                        (*cmsg).cmsg_level = libc::SOL_UDP;
+                        (*cmsg).cmsg_level = LEVEL_UDP;
                         (*cmsg).cmsg_type = UDP_SEGMENT;
                         (*cmsg).cmsg_len = clen as _;
                         std::ptr::write_unaligned(
@@ -838,7 +840,7 @@ pub(crate) mod udp_offload {
         }
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     mod platform {
         use std::io;
         use std::net::SocketAddr;
@@ -1895,10 +1897,20 @@ pub async fn run(
 
         tokio::select! {
             _ = tokio::time::sleep_until(next_keepalive) => {
+                let power_idle = crate::context::is_power_idle();
+                let quiet_mobile = cfg!(target_os = "android")
+                    && last_user_tx.elapsed() >= Duration::from_secs(45);
+                let effective_secs = if power_idle || quiet_mobile {
+                    (keepalive_secs.saturating_mul(3)).max(45)
+                } else {
+                    keepalive_secs
+                };
                 next_keepalive =
-                    tokio::time::Instant::now() + jittered_keepalive_delay(keepalive_secs);
+                    tokio::time::Instant::now() + jittered_keepalive_delay(effective_secs);
                 if conn.is_established() {
-                    if last_user_tx.elapsed() >= Duration::from_secs((keepalive_secs / 2).max(2)) {
+                    if !power_idle
+                        && last_user_tx.elapsed() >= Duration::from_secs((keepalive_secs / 2).max(2))
+                    {
                         if let Err(e) = conn.send_ack_eliciting() {
                             log::debug!("keepalive ping failed: {e}");
                         }

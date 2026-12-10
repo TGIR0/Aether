@@ -55,7 +55,9 @@ pub async fn detect_ipv6_reachable(timeout: Duration) -> bool {
     ];
     let mut set = JoinSet::new();
     for target in targets {
-        set.spawn(async move { crate::masque_h2::dial(target).await.is_ok() });
+        set.spawn(crate::context::inherit(async move {
+            crate::masque_h2::dial(target).await.is_ok()
+        }));
     }
     let deadline = tokio::time::Instant::now() + timeout;
     while let Ok(Some(res)) = tokio::time::timeout_at(deadline, set.join_next()).await {

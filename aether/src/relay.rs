@@ -23,7 +23,7 @@ pub(crate) async fn spawn_tcp_forwarder(
     let local = listener.local_addr()?;
     let stack = outer.clone();
 
-    let task = tokio::spawn(async move {
+    let task = crate::context::spawn(async move {
         let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -31,7 +31,7 @@ pub(crate) async fn spawn_tcp_forwarder(
                     let Ok((sock, _)) = accepted else { break };
                     let _ = sock.set_nodelay(true);
                     let stack = stack.clone();
-                    clients.spawn(async move {
+                    clients.spawn(crate::context::inherit(async move {
                         match stack.open_tcp_tunnel(remote).await {
                             Ok(conn) => {
                                 let (sender, from_stack) = conn.into_split();
@@ -47,7 +47,7 @@ pub(crate) async fn spawn_tcp_forwarder(
                                 "[-] the inner hop could not reach {remote} through the outer tunnel: {e}"
                             ),
                         }
-                    });
+                    }));
                 }
                 Some(_) = clients.join_next(), if !clients.is_empty() => {}
             }

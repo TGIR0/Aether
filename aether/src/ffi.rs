@@ -2,12 +2,12 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
-use std::net::SocketAddr;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::net::{IpAddr, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use parking_lot::Mutex;
@@ -15,7 +15,72 @@ use serde_json::{json, Value};
 
 use crate::account::Identity;
 use crate::api;
+use crate::context::{EventCallback, InstanceContext};
+use crate::egress::ProtectFdWithContextCallback;
 use crate::zerotrust;
+
+/// Process-wide C log callback. `level`: 1=error, 2=warn, 3=info, 4=debug, 5=trace.
+pub type LogCallback =
+    extern "C" fn(user_data: *mut c_void, level: i32, target: *const c_char, message: *const c_char);
+
+static LOG_CB: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+static LOG_USER: AtomicUsize = AtomicUsize::new(0);
+static LOG_MAX_LEVEL: AtomicI32 = AtomicI32::new(3);
+
+struct CallbackLogger;
+
+static CALLBACK_LOGGER: CallbackLogger = CallbackLogger;
+
+fn level_to_code(level: log::Level) -> i32 {
+    match level {
+        log::Level::Error => 1,
+        log::Level::Warn => 2,
+        log::Level::Info => 3,
+        log::Level::Debug => 4,
+        log::Level::Trace => 5,
+    }
+}
+
+fn code_to_level_filter(code: i32) -> log::LevelFilter {
+    match code {
+        i32::MIN..=0 => log::LevelFilter::Off,
+        1 => log::LevelFilter::Error,
+        2 => log::LevelFilter::Warn,
+        3 => log::LevelFilter::Info,
+        4 => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Trace,
+    }
+}
+
+impl log::Log for CallbackLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        let max = LOG_MAX_LEVEL.load(Ordering::Relaxed);
+        max > 0 && level_to_code(metadata.level()) <= max
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let cb_ptr = LOG_CB.load(Ordering::Acquire);
+        if cb_ptr.is_null() {
+            return;
+        }
+        let user = LOG_USER.load(Ordering::Acquire) as *mut c_void;
+        let cb: LogCallback = unsafe { std::mem::transmute(cb_ptr) };
+        let Ok(target) = CString::new(record.target().replace('\0', " ")) else {
+            return;
+        };
+        let Ok(msg) = CString::new(record.args().to_string().replace('\0', " ")) else {
+            return;
+        };
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            cb(user, level_to_code(record.level()), target.as_ptr(), msg.as_ptr());
+        }));
+    }
+
+    fn flush(&self) {}
+}
 
 type Reply = std::result::Result<Value, String>;
 
@@ -23,10 +88,16 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
     static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .ok()
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            #[cfg(target_os = "android")]
+            {
+                // Cap worker threads on Android to avoid waking all big.LITTLE cores and lmkd pressure.
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 4))
+                    .unwrap_or(2);
+                builder.worker_threads(threads);
+            }
+            builder.enable_all().build().ok()
         })
         .as_ref()
 }
@@ -82,6 +153,197 @@ fn prune_finished_jobs(registry: &mut HashMap<u64, Job>) {
     let remove_count = done.len() - MAX_DONE_JOBS;
     for (id, _) in done.into_iter().take(remove_count) {
         registry.remove(&id);
+    }
+}
+
+struct InstanceEntry {
+    ctx: Arc<InstanceContext>,
+    args: Vec<String>,
+    running: Option<RunningInstance>,
+}
+
+struct RunningInstance {
+    cancel: api::Cancel,
+    abort: tokio::task::AbortHandle,
+    finished: Arc<AtomicBool>,
+}
+
+fn instances() -> &'static Mutex<HashMap<u64, InstanceEntry>> {
+    static INSTANCES: OnceLock<Mutex<HashMap<u64, InstanceEntry>>> = OnceLock::new();
+    INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct InstanceConfigPayload {
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    auto: Option<bool>,
+    #[serde(default)]
+    peer: Option<String>,
+    #[serde(default)]
+    socks: Option<String>,
+    #[serde(default)]
+    http: Option<String>,
+    #[serde(default)]
+    h2: Option<bool>,
+    #[serde(default)]
+    h2_pool: Option<u8>,
+    #[serde(default)]
+    oob_h2: Option<bool>,
+    #[serde(default)]
+    oob_h2_peer: Option<String>,
+    #[serde(default)]
+    noize: Option<String>,
+    #[serde(default)]
+    wg_mtu: Option<u16>,
+    #[serde(default)]
+    wg_ports: Option<String>,
+    #[serde(default)]
+    masque_mtu: Option<u16>,
+    #[serde(default)]
+    masque_sni: Option<String>,
+    #[serde(default)]
+    ech: Option<String>,
+    #[serde(default)]
+    tls_profile: Option<String>,
+    #[serde(default)]
+    tls_fragment: Option<String>,
+    #[serde(default)]
+    dns: Option<String>,
+    #[serde(default)]
+    fake_ip: Option<bool>,
+    #[serde(default)]
+    tun_fd: Option<i32>,
+    #[serde(default)]
+    tun_mtu: Option<u16>,
+    #[serde(default)]
+    tun_ipv4: Option<String>,
+    #[serde(default)]
+    tun_ipv6: Option<String>,
+    #[serde(default)]
+    data_dir: Option<String>,
+    #[serde(default)]
+    native_lib_dir: Option<String>,
+    #[serde(default)]
+    routes_file: Option<String>,
+    #[serde(default)]
+    route_direct: Option<String>,
+    #[serde(default)]
+    route_block: Option<String>,
+    #[serde(default)]
+    route_proxy: Option<String>,
+    #[serde(default)]
+    upstream: Option<String>,
+    #[serde(default)]
+    mark: Option<u32>,
+    #[serde(default)]
+    egress_iface: Option<String>,
+    #[serde(default)]
+    log_level: Option<String>,
+    #[serde(default)]
+    extra: HashMap<String, String>,
+}
+
+impl InstanceConfigPayload {
+    fn apply_to(&self, ctx: &InstanceContext) {
+        let set_opt = |k: &str, v: &Option<String>| {
+            if let Some(val) = v {
+                let t = val.trim();
+                if !t.is_empty() {
+                    ctx.settings.set(k, t);
+                }
+            }
+        };
+        let set_bool = |k: &str, v: Option<bool>| {
+            if let Some(b) = v {
+                ctx.settings.set(k, if b { "1" } else { "0" });
+            }
+        };
+
+        set_opt("AETHER_PROTOCOL", &self.protocol);
+        set_bool("AETHER_AUTO", self.auto);
+        set_opt("AETHER_PEER", &self.peer);
+        set_opt("AETHER_SOCKS", &self.socks);
+        set_opt("AETHER_HTTP_PROXY", &self.http);
+        set_bool("AETHER_MASQUE_HTTP2", self.h2);
+        if let Some(pool) = self.h2_pool {
+            ctx.settings.set("AETHER_H2_POOL", pool.to_string());
+        }
+        set_bool("AETHER_QUIC_OOB_H2", self.oob_h2);
+        set_opt("AETHER_OOB_H2_PEER", &self.oob_h2_peer);
+        set_opt("AETHER_NOIZE", &self.noize);
+        if let Some(mtu) = self.wg_mtu {
+            ctx.settings.set("AETHER_WG_MTU", mtu.to_string());
+        }
+        set_opt("AETHER_WG_PORTS", &self.wg_ports);
+        if let Some(mtu) = self.masque_mtu {
+            ctx.settings.set("AETHER_MASQUE_MTU", mtu.to_string());
+        }
+        set_opt("AETHER_MASQUE_SNI", &self.masque_sni);
+        set_opt("AETHER_ECH", &self.ech);
+        set_opt("AETHER_TLS_PROFILE", &self.tls_profile);
+        set_opt("AETHER_MASQUE_H2_FRAGMENT", &self.tls_fragment);
+        set_opt("AETHER_DNS", &self.dns);
+        set_bool("AETHER_DNS_FAKEIP", self.fake_ip);
+        if let Some(fd) = self.tun_fd {
+            ctx.settings.set("AETHER_TUN_FD", fd.to_string());
+            ctx.settings.set("AETHER_TUN", "1");
+        }
+        if let Some(mtu) = self.tun_mtu {
+            ctx.settings.set("AETHER_TUN_MTU", mtu.to_string());
+        }
+        set_opt("AETHER_TUN_IPV4", &self.tun_ipv4);
+        set_opt("AETHER_TUN_IPV6", &self.tun_ipv6);
+        set_opt("AETHER_CONFIG_DIR", &self.data_dir);
+        set_opt("AETHER_NATIVE_LIB_DIR", &self.native_lib_dir);
+        set_opt("AETHER_ROUTES_FILE", &self.routes_file);
+        set_opt("AETHER_ROUTE_DIRECT", &self.route_direct);
+        set_opt("AETHER_ROUTE_BLOCK", &self.route_block);
+        set_opt("AETHER_ROUTE_PROXY", &self.route_proxy);
+        set_opt("AETHER_UPSTREAM", &self.upstream);
+        if let Some(mark) = self.mark {
+            ctx.settings.set("AETHER_MARK", mark.to_string());
+        }
+        set_opt("AETHER_EGRESS_IFACE", &self.egress_iface);
+        set_opt("AETHER_LOG_LEVEL", &self.log_level);
+
+        for (k, v) in &self.extra {
+            if !k.trim().is_empty() {
+                ctx.settings.set(k.trim(), v.trim());
+            }
+        }
+    }
+}
+
+fn stop_running_instance(running: RunningInstance) {
+    running.cancel.cancel();
+    let deadline = Instant::now() + Duration::from_millis(450);
+    while !running.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !running.finished.load(Ordering::Acquire) {
+        running.abort.abort();
+    }
+}
+
+fn run_on_runtime<F, T>(fut: F) -> std::result::Result<T, String>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let rt = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx.recv()
+            .map_err(|_| "async operation cancelled before completion".to_string())
+    } else {
+        Ok(rt.block_on(fut))
     }
 }
 
@@ -645,10 +907,7 @@ pub extern "C" fn aether_team_session_free(id: u64) -> *mut c_char {
 pub unsafe extern "C" fn aether_team_token_set(token: *const c_char) -> *mut c_char {
     respond(|| {
         let token = unsafe { read_str(token) }?;
-        let runtime = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
-        runtime
-            .block_on(api::team_use_token(&token))
-            .map_err(describe)?;
+        run_on_runtime(async move { api::team_use_token(&token).await.map_err(describe) })??;
         Ok(json!({"stored": true}))
     })
 }
@@ -656,8 +915,9 @@ pub unsafe extern "C" fn aether_team_token_set(token: *const c_char) -> *mut c_c
 #[no_mangle]
 pub extern "C" fn aether_team_token_clear() -> *mut c_char {
     respond(|| {
-        let runtime = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
-        runtime.block_on(api::team_forget_token());
+        run_on_runtime(async move {
+            api::team_forget_token().await;
+        })?;
         Ok(json!({"cleared": true}))
     })
 }
@@ -681,6 +941,239 @@ pub extern "C" fn aether_reload() -> *mut c_char {
     respond(|| {
         let reloads = crate::control::reload().map_err(describe)?;
         Ok(json!({"reloads": reloads}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_set_log_cb(
+    cb: Option<LogCallback>,
+    user_data: *mut c_void,
+    max_level: i32,
+) -> *mut c_char {
+    respond(|| {
+        LOG_USER.store(user_data as usize, Ordering::Release);
+        LOG_MAX_LEVEL.store(max_level, Ordering::Release);
+        let ptr = match cb {
+            Some(f) => f as *mut (),
+            None => std::ptr::null_mut(),
+        };
+        LOG_CB.store(ptr, Ordering::Release);
+        let installed = log::set_logger(&CALLBACK_LOGGER).is_ok();
+        log::set_max_level(code_to_level_filter(max_level));
+        Ok(json!({
+            "registered": cb.is_some(),
+            "logger_installed": installed,
+            "max_level": max_level
+        }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aether_instance_new(config_json: *const c_char) -> *mut c_char {
+    respond(|| {
+        let payload: InstanceConfigPayload = if config_json.is_null() {
+            InstanceConfigPayload::default()
+        } else {
+            let text = unsafe { read_str(config_json) }?;
+            if text.trim().is_empty() {
+                InstanceConfigPayload::default()
+            } else {
+                serde_json::from_str(&text)
+                    .map_err(|e| format!("the instance config is not usable json: {e}"))?
+            }
+        };
+        let ctx = Arc::new(InstanceContext::new());
+        payload.apply_to(&ctx);
+        let id = next_id();
+        instances().lock().insert(
+            id,
+            InstanceEntry {
+                ctx,
+                args: payload.args,
+                running: None,
+            },
+        );
+        Ok(json!({"instance": id}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_set_protect_fd_cb(
+    id: u64,
+    cb: Option<ProtectFdWithContextCallback>,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    respond(|| {
+        let reg = instances().lock();
+        let entry = reg
+            .get(&id)
+            .ok_or_else(|| format!("there is no instance {id}"))?;
+        entry.ctx.egress.set_protect_ctx(cb, user_data);
+        Ok(json!({"instance": id, "registered": cb.is_some()}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_set_event_cb(
+    id: u64,
+    cb: Option<EventCallback>,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    respond(|| {
+        let reg = instances().lock();
+        let entry = reg
+            .get(&id)
+            .ok_or_else(|| format!("there is no instance {id}"))?;
+        entry.ctx.set_event_callback(cb, user_data);
+        Ok(json!({"instance": id, "registered": cb.is_some()}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_start(id: u64) -> *mut c_char {
+    respond(|| {
+        let rt = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
+        let mut reg = instances().lock();
+        let entry = reg
+            .get_mut(&id)
+            .ok_or_else(|| format!("there is no instance {id}"))?;
+        if let Some(running) = entry.running.as_ref() {
+            if !running.finished.load(Ordering::Acquire) {
+                return Err(format!("instance {id} is already running"));
+            }
+        }
+        let ctx = Arc::clone(&entry.ctx);
+        let args = entry.args.clone();
+        let cancel = api::Cancel::new();
+        let cancel_task = cancel.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_task = Arc::clone(&finished);
+
+        ctx.set_state("starting");
+        let handle = rt.spawn(crate::context::scope(Arc::clone(&ctx), async move {
+            let outcome = AssertUnwindSafe(async {
+                tokio::select! {
+                    biased;
+                    _ = cancel_task.wait() => Ok(()),
+                    res = crate::run_with(args) => res,
+                }
+            })
+            .catch_unwind()
+            .await;
+
+            match outcome {
+                Ok(Ok(())) => ctx.set_state("stopped"),
+                Ok(Err(e)) => {
+                    ctx.emit("error", json!({ "message": describe(e) }));
+                    ctx.set_state("stopped");
+                }
+                Err(payload) => {
+                    ctx.emit("error", panic_value(payload.as_ref()));
+                    ctx.set_state("stopped");
+                }
+            }
+            finished_task.store(true, Ordering::Release);
+        }));
+
+        entry.running = Some(RunningInstance {
+            cancel,
+            abort: handle.abort_handle(),
+            finished,
+        });
+        Ok(json!({"instance": id, "state": "starting"}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_stop(id: u64) -> *mut c_char {
+    respond(|| {
+        let running = {
+            let mut reg = instances().lock();
+            let entry = reg
+                .get_mut(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            entry.running.take()
+        };
+        if let Some(running) = running {
+            stop_running_instance(running);
+        }
+        Ok(json!({"instance": id, "state": "stopped"}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_stats(id: u64) -> *mut c_char {
+    respond(|| {
+        let ctx = {
+            let reg = instances().lock();
+            let entry = reg
+                .get(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            Arc::clone(&entry.ctx)
+        };
+        Ok(crate::control::snapshot_for(&ctx).to_json())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aether_instance_notify_network_changed(
+    id: u64,
+    dns_csv: *const c_char,
+) -> *mut c_char {
+    respond(|| {
+        let dns = if dns_csv.is_null() {
+            None
+        } else {
+            let raw = unsafe { read_str(dns_csv) }?;
+            let parsed: Vec<IpAddr> = raw
+                .split([',', ';', ' ', '\n', '\r', '\t'])
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+                .collect();
+            Some(parsed)
+        };
+        let ctx = {
+            let reg = instances().lock();
+            let entry = reg
+                .get(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            Arc::clone(&entry.ctx)
+        };
+        let gen = ctx.notify_network_changed(dns);
+        Ok(json!({"instance": id, "generation": gen}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_notify_power_state(id: u64, is_idle: i32) -> *mut c_char {
+    respond(|| {
+        let ctx = {
+            let reg = instances().lock();
+            let entry = reg
+                .get(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            Arc::clone(&entry.ctx)
+        };
+        let idle = is_idle != 0;
+        ctx.notify_power_state(idle);
+        Ok(json!({"instance": id, "idle": idle}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_free(id: u64) -> *mut c_char {
+    respond(|| {
+        let removed = instances().lock().remove(&id);
+        if let Some(entry) = removed {
+            if let Some(running) = entry.running {
+                stop_running_instance(running);
+            }
+            entry.ctx.set_event_callback(None, std::ptr::null_mut());
+            entry.ctx.egress.set_protect_ctx(None, std::ptr::null_mut());
+            Ok(json!({"freed": id}))
+        } else {
+            Ok(json!({"freed": Value::Null}))
+        }
     })
 }
 
@@ -1010,5 +1503,75 @@ mod tests {
         }));
         assert_eq!(without_detail["ok"], json!(false));
         assert!(without_detail.get("panic_detail").is_none());
+    }
+
+    #[test]
+    fn instance_lifecycle_stats_network_power_and_header_parity() {
+        let cfg = text_of(
+            r#"{"protocol":"masque","auto":true,"noize":"stealth","tun_mtu":1240,"extra":{"AETHER_OFFLINE_GUARD":"1"}}"#,
+        );
+        let created = take(unsafe { aether_instance_new(cfg.as_ptr()) });
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let id = created["instance"].as_u64().expect("instance id");
+
+        let net = take(unsafe {
+            aether_instance_notify_network_changed(id, text_of("8.8.8.8, 9.9.9.9").as_ptr())
+        });
+        assert_eq!(net["ok"], json!(true), "{net}");
+        assert_eq!(net["generation"], json!(1));
+
+        let pwr = take(aether_instance_notify_power_state(id, 1));
+        assert_eq!(pwr["ok"], json!(true), "{pwr}");
+        assert_eq!(pwr["idle"], json!(true));
+
+        let snap = take(aether_instance_stats(id));
+        assert_eq!(snap["ok"], json!(true), "{snap}");
+        assert_eq!(snap["protocol"], json!("masque"));
+        assert!(snap.get("tx_bps").is_some());
+        assert!(snap.get("rx_bps").is_some());
+        assert!(snap.get("network_state").is_some());
+
+        let freed = take(aether_instance_free(id));
+        assert_eq!(freed["ok"], json!(true), "{freed}");
+
+        // Verify aether.h declares every exported C symbol (zero header drift).
+        let header = include_str!("../include/aether.h");
+        for sym in [
+            "aether_version",
+            "aether_string_free",
+            "aether_set_log_cb",
+            "aether_register_protect_fd_cb",
+            "aether_instance_new",
+            "aether_instance_set_protect_fd_cb",
+            "aether_instance_set_event_cb",
+            "aether_instance_start",
+            "aether_instance_stop",
+            "aether_instance_stats",
+            "aether_instance_notify_network_changed",
+            "aether_instance_notify_power_state",
+            "aether_instance_free",
+            "aether_job_poll",
+            "aether_job_cancel",
+            "aether_job_free",
+            "aether_identity_open",
+            "aether_identity_summary",
+            "aether_identity_free",
+            "aether_scan_start",
+            "aether_verify_start",
+            "aether_tunnel_start",
+            "aether_core_start",
+            "aether_team_sign_in",
+            "aether_team_code_request",
+            "aether_team_code_resend",
+            "aether_team_code_submit",
+            "aether_team_session_free",
+            "aether_team_token_set",
+            "aether_team_token_clear",
+            "aether_stats_snapshot",
+            "aether_profile_apply",
+            "aether_reload",
+        ] {
+            assert!(header.contains(sym), "aether.h is missing {sym}");
+        }
     }
 }

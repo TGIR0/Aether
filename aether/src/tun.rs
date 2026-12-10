@@ -31,6 +31,7 @@ pub struct TunConfig {
     pub no_route: bool,
     pub bypass_private: bool,
     pub wintun_dll: Option<String>,
+    pub tun_fd: Option<i32>,
 }
 
 impl Default for TunConfig {
@@ -44,6 +45,7 @@ impl Default for TunConfig {
             no_route: false,
             bypass_private: false,
             wintun_dll: None,
+            tun_fd: None,
         }
     }
 }
@@ -76,7 +78,11 @@ impl TunConfig {
     }
 
     fn from_env_with_mtu(mtu: u16) -> Self {
-        let enabled = crate::settings::flag("AETHER_TUN");
+        let tun_fd = crate::settings::var("AETHER_TUN_FD")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|&fd| fd >= 0);
+        let enabled = crate::settings::flag("AETHER_TUN") || tun_fd.is_some();
         let name = crate::settings::var("AETHER_TUN_NAME")
             .ok()
             .map(|v| v.trim().to_string())
@@ -91,7 +97,7 @@ impl TunConfig {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-        let no_route = crate::settings::flag("AETHER_TUN_NO_ROUTE");
+        let no_route = crate::settings::flag("AETHER_TUN_NO_ROUTE") || tun_fd.is_some();
         let bypass_private = crate::settings::flag("AETHER_TUN_BYPASS_PRIVATE");
         let wintun_dll = crate::settings::var("AETHER_WINTUN_DLL")
             .ok()
@@ -107,6 +113,7 @@ impl TunConfig {
             no_route,
             bypass_private,
             wintun_dll,
+            tun_fd,
         }
     }
 
@@ -891,6 +898,13 @@ impl TunRuntime {
             return Ok(None);
         }
         let ipv4_label = cfg.ipv4.clone();
+        #[cfg(unix)]
+        let (io, backend) = if let Some(raw_fd) = cfg.tun_fd {
+            open_tun_from_fd(raw_fd, &cfg)?
+        } else {
+            open_os_tun(&cfg)?
+        };
+        #[cfg(not(unix))]
         let (io, backend) = open_os_tun(&cfg)?;
         let runtime = Self::from_io(io, cfg, backend)?;
         log::info!(
@@ -918,7 +932,7 @@ impl TunRuntime {
         let stats = Arc::new(TunStats::default());
         let tx_stats = Arc::clone(&stats);
 
-        let reader_task = tokio::spawn(async move {
+        let reader_task = crate::context::spawn(async move {
             while let Some(pkt) = from_os.recv().await {
                 if pkt.is_empty() || pkt.len() > MAX_IP_PACKET {
                     tx_stats.malformed_packets.fetch_add(1, Ordering::Relaxed);
@@ -993,7 +1007,7 @@ impl TunRuntime {
         let to_os = self.hub.to_os.clone();
         let rx_stats = Arc::clone(&self.hub.stats);
 
-        let bridge_task = tokio::spawn(async move {
+        let bridge_task = crate::context::spawn(async move {
             let outbound = async move {
                 let mut os_open = true;
                 let mut ns_open = true;
@@ -1137,18 +1151,169 @@ pub fn open_linux_tun(name: &str) -> Result<std::os::unix::io::OwnedFd> {
     Ok(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 struct UnixDriver {
     reader: tokio::task::AbortHandle,
     writer: tokio::task::AbortHandle,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 impl Drop for UnixDriver {
     fn drop(&mut self) {
         self.reader.abort();
         self.writer.abort();
     }
+}
+
+/// No-op route backend used when the OS host (e.g. Android `VpnService` or iOS `NEPacketTunnelProvider`)
+/// owns the TUN interface lifecycle and routing table and hands Aether a pre-opened `tun_fd`.
+#[cfg(unix)]
+struct NoopRouteBackend;
+
+#[cfg(unix)]
+impl RouteBackend for NoopRouteBackend {
+    fn configure_interface(
+        &self,
+        _name: &str,
+        _mtu: u16,
+        _ipv4: &str,
+        _ipv6: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn install_default_split_routes(&self, _name: &str, _has_v6: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn remove_default_split_routes(&self, _name: &str, _has_v6: bool) {}
+
+    fn install_peer_bypass(&self, _peer: IpAddr) -> Result<Option<PeerBypassEntry>> {
+        Ok(None)
+    }
+
+    fn remove_peer_bypass(&self, _entry: &PeerBypassEntry) {}
+}
+
+/// Wraps an externally opened Unix TUN file descriptor (for example Android
+/// `VpnService.Builder.establish().detachFd()`) into Aether's async L3 packet pipeline.
+/// Ownership of `raw_fd` transfers to Aether, which closes it on drop.
+#[cfg(unix)]
+pub fn open_tun_from_fd(raw_fd: i32, cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
+    use std::os::unix::io::FromRawFd;
+
+    if raw_fd < 0 {
+        return Err(AetherError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid tun_fd {raw_fd}: expected non-negative file descriptor"),
+        )));
+    }
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(AetherError::Io(io::Error::last_os_error()));
+    }
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(AetherError::Io(io::Error::last_os_error()));
+    }
+    let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    if fd_flags >= 0 {
+        let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
+    }
+    // SAFETY: Caller transferred exclusive ownership of a valid open descriptor (verified by fcntl).
+    let owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw_fd) };
+    let io = wrap_unix_tun_fd(owned, cfg.name.clone(), cfg.mtu)?;
+    Ok((io, Box::new(NoopRouteBackend)))
+}
+
+#[cfg(unix)]
+fn wrap_unix_tun_fd(fd: std::os::unix::io::OwnedFd, name: String, mtu: u16) -> Result<TunIo> {
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::unix::AsyncFd;
+
+    // SAFETY: `fd` is an `OwnedFd` exclusively owned by `AsyncFd` and never closed externally.
+    let async_fd = Arc::new(
+        unsafe { AsyncFd::register(fd) }.map_err(|e| AetherError::Io(e.into()))?,
+    );
+    let (from_os_tx, from_os) = mpsc::channel(TUN_CHANNEL_CAPACITY);
+    let (to_os, mut to_os_rx) = mpsc::channel::<Vec<u8>>(TUN_CHANNEL_CAPACITY);
+
+    let r_fd = Arc::clone(&async_fd);
+    let reader = crate::context::spawn(async move {
+        let mut buf = vec![0u8; MAX_IP_PACKET];
+        loop {
+            let Ok(mut guard) = r_fd.readable().await else {
+                break;
+            };
+            match guard.try_io(|inner| {
+                let n = unsafe {
+                    libc::read(
+                        inner.get_ref().as_raw_fd(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    let _ = from_os_tx.try_send(buf[..n].to_vec());
+                }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(e)) => {
+                    log::debug!("tun read ended: {e}");
+                    break;
+                }
+                Err(_would_block) => continue,
+            }
+        }
+    })
+    .abort_handle();
+
+    let w_fd = Arc::clone(&async_fd);
+    let writer = crate::context::spawn(async move {
+        while let Some(pkt) = to_os_rx.recv().await {
+            loop {
+                let Ok(mut guard) = w_fd.writable().await else {
+                    return;
+                };
+                match guard.try_io(|inner| {
+                    let n = unsafe {
+                        libc::write(
+                            inner.get_ref().as_raw_fd(),
+                            pkt.as_ptr().cast::<libc::c_void>(),
+                            pkt.len(),
+                        )
+                    };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                }) {
+                    Ok(Ok(_)) => break,
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(e)) => {
+                        log::debug!("tun write error: {e}");
+                        break;
+                    }
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+    })
+    .abort_handle();
+
+    Ok(TunIo {
+        from_os,
+        to_os,
+        name,
+        mtu,
+        _driver: Box::new(UnixDriver { reader, writer }),
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1302,95 +1467,10 @@ impl RouteBackend for LinuxRouteBackend {
 
 #[cfg(target_os = "linux")]
 fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
-    use std::os::unix::io::AsRawFd;
-    use tokio::io::unix::AsyncFd;
-
     let fd = open_linux_tun(&cfg.name)?;
-    // SAFETY: `fd` is an `OwnedFd` exclusively owned by `AsyncFd` and never closed externally.
-    let async_fd = Arc::new(
-        unsafe { AsyncFd::register(fd) }.map_err(|e| AetherError::Io(e.into()))?,
-    );
-    let (from_os_tx, from_os) = mpsc::channel(TUN_CHANNEL_CAPACITY);
-    let (to_os, mut to_os_rx) = mpsc::channel::<Vec<u8>>(TUN_CHANNEL_CAPACITY);
-
-    let r_fd = Arc::clone(&async_fd);
-    let reader = tokio::spawn(async move {
-        let mut buf = vec![0u8; MAX_IP_PACKET];
-        loop {
-            let Ok(mut guard) = r_fd.readable().await else {
-                break;
-            };
-            match guard.try_io(|inner| {
-                let n = unsafe {
-                    libc::read(
-                        inner.get_ref().as_raw_fd(),
-                        buf.as_mut_ptr().cast::<libc::c_void>(),
-                        buf.len(),
-                    )
-                };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    let _ = from_os_tx.try_send(buf[..n].to_vec());
-                }
-                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Ok(Err(e)) => {
-                    log::debug!("tun read ended: {e}");
-                    break;
-                }
-                Err(_would_block) => continue,
-            }
-        }
-    })
-    .abort_handle();
-
-    let w_fd = Arc::clone(&async_fd);
-    let writer = tokio::spawn(async move {
-        while let Some(pkt) = to_os_rx.recv().await {
-            loop {
-                let Ok(mut guard) = w_fd.writable().await else {
-                    return;
-                };
-                match guard.try_io(|inner| {
-                    let n = unsafe {
-                        libc::write(
-                            inner.get_ref().as_raw_fd(),
-                            pkt.as_ptr().cast::<libc::c_void>(),
-                            pkt.len(),
-                        )
-                    };
-                    if n < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(n as usize)
-                    }
-                }) {
-                    Ok(Ok(_)) => break,
-                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok(Err(e)) => {
-                        log::debug!("tun write error: {e}");
-                        break;
-                    }
-                    Err(_would_block) => continue,
-                }
-            }
-        }
-    })
-    .abort_handle();
-
+    let io = wrap_unix_tun_fd(fd, cfg.name.clone(), cfg.mtu)?;
     Ok((
-        TunIo {
-            from_os,
-            to_os,
-            name: cfg.name.clone(),
-            mtu: cfg.mtu,
-            _driver: Box::new(UnixDriver { reader, writer }),
-        },
+        io,
         Box::new(LinuxRouteBackend {
             tun_name: cfg.name.clone(),
         }),
@@ -2437,7 +2517,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
 fn open_os_tun(_cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
     Err(AetherError::Io(io::Error::new(
         io::ErrorKind::Unsupported,
-        "native L3 TUN is supported on Windows (WinTun), Linux (/dev/net/tun), and macOS (utun)",
+        "native L3 TUN without an injected tun_fd is supported on Windows (WinTun), Linux (/dev/net/tun), and macOS (utun); on Android pass a VpnService tun_fd via FFI/AETHER_TUN_FD",
     )))
 }
 
@@ -3020,6 +3100,7 @@ mod tests {
             no_route: false,
             bypass_private: false,
             wintun_dll: None,
+            tun_fd: None,
         };
         let mut guard = RouteGuard::setup(
             &cfg,
@@ -3078,6 +3159,7 @@ mod tests {
             no_route: false,
             bypass_private: true,
             wintun_dll: None,
+            tun_fd: None,
         };
         let rt = TunRuntime::from_io(
             io,
@@ -3379,5 +3461,30 @@ mod tests {
     fn net_snapshot_probes_local_route_without_panicking() {
         let snap = local_egress_snapshot();
         assert!(snap.local_v4.is_none() || !snap.local_v4.unwrap().is_unspecified());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_tun_from_fd_rejects_negative_and_wraps_valid_fd() {
+        let cfg = TunConfig::default();
+        assert!(open_tun_from_fd(-1, &cfg).is_err());
+
+        let mut fds = [-1i32; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "socketpair should succeed");
+
+        let (mut io, _backend) = open_tun_from_fd(fds[0], &cfg).expect("open_tun_from_fd");
+        let payload = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2];
+        let sent = unsafe {
+            libc::write(fds[1], payload.as_ptr().cast::<libc::c_void>(), payload.len())
+        };
+        assert_eq!(sent as usize, payload.len());
+        let got = tokio::time::timeout(Duration::from_secs(2), io.from_os.recv())
+            .await
+            .expect("tun fd read timeout")
+            .expect("tun fd packet");
+        assert_eq!(got, payload);
+        drop(io);
+        unsafe { libc::close(fds[1]) };
     }
 }

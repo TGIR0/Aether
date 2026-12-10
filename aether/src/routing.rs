@@ -509,6 +509,17 @@ static GLOBAL_ROUTES: LazyLock<RwLock<Arc<RuleSet>>> =
     LazyLock::new(|| RwLock::new(Arc::new(RuleSet::from_env())));
 
 pub fn global() -> Arc<RuleSet> {
+    if let Some(ctx) = crate::context::current() {
+        {
+            let guard = ctx.routes.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(rs) = guard.as_ref() {
+                return Arc::clone(rs);
+            }
+        }
+        let built = Arc::new(RuleSet::from_env());
+        let mut guard = ctx.routes.write().unwrap_or_else(PoisonError::into_inner);
+        return Arc::clone(guard.get_or_insert(built));
+    }
     Arc::clone(
         &GLOBAL_ROUTES
             .read()
@@ -517,9 +528,14 @@ pub fn global() -> Arc<RuleSet> {
 }
 
 pub fn reload() {
+    let rebuilt = Arc::new(RuleSet::from_env());
+    if let Some(ctx) = crate::context::current() {
+        *ctx.routes.write().unwrap_or_else(PoisonError::into_inner) = Some(rebuilt);
+        return;
+    }
     *GLOBAL_ROUTES
         .write()
-        .unwrap_or_else(PoisonError::into_inner) = Arc::new(RuleSet::from_env());
+        .unwrap_or_else(PoisonError::into_inner) = rebuilt;
 }
 
 impl RuleSet {
