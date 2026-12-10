@@ -35,6 +35,7 @@ pub mod quic;
 mod relay;
 pub mod resolver;
 pub mod routing;
+pub mod schema;
 pub mod settings;
 pub mod sni;
 pub mod sniff;
@@ -94,6 +95,24 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }
+    if let Ok(cfg_json_path) = crate::settings::var("AETHER_CONFIG_JSON_FILE") {
+        let trimmed = cfg_json_path.trim();
+        if !trimmed.is_empty() {
+            let parsed = schema::AetherConfig::parse_file(trimmed)?;
+            let issues = parsed.validate();
+            if !issues.is_empty() {
+                let summary: Vec<String> = issues
+                    .iter()
+                    .map(|i| format!("{}: {}", i.field, i.message))
+                    .collect();
+                return Err(AetherError::Other(format!(
+                    "invalid config JSON '{trimmed}': {}",
+                    summary.join("; ")
+                )));
+            }
+            let _ = parsed.apply_to_current(false);
+        }
+    }
     control::apply_profile_from_env()?;
 
     let level = crate::settings::var("AETHER_LOG_LEVEL")
@@ -134,8 +153,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     account::forget_api_ech();
     account::forget_answered_api_host();
 
-    let base_config =
-        crate::settings::var("AETHER_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.to_string());
+    let base_config = schema::resolve_base_config_path(DEFAULT_CONFIG);
 
     if let Some(wanted) = register_request()? {
         return register_identities(wanted, &base_config).await;

@@ -1915,9 +1915,14 @@ pub async fn run(
                             log::debug!("keepalive ping failed: {e}");
                         }
                     }
-                    if log::log_enabled!(log::Level::Debug) {
-                        let st = conn.stats();
-                        if let Some(ps) = conn.path_stats().next() {
+                    if let Some(ps) = conn.path_stats().next() {
+                        crate::context::set_active_endpoint(
+                            "masque-h3",
+                            Some(peer.to_string()),
+                            Some(ps.rtt.as_millis().min(u32::MAX as u128) as u32),
+                        );
+                        if log::log_enabled!(log::Level::Debug) {
+                            let st = conn.stats();
                             log::debug!(
                                 "[quic] telemetry rtt={}ms min_rtt={}ms cwnd={}KB pmtu={} rate={:.1}Mbps sent={} recv={} lost={} retrans={} dgram_q={} hi_q={} lo_q={} aqm_drop={}",
                                 ps.rtt.as_millis(),

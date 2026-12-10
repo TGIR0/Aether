@@ -661,7 +661,13 @@ pub(crate) async fn establish_masque(
 
     let startup_timeout = startup;
     match tokio::time::timeout(startup_timeout, ready_rx).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            crate::context::set_active_endpoint(
+                if h2 { "masque-h2" } else { "masque-h3" },
+                Some(peer.to_string()),
+                None,
+            );
+        }
         Ok(Err(_)) => {
             let joined = tunnel_task.await;
             return Err(AetherError::from(match joined {

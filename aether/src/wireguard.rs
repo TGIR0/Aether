@@ -623,7 +623,7 @@ impl WgTunnel {
             }
         });
 
-        let timer_task = tokio::spawn(async move {
+        let timer_task = crate::context::spawn(async move {
             let mut interval = tokio::time::interval(TIMER_TICK);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut tmp = vec![0u8; MAX_PACKET];
@@ -640,7 +640,7 @@ impl WgTunnel {
                 let mut telemetry = None;
                 let action = {
                     let mut tunn = tunn_t.lock();
-                    if log::log_enabled!(log::Level::Debug)
+                    if (log::log_enabled!(log::Level::Debug) || crate::context::current().is_some())
                         && last_telemetry.elapsed() >= WG_TELEMETRY_INTERVAL
                     {
                         last_telemetry = Instant::now();
@@ -661,6 +661,13 @@ impl WgTunnel {
                 };
 
                 if let Some((hs_age, tx_bytes, rx_bytes, est_loss, last_rtt)) = telemetry {
+                    if let Some(rtt) = last_rtt {
+                        crate::context::set_active_endpoint(
+                            "wireguard",
+                            Some(peer.to_string()),
+                            Some(rtt),
+                        );
+                    }
                     log::debug!(
                         "[wg] xray peer={} hs_age_s={} rtt_ms={} loss_pct={:.2} tx_b={} rx_b={} sfq_hi={} sfq_bulk={} pending_in={} enobufs={} gro={} gso={}",
                         peer,
@@ -714,11 +721,33 @@ impl WgTunnel {
         });
 
         let stale_timeout = wg_stale_timeout();
-        let health_task = tokio::spawn(async move {
+        let health_task = crate::context::spawn(async move {
             let mut out_buf = vec![0u8; MAX_PACKET];
+            let mut power_rx = crate::context::subscribe_power();
+            let mut net_rx = crate::context::subscribe_network_change();
             loop {
+                if crate::context::is_power_idle() {
+                    // Pause WG health probes during Doze and reset the stale clock upon wakeup.
+                    if let Some(ref mut prx) = power_rx {
+                        let _ = prx.changed().await;
+                    } else {
+                        tokio::time::sleep(health_check_pause()).await;
+                    }
+                    *last_inner_rx_h.lock() = Instant::now();
+                    continue;
+                }
                 let pause = health_check_pause();
-                tokio::time::sleep(pause).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = async {
+                        match net_rx.as_mut() {
+                            Some(rx) => {
+                                let _ = rx.changed().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
 
                 let idle = last_inner_rx_h.lock().elapsed();
                 if idle >= stale_timeout {

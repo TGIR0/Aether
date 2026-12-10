@@ -832,6 +832,18 @@ pub async fn hunt_top_gateways_avoiding(
                     Some((port, Some(pr))) => {
                         breaker.lock().record_hit(port);
                         log::info!("[+] candidate ok {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
+                        let best_ms = pr.rtt.as_millis().min(u64::MAX as u128) as u64;
+                        crate::context::emit_event(
+                            "scan_progress",
+                            serde_json::json!({
+                                "transport": "masque",
+                                "endpoint": format!("{}:{}", pr.ip, pr.port),
+                                "rtt_ms": best_ms,
+                                "hits": results.len() + 1,
+                                "distinct_ips": distinct_ips.len() + usize::from(!distinct_ips.contains(&pr.ip)),
+                                "target": st.target_successes,
+                            }),
+                        );
                         if st.early_exit_first {
                             return Ok(vec![pr]);
                         }

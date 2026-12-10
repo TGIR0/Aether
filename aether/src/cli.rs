@@ -911,6 +911,41 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--api-sni" => set("AETHER_API_SNI", next_value!()),
             "--api-host" => set("AETHER_API_HOST", next_value!()),
             "--profile-file" => set("AETHER_PROFILE_FILE", next_value!()),
+            "--config-json" => set("AETHER_CONFIG_JSON_FILE", next_value!()),
+            "--data-dir" => set("AETHER_CONFIG_DIR", next_value!()),
+            "--native-lib-dir" => set("AETHER_NATIVE_LIB_DIR", next_value!()),
+            "--tun-fd" => {
+                set("AETHER_TUN_FD", next_value!());
+                set("AETHER_TUN", "1");
+            }
+            "--quic-keepalive" => set("AETHER_QUIC_KEEPALIVE_SECS", next_value!()),
+            "--offline-guard" => set("AETHER_OFFLINE_GUARD", next_value!()),
+            "--validate-config" => {
+                let path = next_value!();
+                let parsed = crate::schema::AetherConfig::parse_file(path)?;
+                let issues = parsed.validate();
+                let report = serde_json::json!({
+                    "ok": issues.is_empty(),
+                    "schema_version": crate::schema::SCHEMA_VERSION,
+                    "issues": issues,
+                });
+                println!("{report}");
+                if !issues.is_empty() {
+                    return Err(crate::error::AetherError::Other(format!(
+                        "config validation failed with {} issue(s)",
+                        issues.len()
+                    )));
+                }
+                return Ok(Parsed::Done);
+            }
+            "--dump-config" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&crate::schema::dump_active_redacted_json())
+                        .unwrap_or_else(|_| "{}".to_string())
+                );
+                return Ok(Parsed::Done);
+            }
             "--api-listen" => set("AETHER_API_LISTEN", next_value!()),
             "--api-token" => set("AETHER_API_TOKEN", next_value!()),
 

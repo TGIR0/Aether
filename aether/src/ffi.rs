@@ -173,151 +173,6 @@ fn instances() -> &'static Mutex<HashMap<u64, InstanceEntry>> {
     INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
-struct InstanceConfigPayload {
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    protocol: Option<String>,
-    #[serde(default)]
-    auto: Option<bool>,
-    #[serde(default)]
-    peer: Option<String>,
-    #[serde(default)]
-    socks: Option<String>,
-    #[serde(default)]
-    http: Option<String>,
-    #[serde(default)]
-    h2: Option<bool>,
-    #[serde(default)]
-    h2_pool: Option<u8>,
-    #[serde(default)]
-    oob_h2: Option<bool>,
-    #[serde(default)]
-    oob_h2_peer: Option<String>,
-    #[serde(default)]
-    noize: Option<String>,
-    #[serde(default)]
-    wg_mtu: Option<u16>,
-    #[serde(default)]
-    wg_ports: Option<String>,
-    #[serde(default)]
-    masque_mtu: Option<u16>,
-    #[serde(default)]
-    masque_sni: Option<String>,
-    #[serde(default)]
-    ech: Option<String>,
-    #[serde(default)]
-    tls_profile: Option<String>,
-    #[serde(default)]
-    tls_fragment: Option<String>,
-    #[serde(default)]
-    dns: Option<String>,
-    #[serde(default)]
-    fake_ip: Option<bool>,
-    #[serde(default)]
-    tun_fd: Option<i32>,
-    #[serde(default)]
-    tun_mtu: Option<u16>,
-    #[serde(default)]
-    tun_ipv4: Option<String>,
-    #[serde(default)]
-    tun_ipv6: Option<String>,
-    #[serde(default)]
-    data_dir: Option<String>,
-    #[serde(default)]
-    native_lib_dir: Option<String>,
-    #[serde(default)]
-    routes_file: Option<String>,
-    #[serde(default)]
-    route_direct: Option<String>,
-    #[serde(default)]
-    route_block: Option<String>,
-    #[serde(default)]
-    route_proxy: Option<String>,
-    #[serde(default)]
-    upstream: Option<String>,
-    #[serde(default)]
-    mark: Option<u32>,
-    #[serde(default)]
-    egress_iface: Option<String>,
-    #[serde(default)]
-    log_level: Option<String>,
-    #[serde(default)]
-    extra: HashMap<String, String>,
-}
-
-impl InstanceConfigPayload {
-    fn apply_to(&self, ctx: &InstanceContext) {
-        let set_opt = |k: &str, v: &Option<String>| {
-            if let Some(val) = v {
-                let t = val.trim();
-                if !t.is_empty() {
-                    ctx.settings.set(k, t);
-                }
-            }
-        };
-        let set_bool = |k: &str, v: Option<bool>| {
-            if let Some(b) = v {
-                ctx.settings.set(k, if b { "1" } else { "0" });
-            }
-        };
-
-        set_opt("AETHER_PROTOCOL", &self.protocol);
-        set_bool("AETHER_AUTO", self.auto);
-        set_opt("AETHER_PEER", &self.peer);
-        set_opt("AETHER_SOCKS", &self.socks);
-        set_opt("AETHER_HTTP_PROXY", &self.http);
-        set_bool("AETHER_MASQUE_HTTP2", self.h2);
-        if let Some(pool) = self.h2_pool {
-            ctx.settings.set("AETHER_H2_POOL", pool.to_string());
-        }
-        set_bool("AETHER_QUIC_OOB_H2", self.oob_h2);
-        set_opt("AETHER_OOB_H2_PEER", &self.oob_h2_peer);
-        set_opt("AETHER_NOIZE", &self.noize);
-        if let Some(mtu) = self.wg_mtu {
-            ctx.settings.set("AETHER_WG_MTU", mtu.to_string());
-        }
-        set_opt("AETHER_WG_PORTS", &self.wg_ports);
-        if let Some(mtu) = self.masque_mtu {
-            ctx.settings.set("AETHER_MASQUE_MTU", mtu.to_string());
-        }
-        set_opt("AETHER_MASQUE_SNI", &self.masque_sni);
-        set_opt("AETHER_ECH", &self.ech);
-        set_opt("AETHER_TLS_PROFILE", &self.tls_profile);
-        set_opt("AETHER_MASQUE_H2_FRAGMENT", &self.tls_fragment);
-        set_opt("AETHER_DNS", &self.dns);
-        set_bool("AETHER_DNS_FAKEIP", self.fake_ip);
-        if let Some(fd) = self.tun_fd {
-            ctx.settings.set("AETHER_TUN_FD", fd.to_string());
-            ctx.settings.set("AETHER_TUN", "1");
-        }
-        if let Some(mtu) = self.tun_mtu {
-            ctx.settings.set("AETHER_TUN_MTU", mtu.to_string());
-        }
-        set_opt("AETHER_TUN_IPV4", &self.tun_ipv4);
-        set_opt("AETHER_TUN_IPV6", &self.tun_ipv6);
-        set_opt("AETHER_CONFIG_DIR", &self.data_dir);
-        set_opt("AETHER_NATIVE_LIB_DIR", &self.native_lib_dir);
-        set_opt("AETHER_ROUTES_FILE", &self.routes_file);
-        set_opt("AETHER_ROUTE_DIRECT", &self.route_direct);
-        set_opt("AETHER_ROUTE_BLOCK", &self.route_block);
-        set_opt("AETHER_ROUTE_PROXY", &self.route_proxy);
-        set_opt("AETHER_UPSTREAM", &self.upstream);
-        if let Some(mark) = self.mark {
-            ctx.settings.set("AETHER_MARK", mark.to_string());
-        }
-        set_opt("AETHER_EGRESS_IFACE", &self.egress_iface);
-        set_opt("AETHER_LOG_LEVEL", &self.log_level);
-
-        for (k, v) in &self.extra {
-            if !k.trim().is_empty() {
-                ctx.settings.set(k.trim(), v.trim());
-            }
-        }
-    }
-}
-
 fn stop_running_instance(running: RunningInstance) {
     running.cancel.cancel();
     let deadline = Instant::now() + Duration::from_millis(450);
@@ -969,31 +824,118 @@ pub extern "C" fn aether_set_log_cb(
 }
 
 #[no_mangle]
+pub extern "C" fn aether_schema_version() -> u32 {
+    crate::schema::SCHEMA_VERSION
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aether_config_validate(config_json: *const c_char) -> *mut c_char {
+    respond(|| {
+        let raw = if config_json.is_null() {
+            String::new()
+        } else {
+            unsafe { read_str(config_json) }?
+        };
+        let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
+        let issues = cfg.validate();
+        Ok(json!({
+            "valid": issues.is_empty(),
+            "schema_version": crate::schema::SCHEMA_VERSION,
+            "issues": issues,
+        }))
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn aether_instance_new(config_json: *const c_char) -> *mut c_char {
     respond(|| {
-        let payload: InstanceConfigPayload = if config_json.is_null() {
-            InstanceConfigPayload::default()
+        let raw = if config_json.is_null() {
+            String::new()
         } else {
-            let text = unsafe { read_str(config_json) }?;
-            if text.trim().is_empty() {
-                InstanceConfigPayload::default()
-            } else {
-                serde_json::from_str(&text)
-                    .map_err(|e| format!("the instance config is not usable json: {e}"))?
-            }
+            unsafe { read_str(config_json) }?
         };
+        let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
+        let issues = cfg.validate();
+        if !issues.is_empty() {
+            let msg = issues
+                .iter()
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("invalid instance config: {msg}"));
+        }
         let ctx = Arc::new(InstanceContext::new());
-        payload.apply_to(&ctx);
+        let applied = cfg.apply_to_context(&ctx);
         let id = next_id();
         instances().lock().insert(
             id,
             InstanceEntry {
                 ctx,
-                args: payload.args,
+                args: cfg.args,
                 running: None,
             },
         );
-        Ok(json!({"instance": id}))
+        Ok(json!({
+            "instance": id,
+            "schema_version": crate::schema::SCHEMA_VERSION,
+            "applied_settings": applied,
+        }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aether_instance_update_config(
+    id: u64,
+    partial_json: *const c_char,
+) -> *mut c_char {
+    respond(|| {
+        let raw = unsafe { read_str(partial_json) }?;
+        let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
+        for key in cfg.extra.keys() {
+            if !crate::control::is_allowed_extra_key(key) {
+                return Err(format!(
+                    "disallowed extra key {key:?}: only allowlisted safe tuning keys are permitted"
+                ));
+            }
+        }
+        let issues = cfg.validate();
+        if !issues.is_empty() {
+            let msg = issues
+                .iter()
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("invalid partial config: {msg}"));
+        }
+        let ctx = {
+            let reg = instances().lock();
+            let entry = reg
+                .get(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            Arc::clone(&entry.ctx)
+        };
+        let mut applied = 0usize;
+        for (k, v) in cfg.to_env_pairs() {
+            if crate::control::RELOAD_PROTECTED_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            ctx.settings.set(&k, &v);
+            applied += 1;
+        }
+        let ctx_reload = Arc::clone(&ctx);
+        let reloads = run_on_runtime(async move {
+            crate::context::scope(ctx_reload, async { crate::control::reload().map_err(describe) })
+                .await
+        })??;
+        ctx.emit(
+            "config_updated",
+            json!({ "applied": applied, "reloads": reloads }),
+        );
+        Ok(json!({
+            "instance": id,
+            "applied": applied,
+            "reloads": reloads,
+        }))
     })
 }
 
@@ -1508,11 +1450,24 @@ mod tests {
     #[test]
     fn instance_lifecycle_stats_network_power_and_header_parity() {
         let cfg = text_of(
-            r#"{"protocol":"masque","auto":true,"noize":"stealth","tun_mtu":1240,"extra":{"AETHER_OFFLINE_GUARD":"1"}}"#,
+            r#"{"schema_version":2,"protocol":"masque","auto":true,"noize":"stealth","tun_mtu":1240,"extra":{"AETHER_OFFLINE_GUARD":"1"}}"#,
         );
+        assert_eq!(aether_schema_version(), 2);
+        let val = take(unsafe { aether_config_validate(cfg.as_ptr()) });
+        assert_eq!(val["valid"], json!(true), "{val}");
+
         let created = take(unsafe { aether_instance_new(cfg.as_ptr()) });
         assert_eq!(created["ok"], json!(true), "{created}");
         let id = created["instance"].as_u64().expect("instance id");
+
+        let upd = take(unsafe {
+            aether_instance_update_config(
+                id,
+                text_of(r#"{"routing":{"block":"ads.example"}}"#).as_ptr(),
+            )
+        });
+        assert_eq!(upd["ok"], json!(true), "{upd}");
+        assert_eq!(upd["applied"], json!(1));
 
         let net = take(unsafe {
             aether_instance_notify_network_changed(id, text_of("8.8.8.8, 9.9.9.9").as_ptr())
@@ -1538,10 +1493,13 @@ mod tests {
         let header = include_str!("../include/aether.h");
         for sym in [
             "aether_version",
+            "aether_schema_version",
+            "aether_config_validate",
             "aether_string_free",
             "aether_set_log_cb",
             "aether_register_protect_fd_cb",
             "aether_instance_new",
+            "aether_instance_update_config",
             "aether_instance_set_protect_fd_cb",
             "aether_instance_set_event_cb",
             "aether_instance_start",

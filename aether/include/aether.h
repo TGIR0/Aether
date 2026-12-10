@@ -1,5 +1,5 @@
 /*
- * Aether Core C-ABI Header (libaether)
+ * Aether Core C-ABI Header (libaether - SDK v2)
  *
  * Memory ownership:
  *   Every function returning `char *` allocates a NUL-terminated UTF-8 JSON string.
@@ -12,8 +12,8 @@
  *
  * Multi-instance isolation:
  *   Each handle created via `aether_instance_new()` runs inside its own isolated
- *   `InstanceContext` (settings, egress mark/interface/protect_fd, stats, routing,
- *   DNS overrides, network/power notifications, and push events).
+ *   `InstanceContext` (settings, storage.data_dir, egress mark/interface/protect_fd,
+ *   live stats, routing, DNS overrides, network/power notifications, and push events).
  */
 #ifndef AETHER_H
 #define AETHER_H
@@ -24,28 +24,30 @@
 extern "C" {
 #endif
 
-/* Legacy global socket-protection callback: return 0 on success (e.g. Android VpnService.protect(fd)). */
-typedef int32_t (*aether_protect_fd_cb)(int32_t fd);
-
-/* Per-instance socket-protection callback with opaque user_data: return 0 on success. */
+/* Per-instance socket-protection callback with opaque user_data: return 0 on success (VpnService.protect). */
 typedef int32_t (*aether_instance_protect_fd_cb)(void *user_data, int32_t fd);
 
-/* Per-instance structured JSON event callback. */
+/* Per-instance structured JSON event callback (state_changed, endpoint, exit_colo, scan_progress, network_state, power_state, error). */
 typedef void (*aether_event_cb)(void *user_data, const char *event_json);
 
 /* Process-wide log callback. level: 1=error, 2=warn, 3=info, 4=debug, 5=trace. */
 typedef void (*aether_log_cb)(void *user_data, int32_t level, const char *target, const char *message);
 
-/* ---- Core & Memory ---- */
+/* Legacy global socket-protection callback: return 0 on success. */
+typedef int32_t (*aether_protect_fd_cb)(int32_t fd);
+
+/* =========================================================================
+ * SDK v2 (Recommended for all Android / iOS / Flutter / Desktop clients)
+ * ========================================================================= */
 char *aether_version(void);
+uint32_t aether_schema_version(void);
 void aether_string_free(char *raw);
 
-/* ---- Process-wide Logging & Legacy Egress Hook ---- */
 char *aether_set_log_cb(aether_log_cb cb, void *user_data, int32_t max_level);
-void aether_register_protect_fd_cb(aether_protect_fd_cb cb);
+char *aether_config_validate(const char *config_json);
 
-/* ---- Multi-Instance Client SDK ---- */
 char *aether_instance_new(const char *config_json);
+char *aether_instance_update_config(uint64_t id, const char *partial_json);
 char *aether_instance_set_protect_fd_cb(uint64_t id, aether_instance_protect_fd_cb cb, void *user_data);
 char *aether_instance_set_event_cb(uint64_t id, aether_event_cb cb, void *user_data);
 char *aether_instance_start(uint64_t id);
@@ -55,7 +57,11 @@ char *aether_instance_notify_network_changed(uint64_t id, const char *dns_csv);
 char *aether_instance_notify_power_state(uint64_t id, int32_t is_idle);
 char *aether_instance_free(uint64_t id);
 
-/* ---- Legacy Job / Identity / Tunnel / ZeroTrust C-ABI ---- */
+/* =========================================================================
+ * Legacy v1 C-ABI (Deprecated for new clients; kept for existing callers)
+ * ========================================================================= */
+void aether_register_protect_fd_cb(aether_protect_fd_cb cb);
+
 char *aether_job_poll(uint64_t id);
 char *aether_job_cancel(uint64_t id);
 char *aether_job_free(uint64_t id);

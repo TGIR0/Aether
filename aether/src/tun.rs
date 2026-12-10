@@ -926,6 +926,10 @@ impl TunRuntime {
         let tun_v4 = cfg.local_v4();
         let tun_v6 = cfg.local_v6();
         let bypass_private = cfg.bypass_private;
+        let block_dot_on_fakeip = match crate::settings::var("AETHER_TUN_BLOCK_DOT_ON_FAKEIP") {
+            Ok(v) if !v.trim().is_empty() => crate::settings::is_truthy(&v),
+            _ => cfg.tun_fd.is_some() && crate::settings::flag("AETHER_DNS_FAKEIP"),
+        };
         let route_guard = RouteGuard::setup(&cfg, &name, backend)?;
         let active_os_tx: Arc<RwLock<Option<ActiveOsSlot>>> = Arc::new(RwLock::new(None));
         let active_clone = Arc::clone(&active_os_tx);
@@ -943,6 +947,12 @@ impl TunRuntime {
                     continue;
                 };
                 if bypass_private && should_bypass_tun(&info) {
+                    tx_stats.bypassed_packets.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if block_dot_on_fakeip && info.protocol == 6 && info.dst_port == Some(853) {
+                    // Drop DoT (TCP/853) inside TUN when Fake-IP is active so Android Private DNS
+                    // cleanly falls back to the tunnel's Fake-IP DNS resolver.
                     tx_stats.bypassed_packets.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }

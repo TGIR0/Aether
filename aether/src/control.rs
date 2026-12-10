@@ -139,7 +139,7 @@ const ALLOWED_EXTRA_KEYS: &[&str] = &[
 ];
 
 // Never let a profile reload overwrite startup-bound security or listener flags.
-const RELOAD_PROTECTED_KEYS: &[&str] = &[
+pub(crate) const RELOAD_PROTECTED_KEYS: &[&str] = &[
     "AETHER_ALLOW_FROM",
     "AETHER_API_LISTEN",
     "AETHER_API_TOKEN",
@@ -152,7 +152,7 @@ const RELOAD_PROTECTED_KEYS: &[&str] = &[
     "AETHER_UPSTREAM",
 ];
 
-fn is_allowed_extra_key(key: &str) -> bool {
+pub(crate) fn is_allowed_extra_key(key: &str) -> bool {
     ALLOWED_EXTRA_KEYS.contains(&key)
 }
 
@@ -253,8 +253,51 @@ impl AetherProfile {
 }
 
 pub fn apply_profile_str(raw: &str, overwrite: bool) -> Result<usize> {
+    apply_profile_str_inner(raw, overwrite, false)
+}
+
+fn apply_profile_str_inner(
+    raw: &str,
+    overwrite: bool,
+    protect_security_keys: bool,
+) -> Result<usize> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(cfg) = crate::schema::AetherConfig::parse_json(trimmed) {
+            for key in cfg.extra.keys() {
+                if !is_allowed_extra_key(key) {
+                    return Err(AetherError::Other(format!(
+                        "disallowed profile extra key {key:?}: only allowlisted safe tuning keys are permitted"
+                    )));
+                }
+            }
+            let issues = cfg.validate();
+            if !issues.is_empty() {
+                let msg = issues
+                    .iter()
+                    .map(|i| format!("{}: {}", i.field, i.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(AetherError::Other(format!("invalid config JSON: {msg}")));
+            }
+            let mut applied = 0usize;
+            for (k, v) in cfg.to_env_pairs() {
+                if protect_security_keys && RELOAD_PROTECTED_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                let already_set = crate::settings::var(&k)
+                    .map(|existing| !existing.trim().is_empty())
+                    .unwrap_or(false);
+                if overwrite || !already_set {
+                    crate::settings::set(&k, &v);
+                    applied += 1;
+                }
+            }
+            return Ok(applied);
+        }
+    }
     let profile = AetherProfile::parse(raw)?;
-    Ok(profile.apply(overwrite))
+    Ok(profile.apply_inner(overwrite, protect_security_keys))
 }
 
 pub fn apply_profile_from_env() -> Result<usize> {
@@ -275,8 +318,7 @@ pub fn reload() -> Result<u64> {
         if !trimmed.is_empty() {
             let raw = std::fs::read_to_string(trimmed)
                 .map_err(|e| AetherError::Other(format!("cannot reload profile {trimmed}: {e}")))?;
-            let profile = AetherProfile::parse(&raw)?;
-            let _ = profile.apply_inner(true, true);
+            let _ = apply_profile_str_inner(&raw, true, true)?;
         }
     }
     crate::socks::reload_routes();

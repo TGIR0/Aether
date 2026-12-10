@@ -963,6 +963,12 @@ where
             }
 
             _ = tokio::time::sleep_until(next_keepalive), if ready_fired && !awaiting_pong => {
+                if crate::context::is_power_idle() {
+                    // Relax H2 keepalive pings in Android Doze/idle mode to preserve cellular radio battery.
+                    next_keepalive = tokio::time::Instant::now()
+                        + jittered_keepalive(keepalive_period.max(Duration::from_secs(60)));
+                    continue;
+                }
                 match ping_pong.send_ping(h2::Ping::opaque()) {
                     Ok(()) => {
                         awaiting_pong = true;
@@ -991,7 +997,13 @@ where
                         awaiting_pong = false;
                         pong_deadline = None;
                         if let Some(sent) = ping_sent_at.take() {
-                            last_rtt_ms = Some(sent.elapsed().as_millis() as u64);
+                            let rtt = sent.elapsed().as_millis() as u64;
+                            last_rtt_ms = Some(rtt);
+                            crate::context::set_active_endpoint(
+                                "masque-h2",
+                                Some(cfg.peer.to_string()),
+                                Some(rtt.min(u32::MAX as u64) as u32),
+                            );
                         }
                         next_keepalive = tokio::time::Instant::now() + jittered_keepalive(keepalive_period);
                         log::debug!("[h2] keepalive pong received (rtt_ms={:?})", last_rtt_ms);
