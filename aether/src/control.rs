@@ -547,12 +547,15 @@ pub fn snapshot() -> TelemetrySnapshot {
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:1819".to_string());
     let ready = is_ready();
+    let rt = crate::context::process_runtime_telemetry();
 
     TelemetrySnapshot {
         version: env!("CARGO_PKG_VERSION"),
         ready,
         state: if ready {
             "connected".to_string()
+        } else if !rt.state.is_empty() && rt.state != "idle" {
+            rt.state
         } else {
             "idle".to_string()
         },
@@ -569,10 +572,10 @@ pub fn snapshot() -> TelemetrySnapshot {
         reloads: RELOADS.load(Ordering::Relaxed),
         protocol,
         bind,
-        peer: None,
-        exit_colo: None,
-        rtt_ms: None,
-        network_state: "online".to_string(),
+        peer: rt.peer,
+        exit_colo: rt.exit_colo,
+        rtt_ms: rt.rtt_ms,
+        network_state: rt.network_state,
     }
 }
 

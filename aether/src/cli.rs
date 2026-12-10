@@ -708,6 +708,7 @@ pub fn parse_and_apply() -> crate::error::Result<Parsed> {
 
 pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut i = 0;
+    let mut dump_config = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -939,12 +940,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 return Ok(Parsed::Done);
             }
             "--dump-config" => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&crate::schema::dump_active_redacted_json())
-                        .unwrap_or_else(|_| "{}".to_string())
-                );
-                return Ok(Parsed::Done);
+                dump_config = true;
             }
             "--api-listen" => set("AETHER_API_LISTEN", next_value!()),
             "--api-token" => set("AETHER_API_TOKEN", next_value!()),
@@ -998,6 +994,22 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
         }
 
         i += 1;
+    }
+
+    if dump_config {
+        if let Ok(path) = crate::settings::var("AETHER_CONFIG_JSON_FILE") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let parsed = crate::schema::AetherConfig::parse_file(trimmed)?;
+                let _ = parsed.apply_to_current(false);
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::schema::dump_active_redacted_json())
+                .unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(Parsed::Done);
     }
 
     Ok(Parsed::Run)

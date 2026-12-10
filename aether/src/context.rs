@@ -3,7 +3,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
@@ -287,27 +287,64 @@ pub fn emit_event(kind: &str, data: serde_json::Value) {
     }
 }
 
+static CLI_RUNTIME_INFO: OnceLock<RwLock<RuntimeTelemetry>> = OnceLock::new();
+
+fn cli_runtime_lock() -> &'static RwLock<RuntimeTelemetry> {
+    CLI_RUNTIME_INFO.get_or_init(|| RwLock::new(RuntimeTelemetry::default()))
+}
+
+pub fn process_runtime_telemetry() -> RuntimeTelemetry {
+    cli_runtime_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 pub fn set_runtime_state(state: &str) {
     if let Some(ctx) = current() {
         ctx.set_state(state);
+    } else {
+        let mut info = cli_runtime_lock()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        info.state = state.to_string();
     }
 }
 
 pub fn set_active_endpoint(transport: &str, peer: Option<String>, rtt_ms: Option<u32>) {
     if let Some(ctx) = current() {
         ctx.set_active_endpoint(transport, peer, rtt_ms);
+    } else {
+        let mut info = cli_runtime_lock()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        info.transport = transport.to_string();
+        info.peer = peer;
+        if rtt_ms.is_some() {
+            info.rtt_ms = rtt_ms;
+        }
     }
 }
 
 pub fn set_exit_colo(colo: Option<String>) {
     if let Some(ctx) = current() {
         ctx.set_exit_colo(colo);
+    } else {
+        let mut info = cli_runtime_lock()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        info.exit_colo = colo;
     }
 }
 
 pub fn set_network_state(state: &str) {
     if let Some(ctx) = current() {
         ctx.set_network_state(state);
+    } else {
+        let mut info = cli_runtime_lock()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        info.network_state = state.to_string();
     }
 }
 
@@ -418,5 +455,17 @@ mod tests {
         assert!(!events_b.lock().unwrap().is_empty());
         ctx_a.set_event_callback(None, std::ptr::null_mut());
         ctx_b.set_event_callback(None, std::ptr::null_mut());
+    }
+
+    #[test]
+    fn cli_mode_runtime_telemetry_updates_process_snapshot() {
+        set_active_endpoint("masque-h3", Some("162.159.199.1:8095".to_string()), Some(95));
+        set_exit_colo(Some("FRA".to_string()));
+        set_network_state("online");
+        let rt = process_runtime_telemetry();
+        assert_eq!(rt.peer.as_deref(), Some("162.159.199.1:8095"));
+        assert_eq!(rt.exit_colo.as_deref(), Some("FRA"));
+        assert_eq!(rt.rtt_ms, Some(95));
+        assert_eq!(rt.network_state, "online");
     }
 }
