@@ -295,11 +295,22 @@ pub enum FailureKind {
     DpiBlackhole,
     DpiReset,
     UdpBlocked,
+    TransientNetwork,
     Other,
 }
 
 pub fn classify_error(message: &str, peer_port: u16) -> FailureKind {
     let lower = message.to_ascii_lowercase();
+    if lower.contains("network is unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("network is down")
+        || lower.contains("enobufs")
+        || lower.contains("no buffer space")
+        || lower.contains("local network offline")
+    {
+        return FailureKind::TransientNetwork;
+    }
     if lower.contains("wrong_version_number") || lower.contains("wrong version number") {
         return FailureKind::DpiInject;
     }
@@ -363,10 +374,15 @@ impl SniStrikes {
             self.in_a_row = 0;
             return false;
         }
-        if matches!(kind, FailureKind::CdnEcmpMiss) {
+        if matches!(
+            kind,
+            FailureKind::CdnEcmpMiss | FailureKind::TransientNetwork
+        ) {
             return false;
         }
-        let immediate = matches!(kind, FailureKind::DpiInject | FailureKind::DpiBlackhole);
+        // Only definitive active DPI injection triggers a 1-strike ban; timeouts (DpiBlackhole)
+        // require consecutive strikes so a single 2s local glitch never poisons a healthy SNI.
+        let immediate = matches!(kind, FailureKind::DpiInject);
         self.in_a_row = self.in_a_row.saturating_add(1);
         if immediate || self.in_a_row >= SNI_STRIKE_LIMIT {
             self.in_a_row = 0;
@@ -536,6 +552,17 @@ mod tests {
 
         let third = strikes.pick_next(&pool, now);
         assert_eq!(third, SniSpec::None);
+
+        // Transient local network glitches and single timeouts must never poison a working SNI.
+        strikes.using(&third);
+        assert_eq!(
+            classify_error("io error: network is unreachable", 443),
+            FailureKind::TransientNetwork
+        );
+        assert!(!strikes.ended(Duration::from_secs(1), FailureKind::TransientNetwork, now));
+        assert!(!strikes.is_resting("none", now));
+        assert!(!strikes.ended(Duration::from_secs(1), FailureKind::DpiBlackhole, now));
+        assert!(!strikes.is_resting("none", now));
 
         assert!(!strikes.is_resting("a.example.com", now + SNI_COOLDOWN + Duration::from_secs(1)));
     }

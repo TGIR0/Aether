@@ -166,6 +166,8 @@ Scan mode:
   --stealth                low-concurrency verified-gateway scan prioritizing
                            non-443 ports (4443, 8095, 8443) with paced probes
   --masque-ports <list>    comma-separated UDP/TCP ports for MASQUE scanning
+  --scan-max-bytes <size>  hard byte budget for endpoint scans (e.g. 512K, 2M;
+                           protects metered connections)
   --ironclad               open a real tunnel and make a real HTTP request per
                            candidate, so a gateway is only trusted once it has
                            genuinely carried traffic
@@ -845,6 +847,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--verified" => set("AETHER_SCAN", "verified"),
             "--stealth" => set("AETHER_SCAN", "stealth"),
             "--masque-ports" => set("AETHER_MASQUE_PORTS", next_value!()),
+            "--scan-max-bytes" => set("AETHER_SCAN_MAX_BYTES", next_value!()),
             "--ironclad" => set("AETHER_SCAN", "ironclad"),
 
             "--noize" => set("AETHER_NOIZE", next_value!()),

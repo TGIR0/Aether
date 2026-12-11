@@ -243,11 +243,18 @@ async fn hunt_wg_endpoints_with_sessions(
         crate::prober::DeadPortBreaker::new(&probe.ports),
     ));
     let producer_breaker = Arc::clone(&breaker);
+    let byte_budget = Arc::new(crate::prober::ScanByteBudget::from_env());
+    if let Some(cap) = byte_budget.limit() {
+        log::info!("[*] wireguard scan data cap enabled: {} bytes", cap);
+    }
+    let producer_budget = Arc::clone(&byte_budget);
+    const EST_WG_PROBE_BYTES: u64 = 2_048;
 
     let paced = futures::stream::unfold(
         (candidates.into_iter(), false),
         move |(mut iter, started)| {
             let breaker = Arc::clone(&producer_breaker);
+            let budget = Arc::clone(&producer_budget);
             async move {
                 let next = loop {
                     let cand = iter.next()?;
@@ -255,6 +262,10 @@ async fn hunt_wg_endpoints_with_sessions(
                         break cand;
                     }
                 };
+                if !budget.try_charge(EST_WG_PROBE_BYTES) {
+                    log::info!("[*] wireguard scan byte budget exhausted; finalizing best endpoint");
+                    return None;
+                }
                 if started && !probe_pace.is_zero() {
                     let jitter_ms = rand::rng().random_range(0..=80u64);
                     tokio::time::sleep(probe_pace + Duration::from_millis(jitter_ms)).await;

@@ -143,9 +143,6 @@ pub(crate) async fn quick_verify_masque_peer_rtt(
         let h2_target = if masque_h2::enabled() {
             masque_h2::h2_peer(peer)
         } else {
-            if peer.is_ipv6() {
-                return None;
-            }
             let target = crate::oob_quic::oob_h2_peer(peer);
             // Distinct --oob-h2-peer cannot verify reachability of a different cached QUIC IP.
             if target.ip() != peer.ip() {

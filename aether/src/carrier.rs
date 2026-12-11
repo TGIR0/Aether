@@ -1,7 +1,13 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parking_lot::RwLock;
+use tokio::sync::mpsc;
+
 use crate::error::{AetherError, Result};
+use crate::quic::Control;
 use crate::relay::TaskGuard;
 use crate::upstream;
 
@@ -195,6 +201,143 @@ pub(crate) fn supervise_chain<F, Fut>(
         }
     });
     guard.push(supervisor.abort_handle());
+}
+
+/// One outer tunnel carrier attached to a [`CarrierMux`].
+pub struct CarrierSlot {
+    pub outbound_tx: mpsc::Sender<Vec<u8>>,
+    pub inbound_rx: mpsc::Receiver<Vec<u8>>,
+    pub ctrl_tx: mpsc::Sender<Control>,
+}
+
+struct ActiveCarrier {
+    gen: u64,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    ctrl_tx: mpsc::Sender<Control>,
+    inbound_abort: tokio::task::AbortHandle,
+}
+
+/// Make-Before-Break carrier multiplexer that decouples the persistent inner `netstack` from
+/// replaceable outer tunnels. Swapping to a warm standby carrier redirects new outbound packets
+/// atomically while draining in-flight inbound packets from the retiring carrier for `drain_grace`,
+/// preventing unnecessary TCP resets on active user streams.
+pub struct CarrierMux {
+    active: Arc<RwLock<ActiveCarrier>>,
+    inbound_tx: mpsc::Sender<Vec<u8>>,
+    next_gen: AtomicU64,
+    outbound_task: tokio::task::AbortHandle,
+    draining: parking_lot::Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl CarrierMux {
+    pub fn new(
+        initial: CarrierSlot,
+        channel_cap: usize,
+    ) -> (Self, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+        let cap = channel_cap.max(64);
+        let (ns_out_tx, mut ns_out_rx) = mpsc::channel::<Vec<u8>>(cap);
+        let (ns_in_tx, ns_in_rx) = mpsc::channel::<Vec<u8>>(cap);
+
+        let inbound_abort = spawn_inbound_forwarder(initial.inbound_rx, ns_in_tx.clone());
+        let active = Arc::new(RwLock::new(ActiveCarrier {
+            gen: 1,
+            outbound_tx: initial.outbound_tx,
+            ctrl_tx: initial.ctrl_tx,
+            inbound_abort,
+        }));
+
+        let out_active = Arc::clone(&active);
+        let outbound_task = crate::context::spawn(async move {
+            while let Some(pkt) = ns_out_rx.recv().await {
+                let tx = out_active.read().outbound_tx.clone();
+                if tx.send(pkt).await.is_err() {
+                    // Brief yield in case a Make-Before-Break swap is replacing the active slot.
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .abort_handle();
+
+        (
+            Self {
+                active,
+                inbound_tx: ns_in_tx,
+                next_gen: AtomicU64::new(1),
+                outbound_task,
+                draining: parking_lot::Mutex::new(Vec::new()),
+            },
+            ns_out_tx,
+            ns_in_rx,
+        )
+    }
+
+    pub fn active_generation(&self) -> u64 {
+        self.active.read().gen
+    }
+
+    pub fn send_control(&self, ctrl: Control) -> bool {
+        self.active.read().ctrl_tx.try_send(ctrl).is_ok()
+    }
+
+    /// Atomically promotes `next` to the active carrier and drains the retiring carrier's inbound
+    /// channel for `drain_grace` before closing it.
+    pub fn swap(&self, next: CarrierSlot, drain_grace: Duration) -> u64 {
+        let gen = self.next_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let new_inbound = spawn_inbound_forwarder(next.inbound_rx, self.inbound_tx.clone());
+        let old = {
+            let mut slot = self.active.write();
+            std::mem::replace(
+                &mut *slot,
+                ActiveCarrier {
+                    gen,
+                    outbound_tx: next.outbound_tx,
+                    ctrl_tx: next.ctrl_tx,
+                    inbound_abort: new_inbound,
+                },
+            )
+        };
+        let drain_task = crate::context::spawn(async move {
+            if !drain_grace.is_zero() {
+                tokio::time::sleep(drain_grace).await;
+            }
+            let _ = old.ctrl_tx.try_send(Control::Close);
+            old.inbound_abort.abort();
+        })
+        .abort_handle();
+        let mut draining = self.draining.lock();
+        draining.retain(|h| !h.is_finished());
+        draining.push(drain_task);
+        gen
+    }
+}
+
+impl Drop for CarrierMux {
+    fn drop(&mut self) {
+        self.outbound_task.abort();
+        {
+            let active = self.active.read();
+            let _ = active.ctrl_tx.try_send(Control::Close);
+            active.inbound_abort.abort();
+        }
+        let mut draining = self.draining.lock();
+        for handle in draining.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+fn spawn_inbound_forwarder(
+    mut carrier_rx: mpsc::Receiver<Vec<u8>>,
+    netstack_tx: mpsc::Sender<Vec<u8>>,
+) -> tokio::task::AbortHandle {
+    crate::context::spawn(async move {
+        while let Some(pkt) = carrier_rx.recv().await {
+            if netstack_tx.send(pkt).await.is_err() {
+                break;
+            }
+        }
+    })
+    .abort_handle()
 }
 
 #[cfg(test)]
@@ -511,5 +654,69 @@ mod tests {
             inner_dropped.load(Ordering::SeqCst),
             "dropping TaskGuard must abort the inner supervised child task"
         );
+    }
+
+    #[tokio::test]
+    async fn carrier_mux_swaps_make_before_break_and_drains_old_inbound() {
+        let (a_out_tx, mut a_out_rx) = mpsc::channel(16);
+        let (a_in_tx, a_in_rx) = mpsc::channel(16);
+        let (a_ctrl_tx, mut a_ctrl_rx) = mpsc::channel(4);
+
+        let (mux, ns_out_tx, mut ns_in_rx) = CarrierMux::new(
+            CarrierSlot {
+                outbound_tx: a_out_tx,
+                inbound_rx: a_in_rx,
+                ctrl_tx: a_ctrl_tx,
+            },
+            32,
+        );
+        assert_eq!(mux.active_generation(), 1);
+
+        ns_out_tx.send(b"pkt-a1".to_vec()).await.unwrap();
+        assert_eq!(a_out_rx.recv().await.unwrap(), b"pkt-a1");
+        a_in_tx.send(b"reply-a1".to_vec()).await.unwrap();
+        assert_eq!(ns_in_rx.recv().await.unwrap(), b"reply-a1");
+
+        // Promote standby Carrier B while Carrier A still has in-flight inbound data.
+        let (b_out_tx, mut b_out_rx) = mpsc::channel(16);
+        let (b_in_tx, b_in_rx) = mpsc::channel(16);
+        let (b_ctrl_tx, mut b_ctrl_rx) = mpsc::channel(4);
+
+        let gen = mux.swap(
+            CarrierSlot {
+                outbound_tx: b_out_tx,
+                inbound_rx: b_in_rx,
+                ctrl_tx: b_ctrl_tx,
+            },
+            Duration::from_millis(80),
+        );
+        assert_eq!(gen, 2);
+        assert_eq!(mux.active_generation(), 2);
+
+        // New outbound packets immediately route to Carrier B.
+        ns_out_tx.send(b"pkt-b1".to_vec()).await.unwrap();
+        assert_eq!(b_out_rx.recv().await.unwrap(), b"pkt-b1");
+
+        // Both old Carrier A (draining) and new Carrier B deliver inbound packets seamlessly.
+        a_in_tx.send(b"tail-from-a".to_vec()).await.unwrap();
+        b_in_tx.send(b"fresh-from-b".to_vec()).await.unwrap();
+        let mut received = vec![
+            ns_in_rx.recv().await.unwrap(),
+            ns_in_rx.recv().await.unwrap(),
+        ];
+        received.sort();
+        assert_eq!(received, vec![b"fresh-from-b".to_vec(), b"tail-from-a".to_vec()]);
+
+        // After drain grace expires, Carrier A receives Control::Close cleanly.
+        let closed_a = tokio::time::timeout(Duration::from_millis(500), a_ctrl_rx.recv())
+            .await
+            .expect("carrier A close timeout");
+        assert!(matches!(closed_a, Some(Control::Close)));
+
+        drop(mux);
+        let closed_b = tokio::time::timeout(Duration::from_millis(500), b_ctrl_rx.recv())
+            .await
+            .expect("carrier B close timeout");
+        assert!(matches!(closed_b, Some(Control::Close)));
     }
 }

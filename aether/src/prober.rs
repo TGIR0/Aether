@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,78 @@ use crate::noize::NoizeConfig;
 use crate::quic;
 
 const DEAD_PORT_THRESHOLD: usize = 8;
+const EST_MASQUE_PROBE_BYTES: u64 = 6_144;
+
+/// Parses human-friendly byte sizes (`512K`, `2M`, `10MB`, or raw byte integers) for `--scan-max-bytes`.
+pub fn parse_byte_budget(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let (num_str, mult): (&str, u64) = if let Some(s) = upper.strip_suffix("GB").or_else(|| upper.strip_suffix('G')) {
+        (s, 1024 * 1024 * 1024)
+    } else if let Some(s) = upper.strip_suffix("MB").or_else(|| upper.strip_suffix('M')) {
+        (s, 1024 * 1024)
+    } else if let Some(s) = upper.strip_suffix("KB").or_else(|| upper.strip_suffix('K')) {
+        (s, 1024)
+    } else if let Some(s) = upper.strip_suffix('B') {
+        (s, 1)
+    } else {
+        (upper.as_str(), 1)
+    };
+    let n: u64 = num_str.trim().parse().ok()?;
+    if n == 0 {
+        None
+    } else {
+        Some(n.saturating_mul(mult))
+    }
+}
+
+/// Hard data-volume budget preventing scans on metered connections from exceeding a configured cap.
+pub(crate) struct ScanByteBudget {
+    limit: Option<u64>,
+    spent: AtomicU64,
+}
+
+impl ScanByteBudget {
+    pub(crate) fn from_env() -> Self {
+        let limit = crate::settings::var("AETHER_SCAN_MAX_BYTES")
+            .ok()
+            .and_then(|v| parse_byte_budget(&v));
+        Self {
+            limit,
+            spent: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn limit(&self) -> Option<u64> {
+        self.limit
+    }
+
+    /// Attempts to charge `bytes` against the scan budget. Returns `false` once the cap is reached.
+    pub(crate) fn try_charge(&self, bytes: u64) -> bool {
+        let Some(cap) = self.limit else {
+            return true;
+        };
+        let mut cur = self.spent.load(Ordering::Relaxed);
+        loop {
+            if cur >= cap {
+                return false;
+            }
+            let next = cur.saturating_add(bytes);
+            match self.spent.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
 
 /// Tracks per-port misses vs hits during one scan so a blocked port (such as UDP 443 or 4500)
 /// stops consuming concurrency slots once it records consecutive failures with zero hits.
@@ -770,11 +843,17 @@ pub async fn hunt_top_gateways_avoiding(
     let probe_pace = st.probe_pace;
     let breaker = Arc::new(parking_lot::Mutex::new(DeadPortBreaker::new(effective_ports)));
     let producer_breaker = Arc::clone(&breaker);
+    let byte_budget = Arc::new(ScanByteBudget::from_env());
+    if let Some(cap) = byte_budget.limit() {
+        log::info!("[*] scan data cap enabled: {} bytes", cap);
+    }
+    let producer_budget = Arc::clone(&byte_budget);
 
     let paced = futures::stream::unfold(
         (candidates.into_iter(), false),
         move |(mut iter, started)| {
             let breaker = Arc::clone(&producer_breaker);
+            let budget = Arc::clone(&producer_budget);
             async move {
                 let next = loop {
                     let cand = iter.next()?;
@@ -782,6 +861,10 @@ pub async fn hunt_top_gateways_avoiding(
                         break cand;
                     }
                 };
+                if !budget.try_charge(EST_MASQUE_PROBE_BYTES) {
+                    log::info!("[*] scan byte budget exhausted; finalizing best gateway found so far");
+                    return None;
+                }
                 if started && !probe_pace.is_zero() {
                     let jitter_ms = rand::rng().random_range(0..=80u64);
                     tokio::time::sleep(probe_pace + Duration::from_millis(jitter_ms)).await;
@@ -939,10 +1022,6 @@ async fn verify_one(
                 None
             }
         };
-    }
-
-    if !crate::masque_h2::enabled() && crate::oob_quic::enabled() && ip.is_ipv6() {
-        return None;
     }
 
     if crate::masque_h2::enabled() || crate::oob_quic::enabled() {
@@ -1785,5 +1864,23 @@ mod tests {
         assert!(both[1].0.is_ipv6());
         assert_eq!(both[0].1, 4443);
         assert_eq!(both[1].1, 4443);
+    }
+
+    #[test]
+    fn scan_byte_budget_parses_suffixes_and_enforces_hard_cap() {
+        assert_eq!(parse_byte_budget(""), None);
+        assert_eq!(parse_byte_budget("0"), None);
+        assert_eq!(parse_byte_budget("off"), None);
+        assert_eq!(parse_byte_budget("512K"), Some(512 * 1024));
+        assert_eq!(parse_byte_budget("2mb"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_byte_budget("10000"), Some(10_000));
+
+        let budget = ScanByteBudget {
+            limit: Some(12_000),
+            spent: AtomicU64::new(0),
+        };
+        assert!(budget.try_charge(6_000));
+        assert!(budget.try_charge(6_000));
+        assert!(!budget.try_charge(1));
     }
 }

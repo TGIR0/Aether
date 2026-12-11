@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use octets::OctetsMut;
+use parking_lot::Mutex;
 use quiche::h3;
 use quiche::h3::NameValue;
 use rand::{Rng, RngExt};
@@ -90,9 +91,80 @@ fn spawn_direct_reader(
     })
 }
 
+/// Fleet-safe exponential backoff + randomized jitter circuit breaker protecting ephemeral
+/// Psiphon bootstrap infrastructure from synchronized reconnect storms across many clients.
+#[derive(Default)]
+struct OobBootstrapBreaker {
+    consecutive_failures: u32,
+    backoff_until: Option<Instant>,
+}
+
+impl OobBootstrapBreaker {
+    fn pending_wait(&self, now: Instant) -> Option<Duration> {
+        self.backoff_until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = (self.consecutive_failures - 1).min(5);
+        let base_secs = (1u64 << shift).min(30);
+        let jitter_ms = rand::rng().random_range(250..=750u64);
+        let delay = Duration::from_secs(base_secs)
+            .saturating_add(Duration::from_millis(jitter_ms))
+            .min(Duration::from_secs(30));
+        self.backoff_until = Some(now + delay);
+        delay
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+}
+
+fn oob_bootstrap_breaker() -> &'static Mutex<OobBootstrapBreaker> {
+    static BREAKER: OnceLock<Mutex<OobBootstrapBreaker>> = OnceLock::new();
+    BREAKER.get_or_init(|| Mutex::new(OobBootstrapBreaker::default()))
+}
+
+/// Maps a Cloudflare edge IATA PoP code to the Psiphon region that shares the same PoP so
+/// QUIC passive migration succeeds at zero hairpin latency.
+pub fn region_for_colo(colo: &str) -> &'static str {
+    match colo.trim().to_ascii_uppercase().as_str() {
+        "FRA" | "MUC" | "DUS" | "HAM" | "BER" | "STR" | "TXL" => "DE",
+        "AMS" => "NL",
+        "CDG" | "MRS" | "LYS" => "FR",
+        "LHR" | "MAN" | "EDI" => "GB",
+        "SIN" => "SG",
+        "VIE" => "AT",
+        "ZRH" | "GVA" => "CH",
+        "WAW" => "PL",
+        "SOF" => "BG",
+        "OTP" => "RO",
+        "BUD" => "HU",
+        "PRG" => "CZ",
+        "ARN" => "SE",
+        "HEL" => "FI",
+        "CPH" => "DK",
+        "OSL" => "NO",
+        "MAD" | "BCN" => "ES",
+        "MXP" | "FCO" => "IT",
+        "NRT" | "KIX" => "JP",
+        "YYZ" | "YVR" | "YUL" => "CA",
+        "IAD" | "EWR" | "ORD" | "LAX" | "SJC" | "DFW" | "MIA" | "SEA" | "ATL" => "US",
+        // Default to DE (Frankfurt FRA), Cloudflare's highest-density Eurasian anycast hub.
+        _ => "DE",
+    }
+}
+
 pub fn oob_region() -> Option<String> {
     let raw = crate::settings::var("AETHER_OOB_REGION").ok()?;
     let trimmed = raw.trim().to_ascii_uppercase();
+    if trimmed == "AUTO" {
+        return Some(trimmed);
+    }
     if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
         Some(trimmed)
     } else {
@@ -212,6 +284,96 @@ pub(crate) fn parse_ipv4_udp(pkt: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16
     ))
 }
 
+pub(crate) fn build_ipv6_udp(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let total_len = 40 + udp_len as usize;
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x60; // IPv6 version=6
+    pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[6] = 17; // Next Header = UDP
+    pkt[7] = 64; // Hop Limit
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[48..].copy_from_slice(payload);
+
+    // RFC 8200 §8.1: UDP checksum over IPv6 pseudo-header is mandatory (0x0000 -> 0xffff).
+    let mut pseudo = Vec::with_capacity(40 + udp_len as usize);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
+    pseudo.extend_from_slice(&(udp_len as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    pseudo.extend_from_slice(&pkt[40..]);
+    let mut ucsum = ip_checksum(&pseudo);
+    if ucsum == 0 {
+        ucsum = 0xffff;
+    }
+    pkt[46..48].copy_from_slice(&ucsum.to_be_bytes());
+    pkt
+}
+
+pub(crate) fn parse_ipv6_udp(pkt: &[u8]) -> Option<(Ipv6Addr, u16, Ipv6Addr, u16, &[u8])> {
+    if pkt.len() < 48 || (pkt[0] >> 4) != 6 || pkt[6] != 17 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    if payload_len < 8 || pkt.len() < 40 + payload_len {
+        return None;
+    }
+    let mut src_bytes = [0u8; 16];
+    let mut dst_bytes = [0u8; 16];
+    src_bytes.copy_from_slice(&pkt[8..24]);
+    dst_bytes.copy_from_slice(&pkt[24..40]);
+    let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
+    let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+    let udp_len = u16::from_be_bytes([pkt[44], pkt[45]]) as usize;
+    if udp_len < 8 || udp_len > payload_len || pkt.len() < 40 + udp_len {
+        return None;
+    }
+    Some((
+        Ipv6Addr::from(src_bytes),
+        src_port,
+        Ipv6Addr::from(dst_bytes),
+        dst_port,
+        &pkt[48..40 + udp_len],
+    ))
+}
+
+fn build_ip_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    match (src, dst) {
+        (SocketAddr::V4(s), SocketAddr::V4(d)) => {
+            build_ipv4_udp(*s.ip(), s.port(), *d.ip(), d.port(), payload)
+        }
+        (SocketAddr::V6(s), SocketAddr::V6(d)) => {
+            build_ipv6_udp(*s.ip(), s.port(), *d.ip(), d.port(), payload)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_ip_udp(pkt: &[u8]) -> Option<(IpAddr, u16, IpAddr, u16, &[u8])> {
+    match pkt.first().map(|b| b >> 4) {
+        Some(4) => {
+            let (s, sp, d, dp, p) = parse_ipv4_udp(pkt)?;
+            Some((IpAddr::V4(s), sp, IpAddr::V4(d), dp, p))
+        }
+        Some(6) => {
+            let (s, sp, d, dp, p) = parse_ipv6_udp(pkt)?;
+            Some((IpAddr::V6(s), sp, IpAddr::V6(d), dp, p))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn build_padded_dns_probe(local_v4: Ipv4Addr, target_ip_len: usize) -> Vec<u8> {
     let mut dns = Vec::with_capacity(target_ip_len);
     let tx_id: u16 = rand::rng().random();
@@ -294,9 +456,23 @@ async fn open_ephemeral_region_proxy(
     cfg: &TunnelConfig,
     region: &str,
 ) -> Result<(crate::upstream::Upstream, OobEphemeralHelper)> {
+    let pending_wait = oob_bootstrap_breaker().lock().pending_wait(Instant::now());
+    if let Some(wait) = pending_wait {
+        log::info!(
+            "[*] [oob-region={region}] fleet-safe backoff: waiting {:.1}s before bootstrap retry",
+            wait.as_secs_f32()
+        );
+        tokio::time::sleep(wait).await;
+    }
+
     let mut tasks = crate::relay::TaskGuard::new();
     let mut outer_ctrl: Option<mpsc::Sender<Control>> = None;
+    let mut resolved_region = region.to_string();
     let psi_upstream = if let Some(existing) = crate::upstream::configured() {
+        if resolved_region == "AUTO" {
+            resolved_region = "DE".to_string();
+            log::info!("[*] [oob-region=auto] upstream configured; defaulting shared-PoP region to DE");
+        }
         Some(existing.url())
     } else {
         // Open a brief outer MASQUE H3 tunnel so Psiphon can reach its foreign region past ISP DPI.
@@ -354,16 +530,43 @@ async fn open_ephemeral_region_proxy(
         tokio::time::timeout(Duration::from_secs(12), outer_ready_rx)
             .await
             .map_err(|_| {
+                oob_bootstrap_breaker().lock().record_failure(Instant::now());
                 AetherError::Masque(format!(
                     "oob-region={region} outer carrier to {} timed out",
                     cfg.peer
                 ))
             })?
             .map_err(|_| {
+                oob_bootstrap_breaker().lock().record_failure(Instant::now());
                 AetherError::Masque(format!(
                     "oob-region={region} outer carrier exited before ready"
                 ))
             })?;
+        if resolved_region == "AUTO" {
+            let detected = tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::exitloc::trace_through(&stack),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|(body, rtt)| crate::exitloc::parse_exit(&body, rtt).colo);
+            resolved_region = match detected {
+                Some(colo) => {
+                    let cc = region_for_colo(&colo);
+                    log::info!(
+                        "[+] [oob-region=auto] detected direct PoP {colo} -> selecting shared-PoP region {cc}"
+                    );
+                    cc.to_string()
+                }
+                None => {
+                    log::info!(
+                        "[*] [oob-region=auto] PoP probe inconclusive; selecting default region DE"
+                    );
+                    "DE".to_string()
+                }
+            };
+        }
         let listener = crate::socks::bind_listener(
             "oob-region outer socks5",
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -381,12 +584,25 @@ async fn open_ephemeral_region_proxy(
     let base_cfg = crate::schema::resolve_base_config_path("aether.toml");
     let state_dir = crate::psiphon::state_dir(&base_cfg);
     log::info!(
-        "[*] [oob-region={region}] starting ephemeral {region} bootstrap proxy (will close immediately after QUIC migration)"
+        "[*] [oob-region={resolved_region}] starting ephemeral {resolved_region} bootstrap proxy (will close immediately after QUIC migration)"
     );
-    let running = crate::psiphon::start_for_region(&state_dir, psi_upstream, region).await?;
+    let running = match crate::psiphon::start_for_region(&state_dir, psi_upstream, &resolved_region)
+        .await
+    {
+        Ok(r) => {
+            oob_bootstrap_breaker().lock().record_success();
+            r
+        }
+        Err(e) => {
+            oob_bootstrap_breaker().lock().record_failure(Instant::now());
+            return Err(e);
+        }
+    };
     let psi_addr = crate::socks::dialable(running.socks);
     let upstream = crate::upstream::Upstream::parse(&format!("socks5://{psi_addr}"))?;
-    log::info!("[+] [oob-region={region}] ephemeral {region} bootstrap proxy ready on {psi_addr}");
+    log::info!(
+        "[+] [oob-region={resolved_region}] ephemeral {resolved_region} bootstrap proxy ready on {psi_addr}"
+    );
     Ok((
         upstream,
         OobEphemeralHelper {
@@ -420,7 +636,11 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
             candidates.push(same_ip);
         }
     }
-    let alt_fallback: SocketAddr = "162.159.199.2:8095".parse().expect("static edge");
+    let alt_fallback: SocketAddr = if cfg.peer.is_ipv6() {
+        "[2606:4700:103::2]:8095".parse().expect("static edge v6")
+    } else {
+        "162.159.199.2:8095".parse().expect("static edge")
+    };
     if !candidates.contains(&alt_fallback) {
         candidates.push(alt_fallback);
     }
@@ -659,12 +879,6 @@ pub async fn run(
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
     ready_tx: Option<oneshot::Sender<()>>,
 ) -> Result<()> {
-    // shortcut: IPv4-only OOB bootstrap; add IPv6 packet framing when IPv6 OOB is needed.
-    if cfg.peer.is_ipv6() {
-        return Err(AetherError::Masque(
-            "oob-h2 bootstrap requires an ipv4 quic peer".into(),
-        ));
-    }
     if crate::upstream::configured().is_some_and(|u| u.kind == crate::upstream::Kind::Http) {
         return Err(AetherError::from(
             crate::upstream::UpstreamError::UdpNeedsSocks5,
@@ -688,18 +902,17 @@ async fn run_with_bootstrap(
     migrate_timeout: Duration,
 ) -> Result<()> {
     let peer = cfg.peer;
-    let peer_v4 = match peer.ip() {
-        IpAddr::V4(v4) => v4,
-        IpAddr::V6(_) => {
-            return Err(AetherError::Masque(
-                "oob-h2 bootstrap requires an ipv4 quic peer".into(),
-            ));
-        }
-    };
+    let peer_ip = peer.ip();
     let peer_port = peer.port();
     let quiet = cfg.quiet;
     let inner_port: u16 = 40_000 + (rand::rng().random::<u16>() % 20_000);
-    let logical_local = SocketAddr::V4(SocketAddrV4::new(cfg.local_ipv4, inner_port));
+    let logical_local = match peer_ip {
+        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(cfg.local_ipv4, inner_port)),
+        IpAddr::V6(_) => {
+            let local_v6: Ipv6Addr = "2606:4700:110::2".parse().expect("static local v6");
+            SocketAddr::V6(SocketAddrV6::new(local_v6, inner_port, 0, 0))
+        }
+    };
 
     let mut config = tls::build_config(&TlsParams {
         cert_pem: &cfg.cert_pem,
@@ -741,13 +954,7 @@ async fn run_with_bootstrap(
     let hs_deadline = Instant::now() + OOB_HANDSHAKE_TIMEOUT;
     while Instant::now() < hs_deadline && !connect_200 {
         while let Ok((w, _)) = conn.send(&mut tx_out_buf) {
-            let ip_pkt = build_ipv4_udp(
-                cfg.local_ipv4,
-                inner_port,
-                peer_v4,
-                peer_port,
-                &tx_out_buf[..w],
-            );
+            let ip_pkt = build_ip_udp(logical_local, peer, &tx_out_buf[..w]);
             if h2.outbound_tx.send(ip_pkt).await.is_err() {
                 h2.close_gracefully().await;
                 return Err(AetherError::Masque(
@@ -762,8 +969,8 @@ async fn run_with_bootstrap(
             .min(Duration::from_millis(50));
         match tokio::time::timeout(wait, h2.inbound_rx.recv()).await {
             Ok(Some(ip_pkt)) => {
-                if let Some((src, sp, _, dp, payload)) = parse_ipv4_udp(&ip_pkt) {
-                    if src == peer_v4 && sp == peer_port && dp == inner_port {
+                if let Some((src, sp, _, dp, payload)) = parse_ip_udp(&ip_pkt) {
+                    if src == peer_ip && sp == peer_port && dp == inner_port {
                         let mut p = payload.to_vec();
                         let _ = conn.recv(
                             &mut p,
@@ -878,13 +1085,7 @@ async fn run_with_bootstrap(
         let mut settled = false;
         while Instant::now() < settle_deadline && !settled {
             while let Ok((w, _)) = conn.send(&mut tx_out_buf) {
-                let ip_pkt = build_ipv4_udp(
-                    cfg.local_ipv4,
-                    inner_port,
-                    peer_v4,
-                    peer_port,
-                    &tx_out_buf[..w],
-                );
+                let ip_pkt = build_ip_udp(logical_local, peer, &tx_out_buf[..w]);
                 if h2.outbound_tx.send(ip_pkt).await.is_err() {
                     break;
                 }
@@ -895,8 +1096,8 @@ async fn run_with_bootstrap(
                 .min(Duration::from_millis(50));
             match tokio::time::timeout(wait, h2.inbound_rx.recv()).await {
                 Ok(Some(ip_pkt)) => {
-                    if let Some((src, sp, _, dp, payload)) = parse_ipv4_udp(&ip_pkt) {
-                        if src == peer_v4 && sp == peer_port && dp == inner_port {
+                    if let Some((src, sp, _, dp, payload)) = parse_ip_udp(&ip_pkt) {
+                        if src == peer_ip && sp == peer_port && dp == inner_port {
                             let mut p = payload.to_vec();
                             let _ = conn.recv(
                                 &mut p,
@@ -994,8 +1195,8 @@ async fn run_with_bootstrap(
             h2_pkt = h2.inbound_rx.recv(), if h2_open => {
                 match h2_pkt {
                     Some(ip_pkt) => {
-                        if let Some((src, sp, _, dp, payload)) = parse_ipv4_udp(&ip_pkt) {
-                            if src == peer_v4 && sp == peer_port && dp == inner_port {
+                        if let Some((src, sp, _, dp, payload)) = parse_ip_udp(&ip_pkt) {
+                            if src == peer_ip && sp == peer_port && dp == inner_port {
                                 let mut p = payload.to_vec();
                                 let _ = conn.recv(&mut p, quiche::RecvInfo { from: peer, to: logical_local });
                             }
@@ -1789,20 +1990,20 @@ mod tests {
             version_bait: true,
         };
 
+        crate::settings::set("AETHER_UPSTREAM", "http://127.0.0.1:8080");
         let (_, internals) = quic::channels();
         let t0 = Instant::now();
-        let v6_err = run(
+        let v6_http_err = run(
             base_cfg("[2606:4700:103::1]:4443".parse().unwrap()),
             internals,
             None,
             None,
         )
         .await
-        .expect_err("ipv6 rejected");
-        assert!(v6_err.to_string().contains("ipv4"), "{v6_err}");
+        .expect_err("http upstream rejected for ipv6");
+        assert!(v6_http_err.to_string().contains("socks5"), "{v6_http_err}");
         assert!(t0.elapsed() < Duration::from_millis(500));
 
-        crate::settings::set("AETHER_UPSTREAM", "http://127.0.0.1:8080");
         let (_, internals2) = quic::channels();
         let t1 = Instant::now();
         let http_err = run(
@@ -1905,5 +2106,40 @@ mod tests {
         assert_eq!(oob_proxy().as_deref(), Some("socks5://127.0.0.1:18195"));
         assert!(enabled());
         assert!(!enabled_for_ping());
+    }
+
+    #[test]
+    fn oob_region_auto_and_colo_mapper_and_ipv6_framing_and_breaker() {
+        let _ctx = crate::settings::fresh();
+        assert_eq!(
+            crate::cli::parse_args(vec!["--oob-region".into(), "auto".into()]).unwrap(),
+            crate::cli::Parsed::Run
+        );
+        assert_eq!(oob_region().as_deref(), Some("AUTO"));
+        assert_eq!(region_for_colo("fra"), "DE");
+        assert_eq!(region_for_colo("AMS"), "NL");
+        assert_eq!(region_for_colo("CDG"), "FR");
+        assert_eq!(region_for_colo("LHR"), "GB");
+        assert_eq!(region_for_colo("SIN"), "SG");
+        assert_eq!(region_for_colo("UNKNOWN"), "DE");
+
+        let s6: Ipv6Addr = "2606:4700:110::2".parse().unwrap();
+        let d6: Ipv6Addr = "2606:4700:103::1".parse().unwrap();
+        let pkt = build_ipv6_udp(s6, 44444, d6, 8095, b"quic-v6-hello");
+        let (ps, psp, pd, pdp, payload) = parse_ipv6_udp(&pkt).expect("valid ipv6 udp");
+        assert_eq!((ps, psp, pd, pdp), (s6, 44444, d6, 8095));
+        assert_eq!(payload, b"quic-v6-hello");
+        assert_ne!(u16::from_be_bytes([pkt[46], pkt[47]]), 0);
+
+        let now = Instant::now();
+        let mut breaker = OobBootstrapBreaker::default();
+        assert!(breaker.pending_wait(now).is_none());
+        let d1 = breaker.record_failure(now);
+        let d2 = breaker.record_failure(now);
+        assert!(d1 >= Duration::from_millis(1250));
+        assert!(d2 >= Duration::from_millis(2250));
+        assert!(breaker.pending_wait(now).is_some());
+        breaker.record_success();
+        assert!(breaker.pending_wait(now).is_none());
     }
 }

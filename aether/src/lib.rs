@@ -3,7 +3,7 @@ pub mod aethernoize;
 pub mod api;
 pub mod auto_transport;
 pub mod bridges;
-mod carrier;
+pub mod carrier;
 pub mod cli;
 pub mod config;
 pub mod consts;
