@@ -34,7 +34,6 @@ dependencies = [
 name = "aether"
 version = "2.4.0"
 dependencies = [
- "anyhow",
  "arti-client",
  "base64 0.22.1",
  "blake2",
@@ -213,12 +212,6 @@ name = "antidote"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "307f1158c6f649671b2c5b2939b7513de520500dfe92913a49d5d313e44a6ee7"
-
-[[package]]
-name = "anyhow"
-version = "1.0.104"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "arrayvec"
