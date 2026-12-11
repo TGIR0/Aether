@@ -29,7 +29,8 @@ WORKDIR /usr/src/app/aether
 RUN bash ../pt-build.sh linux "$(dpkg --print-architecture)" /usr/src/app/aether/pt
 RUN bash ../psiphon-build.sh linux "$(dpkg --print-architecture)" /usr/src/app/aether/pt
 
-RUN cargo build --release --locked --features tor --bin aether
+RUN cargo build --release --locked --features tor --bin aether && \
+    mkdir -p /data && chown 65532:65532 /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 
@@ -37,6 +38,7 @@ WORKDIR /app
 
 COPY --from=builder /usr/src/app/aether/target/release/aether /usr/local/bin/aether
 COPY --from=builder /usr/src/app/aether/pt /usr/local/bin/pt
+COPY --from=builder --chown=65532:65532 /data /data
 
 ENV AETHER_SOCKS=0.0.0.0:1819
 ENV AETHER_CONFIG_DIR=/data
