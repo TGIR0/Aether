@@ -1,0 +1,132 @@
+name: field-verify
+on:
+  push:
+    branches: [verify/pr-matrix-ci]
+    paths: ['.github/workflows/field-verify.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows-wintun-full:
+    name: Windows Admin Wintun Full-Route + Crash Recovery (--cleanup)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/dpi-latency-stability
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+
+      - uses: lukka/get-cmake@a1a8216777d3cbbf5602c73b9ddd3e98257ecdc4
+
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install nasm --no-progress -y
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+              "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8NoBOM -Append
+            }
+          }
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: aether
+
+      - name: Build debug binary (fast)
+        working-directory: aether
+        run: cargo build --bin aether
+
+      - name: Test REAL Windows Wintun full-route + hard crash + --cleanup
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "aether\target\debug\aether.exe").Path
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "$env:TEMP\wintun.zip"
+          Expand-Archive -Path "$env:TEMP\wintun.zip" -DestinationPath "$env:TEMP\wintun" -Force
+          $wintunDll = (Resolve-Path "$env:TEMP\wintun\wintun\bin\amd64\wintun.dll").Path
+
+          $cfgDir = "$env:TEMP\aether-tun-full"
+          New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
+          $env:AETHER_CONFIG_DIR = $cfgDir
+          $journalPath = Join-Path $cfgDir "aether-tun-journal.json"
+          $emptyIn = "$env:TEMP\empty.in"
+          Set-Content -Path $emptyIn -Value ""
+
+          $pB = Start-Process -FilePath $exe -ArgumentList "--masque","--scan","turbo","--bind","127.0.0.1:19821","--tun","--tun-name","aethertest1","--tun-ipv4","172.16.98.2/30","--wintun-dll",$wintunDll -PassThru -RedirectStandardInput $emptyIn -RedirectStandardError "$env:TEMP\tunB.err" -RedirectStandardOutput "$env:TEMP\tunB.out"
+          $journalSeen = $false
+          $splitSeen = $false
+          try {
+            for ($i = 0; $i -lt 45; $i++) {
+              Start-Sleep -Seconds 1
+              if (Test-Path $journalPath) {
+                $journalSeen = $true
+                $splitSeen = [bool](Get-NetRoute -DestinationPrefix "0.0.0.0/1" -ErrorAction SilentlyContinue)
+                Write-Host "Journal created! splitRouteActive=$splitSeen"
+                Get-Content $journalPath
+                break
+              }
+              if ($pB.HasExited) { break }
+            }
+            if (-not $pB.HasExited) { Stop-Process -Id $pB.Id -Force }
+            Start-Sleep -Seconds 1
+            Write-Host "Simulated hard crash (Stop-Process -Force). Running --cleanup..."
+            & $exe --cleanup
+            $cleanCode = $LASTEXITCODE
+            Write-Host "--cleanup exit=$cleanCode"
+            $journalAfter = Test-Path $journalPath
+            $leakedSplit = Get-NetRoute -DestinationPrefix "0.0.0.0/1" -ErrorAction SilentlyContinue
+            Write-Host "journalSeen=$journalSeen splitSeen=$splitSeen journalAfter=$journalAfter leakedSplit=$([bool]$leakedSplit)"
+            Get-Content "$env:TEMP\tunB.err" -Tail 35 -ErrorAction SilentlyContinue
+            if (-not $journalSeen) { throw "aether-tun-journal.json was never written" }
+            if (-not $splitSeen) { throw "0.0.0.0/1 split route was not installed" }
+            if ($cleanCode -ne 0) { throw "--cleanup failed with $cleanCode" }
+            if ($journalAfter) { throw "journal still present after --cleanup" }
+            if ($leakedSplit) { throw "0.0.0.0/1 route still leaked after --cleanup" }
+            Write-Host "WINDOWS_WINTUN_FULL_AND_CLEANUP_OK"
+          } finally {
+            if (-not $pB.HasExited) { Stop-Process -Id $pB.Id -Force }
+            & $exe --cleanup 2>&1 | Out-Null
+          }
+
+  linux-cgroup-64m:
+    name: Linux Real cgroup v2 64MiB UltraLow Detection
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/dpi-latency-stability
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+
+      - uses: lukka/get-cmake@a1a8216777d3cbbf5602c73b9ddd3e98257ecdc4
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: aether
+
+      - name: Build debug binary (fast)
+        working-directory: aether
+        run: cargo build --bin aether
+
+      - name: Verify real cgroup v2 64MiB -> Tier::UltraLow inside ubuntu:24.04 container
+        run: |
+          BIN="$PWD/aether/target/debug/aether"
+          OUT=$(docker run --rm --memory=64m --memory-swap=64m -v "$BIN:/usr/local/bin/aether:ro" ubuntu:24.04 /usr/local/bin/aether doctor --json)
+          echo "$OUT"
+          echo "$OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); s=d["system"]; assert s["tier"]=="UltraLow", f"expected UltraLow, got {s}"; assert s["mem_mb"]<=64, f"expected <=64MB, got {s}"; print("CGROUP_ULTRALOW_64MB_OK:", s)'
