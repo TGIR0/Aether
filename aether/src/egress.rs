@@ -926,6 +926,58 @@ pub fn udp_bind(address: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+/// Extracts a /96 NAT64 prefix (RFC 7050 / RFC 6052) from `ipv4only.arpa` AAAA answers.
+/// `ipv4only.arpa` always resolves to `192.0.0.170` and `192.0.0.171`; on a NAT64/DNS64 network
+/// the resolver synthesizes AAAA records embedding those exact 4 bytes in the lowest 32 bits.
+pub fn parse_nat64_prefix_from_ipv4only_aaaa(addrs: &[std::net::Ipv6Addr]) -> Option<[u8; 12]> {
+    const IPV4ONLY_A: [u8; 4] = [192, 0, 0, 170];
+    const IPV4ONLY_B: [u8; 4] = [192, 0, 0, 171];
+
+    for addr in addrs {
+        let octets = addr.octets();
+        let low = &octets[12..16];
+        if low == IPV4ONLY_A || low == IPV4ONLY_B {
+            let mut prefix = [0u8; 12];
+            prefix.copy_from_slice(&octets[..12]);
+            // Reject IPv4-mapped (::ffff:0:0/96) and loopback/unspecified prefixes.
+            if prefix == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] || prefix == [0u8; 12] {
+                continue;
+            }
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+/// Synthesizes an RFC 6052 /96 NAT64 IPv6 address from `prefix` and an IPv4 target.
+pub fn nat64_synthesize(prefix: [u8; 12], v4: std::net::Ipv4Addr) -> std::net::Ipv6Addr {
+    let mut octets = [0u8; 16];
+    octets[..12].copy_from_slice(&prefix);
+    octets[12..16].copy_from_slice(&v4.octets());
+    std::net::Ipv6Addr::from(octets)
+}
+
+/// Formats a /96 NAT64 prefix as a CIDR string (e.g. `64:ff9b::/96`).
+pub fn format_nat64_prefix(prefix: [u8; 12]) -> String {
+    let base = nat64_synthesize(prefix, std::net::Ipv4Addr::UNSPECIFIED);
+    format!("{base}/96")
+}
+
+/// Probes the local OS resolver for `ipv4only.arpa` (RFC 7050) to detect a NAT64/DNS64 /96 prefix.
+pub async fn detect_nat64_prefix(timeout: Duration) -> Option<[u8; 12]> {
+    let found = tokio::time::timeout(timeout, tokio::net::lookup_host(("ipv4only.arpa", 0)))
+        .await
+        .ok()?
+        .ok()?;
+    let v6: Vec<std::net::Ipv6Addr> = found
+        .filter_map(|sa| match sa.ip() {
+            std::net::IpAddr::V6(ip) => Some(ip),
+            std::net::IpAddr::V4(_) => None,
+        })
+        .collect();
+    parse_nat64_prefix_from_ipv4only_aaaa(&v6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,5 +1233,28 @@ mod tests {
         let dual = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
         dual.set_only_v6(false).unwrap();
         bind_socket_to_interface(&SockRef::from(&dual), &target).expect("bind dual-stack socket");
+    }
+
+    #[test]
+    fn nat64_rfc7050_prefix_extraction_and_synthesis() {
+        let well_known: std::net::Ipv6Addr = "64:ff9b::192.0.0.170".parse().unwrap();
+        let prefix = parse_nat64_prefix_from_ipv4only_aaaa(&[well_known]).expect("64:ff9b::/96");
+        assert_eq!(format_nat64_prefix(prefix), "64:ff9b::/96");
+        assert_eq!(
+            nat64_synthesize(prefix, std::net::Ipv4Addr::new(162, 159, 198, 1)),
+            "64:ff9b::a29f:c601".parse::<std::net::Ipv6Addr>().unwrap()
+        );
+
+        let isp_nsp: std::net::Ipv6Addr = "2001:db8:64:ff9b::192.0.0.171".parse().unwrap();
+        let nsp = parse_nat64_prefix_from_ipv4only_aaaa(&[isp_nsp]).expect("ISP NSP /96");
+        assert_eq!(format_nat64_prefix(nsp), "2001:db8:64:ff9b::/96");
+
+        // Must ignore IPv4-mapped ::ffff:192.0.0.170 and unrelated IPv6 addresses.
+        let mapped: std::net::Ipv6Addr = "::ffff:192.0.0.170".parse().unwrap();
+        let unrelated: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        assert_eq!(
+            parse_nat64_prefix_from_ipv4only_aaaa(&[mapped, unrelated]),
+            None
+        );
     }
 }

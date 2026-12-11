@@ -1060,6 +1060,8 @@ fn zstd_into(input: &[u8], out: &mut [u8]) -> bool {
     decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).is_ok() && fill_exactly(decoder, out)
 }
 
+const MAX_DECOMPRESSED_CERT_BYTES: usize = 256 * 1024;
+
 /// Gives BoringSSL, in `out`, the certificate `decompress` makes of the `input_len` bytes at
 /// `input`, exactly `len` bytes long; 0 when it cannot, which fails the handshake.
 ///
@@ -1073,6 +1075,9 @@ unsafe fn decompressed(
     input_len: usize,
     decompress: fn(&[u8], &mut [u8]) -> bool,
 ) -> c_int {
+    if len > MAX_DECOMPRESSED_CERT_BYTES {
+        return 0;
+    }
     let mut data: *mut u8 = ptr::null_mut();
     // SAFETY: BoringSSL allocates a `CRYPTO_BUFFER` and initializes `data` on success; checked for null below.
     let buffer = unsafe { CRYPTO_BUFFER_alloc(&mut data, len) };
@@ -1447,6 +1452,41 @@ pub async fn with_force_verify<F: std::future::Future>(force: bool, fut: F) -> F
         TASK_FORCE_VERIFY.scope(true, fut).await
     } else {
         fut.await
+    }
+}
+
+/// Returns whether HTTPS calls to the WARP API verify server certificates against OS roots.
+/// Defaults to `true` (MitM protection on device registration/key enrollment) unless disabled
+/// via `--insecure`, `AETHER_TLS_VERIFY_API=0`, or `AETHER_TLS_VERIFY=0`.
+pub fn api_verify_enabled() -> bool {
+    if crate::settings::flag("AETHER_INSECURE") {
+        return false;
+    }
+    if let Ok(raw) = crate::settings::var("AETHER_TLS_VERIFY_API") {
+        if !raw.trim().is_empty() {
+            return crate::settings::is_truthy(&raw);
+        }
+    }
+    if let Ok(raw) = crate::settings::var("AETHER_TLS_VERIFY") {
+        if !raw.trim().is_empty() {
+            return crate::settings::is_truthy(&raw);
+        }
+    }
+    true
+}
+
+/// Appends an actionable hint when TLS verification failures look like system clock skew.
+pub fn clock_skew_hint(err_msg: &str) -> &'static str {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("not_yet_valid")
+        || lower.contains("not yet valid")
+        || lower.contains("has_expired")
+        || lower.contains("has expired")
+        || lower.contains("certificate_verify_failed")
+    {
+        " (check system clock / UTC time if this persists)"
+    } else {
+        ""
     }
 }
 
@@ -4159,5 +4199,26 @@ mod cc_config_tests {
         assert!(low.3 < med.3 && med.3 < high.3);
         assert!(low.3 <= 512);
         assert_eq!(high, (15_728_640, 6_291_456, 6_291_456, 4_096));
+    }
+
+    #[tokio::test]
+    async fn api_tls_verify_defaults_on_and_clock_skew_hint_detects_cert_time_errors() {
+        let _options = hold_options().await;
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+        crate::settings::remove("AETHER_TLS_VERIFY");
+        crate::settings::remove("AETHER_INSECURE");
+        assert!(api_verify_enabled());
+
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
+        assert!(!api_verify_enabled());
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+
+        crate::settings::set("AETHER_INSECURE", "1");
+        assert!(!api_verify_enabled());
+        crate::settings::remove("AETHER_INSECURE");
+
+        assert!(clock_skew_hint("CERTIFICATE_VERIFY_FAILED: certificate is not yet valid").contains("clock"));
+        assert!(clock_skew_hint("certificate has expired").contains("clock"));
+        assert_eq!(clock_skew_hint("connection reset by peer"), "");
     }
 }

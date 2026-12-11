@@ -29,6 +29,10 @@ pub enum QuicError {
 
 pub const MAX_DATAGRAM_SIZE: usize = 1452;
 pub const MIN_DATAGRAM_SIZE: usize = 1200;
+/// Cloudflare WARP 2026.9.x degraded uplink path MTU floor (1147..1199B): allows inner tunnel
+/// packets to shrink below 1200B on severely constrained uplinks while keeping asymmetric full
+/// downlink recv MTU and RFC 9000 1200B QUIC Initial sizing.
+pub const MIN_DEGRADED_DATAGRAM_SIZE: usize = 1147;
 
 const MAX_NET_BATCH: usize = 256;
 const MAX_OUTBOUND_BATCH: usize = 256;
@@ -171,6 +175,70 @@ fn net_queue() -> usize {
     }
 }
 
+fn enable_ipv6_dontfrag(sock: &socket2::Socket) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let val: libc::c_int = libc::IP_PMTUDISC_DO;
+        // SAFETY: `sock` is a live IPv6 UDP socket and `val` is a valid `c_int` option value.
+        let _ = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                (&val as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let val: libc::c_int = 1;
+        // SAFETY: `sock` is a live IPv6 UDP socket and `val` is a valid `c_int` option value.
+        let _ = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_DONTFRAG,
+                (&val as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_DONTFRAG: i32 = 14;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        }
+        let val: u32 = 1;
+        // SAFETY: `sock` is a live IPv6 Winsock UDP handle and `val` is a valid 4-byte DWORD option.
+        let _ = unsafe {
+            setsockopt(
+                sock.as_raw_socket() as usize,
+                IPPROTO_IPV6,
+                IPV6_DONTFRAG,
+                (&val as *const u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        };
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        windows
+    )))]
+    {
+        let _ = sock;
+    }
+}
+
 pub(crate) async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     use socket2::{Domain, Socket, Type};
     let domain = if bind_addr.is_ipv4() {
@@ -180,6 +248,9 @@ pub(crate) async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     };
     let sock = Socket::new(domain, Type::DGRAM, None).map_err(AetherError::Io)?;
     sock.set_nonblocking(true).map_err(AetherError::Io)?;
+    if bind_addr.is_ipv6() {
+        enable_ipv6_dontfrag(&sock);
+    }
 
     let buf_size = crate::sysprofile::udp_socket_buf_bytes();
     let _ = sock.set_recv_buffer_size(buf_size);
@@ -226,7 +297,11 @@ pub struct TunnelConfig {
 impl TunnelConfig {
     pub fn datagram_budget(&self) -> usize {
         self.max_datagram
-            .clamp(MIN_DATAGRAM_SIZE, MAX_DATAGRAM_SIZE)
+            .clamp(MIN_DEGRADED_DATAGRAM_SIZE, MAX_DATAGRAM_SIZE)
+    }
+
+    pub fn quic_send_mtu(&self) -> usize {
+        self.datagram_budget().max(MIN_DATAGRAM_SIZE)
     }
 }
 
@@ -1534,6 +1609,7 @@ impl Drop for ReaderSlot {
 struct DrainingSocket {
     gen: u64,
     local: SocketAddr,
+    quiche_local: SocketAddr,
     sock: Arc<UdpSocket>,
     reader: ReaderSlot,
     confirmed: bool,
@@ -1831,10 +1907,32 @@ fn push_dgram_or_ptb(
     conn: &mut quiche::Connection,
     sid: u64,
     hdr_len: usize,
+    degraded_cap: Option<usize>,
     ip_packet: Vec<u8>,
     pending_inbound: &mut VecDeque<Vec<u8>>,
     last_ptb_at: &mut Option<Instant>,
 ) -> std::result::Result<(), Vec<u8>> {
+    if let Some(cap) = degraded_cap {
+        let max_inner = cap.saturating_sub(hdr_len);
+        if ip_packet.len() > max_inner {
+            let now = Instant::now();
+            let allow_ptb = last_ptb_at.is_none_or(|t| now.duration_since(t) >= PTB_RATE_LIMIT);
+            if allow_ptb && pending_inbound.len() < MAX_PENDING_INBOUND {
+                let max_ip = max_inner
+                    .min(ip_packet.len().saturating_sub(1))
+                    .clamp(68, 1500) as u16;
+                if let Some(ptb) = masque::synthesize_icmp_ptb(&ip_packet, max_ip) {
+                    pending_inbound.push_back(ptb);
+                    *last_ptb_at = Some(now);
+                    log::debug!(
+                        "[quic] oversized {}B IP packet exceeded degraded uplink cap ({cap}B); emitted ICMP PTB (mtu={max_ip})",
+                        ip_packet.len()
+                    );
+                }
+            }
+            return Ok(());
+        }
+    }
     let Ok(encoded) = masque::encode_ip_datagram(sid, &ip_packet) else {
         return Ok(());
     };
@@ -1872,6 +1970,7 @@ fn push_dgram_or_ptb(
 fn drain_pending_outbound(
     conn: &mut quiche::Connection,
     req_stream: Option<u64>,
+    degraded_cap: Option<usize>,
     outbound: &mut OutboundFairQueue,
     pending_inbound: &mut VecDeque<Vec<u8>>,
     last_ptb_at: &mut Option<Instant>,
@@ -1884,9 +1983,15 @@ fn drain_pending_outbound(
 
     // Always flush small interactive/control packets (ACK, SYN, DNS, ping) ahead of bulk upload.
     while let Some(ip_packet) = outbound.pop_hi() {
-        if let Err(returned) =
-            push_dgram_or_ptb(conn, sid, hdr_len, ip_packet, pending_inbound, last_ptb_at)
-        {
+        if let Err(returned) = push_dgram_or_ptb(
+            conn,
+            sid,
+            hdr_len,
+            degraded_cap,
+            ip_packet,
+            pending_inbound,
+            last_ptb_at,
+        ) {
             outbound.push_hi_front(returned);
             return;
         }
@@ -1905,9 +2010,15 @@ fn drain_pending_outbound(
         let Some((key, ip_packet)) = outbound.pop_bulk() else {
             break;
         };
-        if let Err(returned) =
-            push_dgram_or_ptb(conn, sid, hdr_len, ip_packet, pending_inbound, last_ptb_at)
-        {
+        if let Err(returned) = push_dgram_or_ptb(
+            conn,
+            sid,
+            hdr_len,
+            degraded_cap,
+            ip_packet,
+            pending_inbound,
+            last_ptb_at,
+        ) {
             outbound.push_bulk_front(key, returned);
             break;
         }
@@ -1978,13 +2089,14 @@ pub async fn run(
     let mut active_gen = 0u64;
     let mut active_gen_confirmed = false;
     let mut active_local = logical_local;
+    let mut active_quiche_local = logical_local;
     let mut active_sock = init_sock.clone();
     let mut active_reader = ReaderSlot {
         handle: spawn_reader(
             active_gen,
             init_sock,
             logical_local,
-            logical_local,
+            active_quiche_local,
             net_tx.clone(),
         ),
         _detour: init_detour,
@@ -1999,10 +2111,20 @@ pub async fn run(
     })?;
 
     let datagram = cfg.datagram_budget();
-    config.set_max_send_udp_payload_size(datagram);
-    // Preserve Chrome 154's 1472-byte recv payload TP unless caller explicitly clamped MTU.
-    if datagram < MAX_DATAGRAM_SIZE {
-        config.set_max_recv_udp_payload_size(datagram);
+    let quic_send_mtu = cfg.quic_send_mtu();
+    let degraded_cap = (datagram < MIN_DATAGRAM_SIZE).then_some(datagram);
+    config.set_max_send_udp_payload_size(quic_send_mtu);
+    // Asymmetric MTU (WARP 2026.9.x parity): keep full downlink recv payload size even when
+    // uplink send MTU is degraded, unless caller explicitly overrides AETHER_QUIC_RECV_MTU.
+    if let Ok(raw_recv) = crate::settings::var("AETHER_QUIC_RECV_MTU") {
+        if let Ok(recv_mtu) = raw_recv.trim().parse::<usize>() {
+            config.set_max_recv_udp_payload_size(recv_mtu.clamp(MIN_DATAGRAM_SIZE, 1472));
+        }
+    }
+    if let Some(cap) = degraded_cap {
+        log::warn!(
+            "[!] degraded uplink MTU ({cap}B < {MIN_DATAGRAM_SIZE}B): capping inner tunnel packets to {cap}B while preserving full asymmetric downlink recv MTU"
+        );
     }
 
     let mut current_ech = cfg.ech_config_list.clone();
@@ -2027,14 +2149,21 @@ pub async fn run(
     let mut session_cached = false;
 
     let mut h3_body_buf = vec![0u8; 65535];
-    let mut enc_buf = Vec::with_capacity(datagram);
-    let mut tx_pacer = PacedTx::new(datagram);
+    let mut enc_buf = Vec::with_capacity(quic_send_mtu);
+    let mut tx_pacer = PacedTx::new(quic_send_mtu);
     let mut last_ptb_at: Option<Instant> = None;
     let mut outbound_fq = OutboundFairQueue::new();
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
     let mut bulk_aqm_drops: u64 = 0;
 
-    flush_ooo_initial_to(&mut conn, active_sock.as_ref(), active_local, peer, datagram).await?;
+    flush_ooo_initial_to(
+        &mut conn,
+        active_sock.as_ref(),
+        active_local,
+        peer,
+        quic_send_mtu,
+    )
+    .await?;
     tx_pacer
         .flush(&mut conn, &active_sock, active_local, active_gen)
         .await?;
@@ -2066,6 +2195,10 @@ pub async fn run(
                 if !has_newer_confirmed {
                     let restored = draining.remove(pos);
                     let failed_local = active_local;
+                    if active_quiche_local != restored.quiche_local {
+                        let _ = conn.migrate_source(restored.quiche_local);
+                        active_quiche_local = restored.quiche_local;
+                    }
                     active_local = restored.local;
                     active_sock = restored.sock;
                     active_reader = restored.reader;
@@ -2100,7 +2233,7 @@ pub async fn run(
                     if let Err(e) = do_migrate(
                         &mut conn,
                         peer,
-                        logical_local,
+                        &mut active_quiche_local,
                         primer,
                         cfg.local_ipv4,
                         req_stream,
@@ -2245,7 +2378,7 @@ pub async fn run(
                         } else if let Err(e) = do_migrate(
                             &mut conn,
                             peer,
-                            logical_local,
+                            &mut active_quiche_local,
                             primer,
                             cfg.local_ipv4,
                             req_stream,
@@ -2432,6 +2565,7 @@ pub async fn run(
         drain_pending_outbound(
             &mut conn,
             req_stream,
+            degraded_cap,
             &mut outbound_fq,
             &mut pending_inbound,
             &mut last_ptb_at,
@@ -2511,8 +2645,14 @@ pub async fn run(
                 h3_conn = None;
                 req_stream = None;
                 capsules = CapsuleParser::new();
-                flush_ooo_initial_to(&mut conn, active_sock.as_ref(), active_local, peer, datagram)
-                    .await?;
+                flush_ooo_initial_to(
+                    &mut conn,
+                    active_sock.as_ref(),
+                    active_local,
+                    peer,
+                    quic_send_mtu,
+                )
+                .await?;
                 tx_pacer.clear_deferred();
                 tx_pacer
                     .flush(&mut conn, &active_sock, active_local, active_gen)
@@ -3072,7 +3212,7 @@ impl PacedTx {
 async fn do_migrate(
     conn: &mut quiche::Connection,
     peer: SocketAddr,
-    logical_local: SocketAddr,
+    active_quiche_local: &mut SocketAddr,
     primer: QuicPrimer,
     local_v4: Ipv4Addr,
     req_stream: Option<u64>,
@@ -3098,12 +3238,36 @@ async fn do_migrate(
     let new_gen = *next_gen;
     *next_gen = next_gen.wrapping_add(1);
 
+    // Prefer RFC 9000 §9 active connection migration (fresh DCID + PATH_CHALLENGE/PATH_RESPONSE)
+    // when the peer allows it and spare identifiers exist; otherwise fall back cleanly to passive rebind.
+    let prev_quiche_local = *active_quiche_local;
+    let peer_allows_active = conn.is_established()
+        && crate::upstream::configured().is_none()
+        && !conn
+            .peer_transport_params()
+            .is_some_and(|tp| tp.disable_active_migration);
+    let active_migrated = if peer_allows_active {
+        if conn.scids_left() > 0 {
+            let scid_bytes = random_scid();
+            let reset_token: u128 = rand::random();
+            let _ = conn.new_scid(&quiche::ConnectionId::from_ref(&scid_bytes), reset_token, false);
+        }
+        conn.migrate_source(new_local).is_ok()
+    } else {
+        false
+    };
+    let new_quiche_local = if active_migrated {
+        new_local
+    } else {
+        prev_quiche_local
+    };
+
     let new_reader = ReaderSlot {
         handle: spawn_reader(
             new_gen,
             new_sock.clone(),
             new_local,
-            logical_local,
+            new_quiche_local,
             net_tx.clone(),
         ),
         _detour: new_detour,
@@ -3115,12 +3279,14 @@ async fn do_migrate(
     let prev_sock = std::mem::replace(active_sock, new_sock);
     let prev_reader = std::mem::replace(active_reader, new_reader);
     *active_local = new_local;
+    *active_quiche_local = new_quiche_local;
     *active_gen = new_gen;
     *active_gen_confirmed = false;
 
     draining.push(DrainingSocket {
         gen: prev_gen,
         local: prev_local,
+        quiche_local: prev_quiche_local,
         sock: prev_sock,
         reader: prev_reader,
         confirmed: prev_confirmed,
@@ -3142,7 +3308,12 @@ async fn do_migrate(
             }
         }
     }
-    log::info!("migrated local udp {prev_local} -> {new_local} (passive rebind, draining 1500ms)");
+    let mode = if active_migrated {
+        "active RFC 9000 PATH_CHALLENGE"
+    } else {
+        "passive rebind"
+    };
+    log::info!("migrated local udp {prev_local} -> {new_local} ({mode}, draining 1500ms)");
 
     Ok(())
 }
@@ -5470,5 +5641,39 @@ mod quic_datapath_tests {
         // Second call verifies timer re-arming works cleanly without hanging.
         guard.sleep_pacing(Some(Duration::from_millis(2))).await;
         drop(guard);
+    }
+
+    #[test]
+    fn degraded_uplink_mtu_clamps_down_to_1147_while_quic_send_stays_rfc9000_min() {
+        let base = TunnelConfig {
+            peer: "162.159.198.1:443".parse().unwrap(),
+            sni: "www.cloudflare.com".into(),
+            authority: "cloudflareaccess.com".into(),
+            path: "/".into(),
+            cert_pem: Vec::new(),
+            key_pem: Vec::new(),
+            ech_config_list: None,
+            noize: NoizeConfig::off(),
+            local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
+            quiet: true,
+            max_datagram: 1147,
+            version_bait: false,
+        };
+        assert_eq!(base.datagram_budget(), MIN_DEGRADED_DATAGRAM_SIZE);
+        assert_eq!(base.quic_send_mtu(), MIN_DATAGRAM_SIZE);
+
+        let too_low = TunnelConfig {
+            max_datagram: 900,
+            ..base.clone()
+        };
+        assert_eq!(too_low.datagram_budget(), MIN_DEGRADED_DATAGRAM_SIZE);
+        assert_eq!(too_low.quic_send_mtu(), MIN_DATAGRAM_SIZE);
+
+        let normal = TunnelConfig {
+            max_datagram: 1380,
+            ..base
+        };
+        assert_eq!(normal.datagram_budget(), 1380);
+        assert_eq!(normal.quic_send_mtu(), 1380);
     }
 }

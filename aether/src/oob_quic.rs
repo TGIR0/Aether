@@ -920,9 +920,9 @@ async fn run_with_bootstrap(
         pin_endpoint: true,
         expected_pins: consts::MASQUE_PINS,
     })?;
-    let datagram = cfg.datagram_budget();
+    let datagram = cfg.quic_send_mtu();
     config.set_max_send_udp_payload_size(datagram);
-    config.set_max_recv_udp_payload_size(datagram);
+    config.set_max_recv_udp_payload_size(crate::quic::MAX_DATAGRAM_SIZE);
     config.set_disable_active_migration(false);
 
     let mut current_ech = cfg.ech_config_list.clone();

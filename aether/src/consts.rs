@@ -8,6 +8,9 @@ pub const API_FALLBACK_HOST: &str = "api.cloudflareclient.com";
 pub const API_VERSION: &str = "v0a4471";
 
 pub const API_FRONT_ADDRESSES: [&str; 2] = ["104.24.4.6", "104.18.0.6"];
+/// Live Cloudflare WARP API IPv6 edge addresses (`api.devices.cloudflare.com` AAAA) so IPv6-only
+/// networks with poisoned or blocked DNS can still reach device registration without IPv4.
+pub const API_FRONT_ADDRESSES_V6: [&str; 2] = ["2606:4700:7::a29f:8969", "2606:4700:7::a29f:8a69"];
 
 pub const CONNECT_SNI: &str = "consumer-masque.cloudflareclient.com";
 /// The server name the MASQUE handshakes send unless --masque-sni names another, in place of
@@ -98,6 +101,12 @@ mod tests {
     fn static_address_pools_and_masque_pins_are_valid_and_distinct() {
         for addr in API_FRONT_ADDRESSES.iter().chain(CDN_ANYCAST_POOL.iter()) {
             assert!(addr.parse::<Ipv4Addr>().is_ok(), "invalid IPv4 literal: {addr}");
+        }
+        for addr in API_FRONT_ADDRESSES_V6 {
+            assert!(
+                addr.parse::<std::net::Ipv6Addr>().is_ok(),
+                "invalid IPv6 literal: {addr}"
+            );
         }
         let mut seen = HashSet::new();
         assert!(!MASQUE_PINS.is_empty());

@@ -295,6 +295,82 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
+/// On Unix, when running with elevated root privileges (`geteuid() == 0`), refuses
+/// to execute external helper binaries that are group/world-writable, owned by a
+/// non-root user, or located inside a group/world-writable directory.
+pub(crate) fn verify_elevated_exec_safe(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid()` is a trivial read-only POSIX syscall with no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(());
+        }
+        let meta = std::fs::metadata(path)?;
+        if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to execute '{}' as root: helper binary must be owned by root and not group/world-writable (uid={}, mode={:#o})",
+                    path.display(),
+                    meta.uid(),
+                    meta.mode() & 0o777
+                ),
+            ));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let pmeta = std::fs::metadata(parent)?;
+            if pmeta.uid() != 0 || (pmeta.mode() & 0o022) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to execute '{}' as root: parent directory '{}' must be owned by root and not group/world-writable (uid={}, mode={:#o})",
+                        path.display(),
+                        parent.display(),
+                        pmeta.uid(),
+                        pmeta.mode() & 0o777
+                    ),
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Reads a single-line secret (e.g., API token or proxy credentials) from a file so
+/// secrets do not have to be exposed in `/proc/<pid>/cmdline` or Windows process argv.
+pub(crate) fn read_secret_file(path: &str, flag_name: &str) -> crate::error::Result<String> {
+    let p = Path::new(path.trim());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(p) {
+            if (meta.mode() & 0o077) != 0 {
+                log::warn!(
+                    "[!] {flag_name} '{}' has permissive mode {:o}; restrict to 0600",
+                    p.display(),
+                    meta.mode() & 0o777
+                );
+            }
+        }
+    }
+    let raw = std::fs::read_to_string(p).map_err(|e| {
+        crate::error::AetherError::Other(format!("failed to read {flag_name} '{}': {e}", p.display()))
+    })?;
+    let secret = raw.trim().to_string();
+    if secret.is_empty() || secret.contains(['\r', '\n']) {
+        return Err(crate::error::AetherError::Other(format!(
+            "invalid {flag_name} '{}': expected a single non-empty line",
+            p.display()
+        )));
+    }
+    Ok(secret)
+}
+
 /// Runs `f` while holding an advisory cross-process exclusive lock on a sidecar `.lock` file
 /// beside `target`, preventing read-modify-write races between concurrent Aether instances.
 pub(crate) fn with_file_lock<T>(target: &Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
@@ -870,5 +946,25 @@ wg_peer_public_key = \"AAAA\"
             !dir.exists(),
             "ephemeral mode must create zero directories or files on disk"
         );
+    }
+
+    #[test]
+    fn read_secret_file_reads_single_line_and_rejects_empty_or_multiline() {
+        let dir = scratch("secret-file");
+        let ok_path = dir.join("secret.txt");
+        write_private_file(&ok_path, "  user:s3cr3t  \n").unwrap();
+        let val = read_secret_file(ok_path.to_str().unwrap(), "--proxy-auth-file").unwrap();
+        assert_eq!(val, "user:s3cr3t");
+
+        let multi_path = dir.join("multi.txt");
+        write_private_file(&multi_path, "user:s3cr3t\nextra-line\n").unwrap();
+        assert!(read_secret_file(multi_path.to_str().unwrap(), "--proxy-auth-file").is_err());
+
+        let empty_path = dir.join("empty.txt");
+        write_private_file(&empty_path, "   \n  ").unwrap();
+        assert!(read_secret_file(empty_path.to_str().unwrap(), "--proxy-auth-file").is_err());
+
+        // Non-root verify_elevated_exec_safe allows regular files cleanly.
+        assert!(verify_elevated_exec_safe(&ok_path).is_ok());
     }
 }

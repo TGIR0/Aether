@@ -232,6 +232,10 @@ pub async fn bind_listener(kind: &str, listen: SocketAddr, flag: &str) -> Result
             socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
         #[cfg(unix)]
         let _ = sock.set_reuse_address(true);
+        if listen.ip().is_ipv6() && listen.ip().is_unspecified() {
+            // Ensure consistent dual-stack binding across Windows, macOS, and Linux.
+            let _ = sock.set_only_v6(false);
+        }
         sock.set_nonblocking(true)?;
         sock.bind(&listen.into())?;
         sock.listen(1024)?;
@@ -716,6 +720,13 @@ async fn handle_http_forward(mut sock: TcpStream, to: SocketAddr) -> Result<()> 
             )
             .await;
         return Ok(());
+    } else if crate::proxy_guard::is_browser_cross_origin_http_proxy_request(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http proxy rejected browser cross-origin request (set --proxy-auth if intended)".into(),
+        ));
     }
     let first_line = text.split("\r\n").next().unwrap_or_default();
     let request = match parse_request_line(first_line) {
@@ -1686,7 +1697,7 @@ where
     match connect(host.clone(), port).await {
         Ok(mut remote) => {
             if !replied {
-                reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+                reply_bound(&mut sock, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
             }
             if !head.is_empty() {
                 remote.write_all(&head).await?;
@@ -1754,6 +1765,14 @@ where
         let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
         return Ok(());
     }
+    let Some(_udp_permit) = crate::proxy_guard::acquire_udp_session(control_peer.ip()) else {
+        log::warn!(
+            "[socks] UDP ASSOCIATE session cap reached for client {}",
+            control_peer.ip()
+        );
+        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+        return Ok(());
+    };
     let bind_ip = sock.local_addr()?.ip();
 
     let relay_bind_ip = crate::proxy_guard::loopback_bind_ip(
@@ -2312,6 +2331,14 @@ async fn handle_udp_associate(
         let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
         return Ok(());
     }
+    let Some(_udp_permit) = crate::proxy_guard::acquire_udp_session(control_peer.ip()) else {
+        log::warn!(
+            "[socks] UDP ASSOCIATE session cap reached for client {}",
+            control_peer.ip()
+        );
+        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+        return Ok(());
+    };
 
     let relay_bind_ip = crate::proxy_guard::loopback_bind_ip(
         bind_ip,
@@ -3693,6 +3720,13 @@ where
             )
             .await;
         return Ok(());
+    } else if crate::proxy_guard::is_browser_cross_origin_http_proxy_request(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http proxy rejected browser cross-origin request (set --proxy-auth if intended)".into(),
+        ));
     }
     let first_line = text.split("\r\n").next().unwrap_or_default();
 
@@ -4116,6 +4150,13 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
             )
             .await;
         return Ok(());
+    } else if crate::proxy_guard::is_browser_cross_origin_http_proxy_request(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http proxy rejected browser cross-origin request (set --proxy-auth if intended)".into(),
+        ));
     }
     let first_line = text.split("\r\n").next().unwrap_or_default();
 

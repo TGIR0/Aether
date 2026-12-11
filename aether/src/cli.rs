@@ -60,6 +60,7 @@ Connection:
   --http-proxy <addr>      also expose an HTTP CONNECT proxy on this address
                            (off by default, e.g. 127.0.0.1:1820)
   --proxy-auth <user:pass> require SOCKS5 RFC 1929 / HTTP Basic proxy authentication
+  --proxy-auth-file <path> read --proxy-auth credentials from a 0600 file (avoids argv leak)
   --allow-from <cidrs>     allow proxy clients only from these IPs/CIDRs
   --udp-idle-secs <n>      close idle SOCKS5 UDP associations after n seconds (default 120)
   --tun                    enable native L3 TUN mode (Windows WinTun, Linux
@@ -68,7 +69,8 @@ Connection:
                            utunN on macOS)
   --tun-mtu <n>            TUN interface MTU, 576..=9000 (default 1280)
   --tun-ipv4 <cidr>        TUN IPv4 address/prefix (default 172.16.0.2/30)
-  --tun-ipv6 <cidr>        optional TUN IPv6 address/prefix (off by default)
+  --tun-ipv6 <cidr>        optional TUN IPv6 address/prefix (auto from WARP identity or 'off')
+  --tun-block-ipv6         install IPv6 blackhole split routes when --tun runs IPv4-only (prevents leaks)
   --tun-no-route           configure the TUN interface without installing split
                            default routes or a peer bypass route
   --tun-bypass-private     drop RFC1918/link-local/multicast/loopback destinations
@@ -503,6 +505,7 @@ Advanced:
   --ephemeral              RAM-only zero-disk mode: never read or write state files on disk
   --api-listen <ip:port>   enable local HTTP control and Prometheus /metrics endpoint
   --api-token <secret>     require Authorization: Bearer <secret> on control API requests
+  --api-token-file <path>  read --api-token secret from a 0600 file (avoids argv leak)
   --healthcheck <addr>     probe local control API /healthz (exit 0 on 200 OK; for Docker)
 
   -v, --version            show version and exit
@@ -519,6 +522,7 @@ Environment variables:
   AETHER_TUN_MTU                   --tun-mtu
   AETHER_TUN_IPV4                  --tun-ipv4
   AETHER_TUN_IPV6                  --tun-ipv6
+  AETHER_TUN_BLOCK_IPV6            --tun-block-ipv6
   AETHER_TUN_NO_ROUTE              --tun-no-route
   AETHER_TUN_BYPASS_PRIVATE        --tun-bypass-private
   AETHER_WINTUN_DLL                --wintun-dll
@@ -767,6 +771,11 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--bind" => set("AETHER_SOCKS", next_value!()),
             "--http-proxy" => set("AETHER_HTTP_PROXY", next_value!()),
             "--proxy-auth" => set("AETHER_PROXY_AUTH", next_value!()),
+            "--proxy-auth-file" => {
+                let path = next_value!();
+                let secret = crate::config::read_secret_file(path, "--proxy-auth-file")?;
+                set("AETHER_PROXY_AUTH", &secret);
+            }
             "--allow-from" => set("AETHER_ALLOW_FROM", next_value!()),
             "--udp-idle-secs" => set("AETHER_UDP_IDLE_SECS", next_value!()),
             "--tun" => set("AETHER_TUN", "1"),
@@ -774,6 +783,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--tun-mtu" => set("AETHER_TUN_MTU", next_value!()),
             "--tun-ipv4" => set("AETHER_TUN_IPV4", next_value!()),
             "--tun-ipv6" => set("AETHER_TUN_IPV6", next_value!()),
+            "--tun-block-ipv6" => set("AETHER_TUN_BLOCK_IPV6", "1"),
             "--tun-no-route" => set("AETHER_TUN_NO_ROUTE", "1"),
             "--tun-bypass-private" => set("AETHER_TUN_BYPASS_PRIVATE", "1"),
             "--wintun-dll" => set("AETHER_WINTUN_DLL", next_value!()),
@@ -1005,6 +1015,11 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             }
             "--api-listen" => set("AETHER_API_LISTEN", next_value!()),
             "--api-token" => set("AETHER_API_TOKEN", next_value!()),
+            "--api-token-file" => {
+                let path = next_value!();
+                let secret = crate::config::read_secret_file(path, "--api-token-file")?;
+                set("AETHER_API_TOKEN", &secret);
+            }
             "--healthcheck" => {
                 let target = next_value!();
                 run_healthcheck(target)?;

@@ -49,7 +49,13 @@ pub async fn detect_ipv6_reachable(timeout: Duration) -> bool {
     if !prober::host_has_ipv6().await {
         return false;
     }
-    let targets: [SocketAddr; 2] = [
+    let targets: [SocketAddr; 3] = [
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, 1),
+            443,
+            0,
+            0,
+        )),
         SocketAddr::V6(std::net::SocketAddrV6::new(
             std::net::Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, 1),
             4443,

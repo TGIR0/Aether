@@ -367,6 +367,82 @@ pub fn validate_target_domain(raw: &[u8]) -> Option<String> {
     Some(s.to_string())
 }
 
+/// Detects browser-originated cross-origin HTTP requests (`Origin` or `Sec-Fetch-Site`)
+/// sent to an unauthenticated local HTTP proxy via DNS rebinding or CSRF.
+/// Legitimate `CONNECT` tunnel requests are excluded because browsers do not send
+/// JavaScript `fetch()`/`XHR` `CONNECT` requests.
+pub fn is_browser_cross_origin_http_proxy_request(head: &str) -> bool {
+    let mut lines = head.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    if first
+        .split_whitespace()
+        .next()
+        .is_some_and(|m| m.eq_ignore_ascii_case("CONNECT"))
+    {
+        return false;
+    }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let n = name.trim();
+        let v = value.trim();
+        if n.eq_ignore_ascii_case("origin") && !v.is_empty() {
+            return true;
+        }
+        if n.eq_ignore_ascii_case("sec-fetch-site")
+            && (v.eq_ignore_ascii_case("cross-site")
+                || v.eq_ignore_ascii_case("same-site")
+                || v.eq_ignore_ascii_case("same-origin"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+const MAX_UDP_SESSIONS_PER_CLIENT: usize = 64;
+const MAX_TRACKED_UDP_CLIENTS: usize = 1024;
+
+static UDP_SESSION_COUNTS: std::sync::OnceLock<Mutex<HashMap<IpAddr, usize>>> =
+    std::sync::OnceLock::new();
+
+pub struct UdpSessionPermit {
+    ip: IpAddr,
+}
+
+impl Drop for UdpSessionPermit {
+    fn drop(&mut self) {
+        let map = UDP_SESSION_COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Caps concurrent SOCKS5 `UDP ASSOCIATE` sessions per client IP to prevent FD exhaustion.
+pub fn acquire_udp_session(peer: IpAddr) -> Option<UdpSessionPermit> {
+    let ip = canonical_ip(peer);
+    let map = UDP_SESSION_COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&ip) && guard.len() >= MAX_TRACKED_UDP_CLIENTS {
+        return None;
+    }
+    let entry = guard.entry(ip).or_insert(0);
+    if *entry >= MAX_UDP_SESSIONS_PER_CLIENT {
+        return None;
+    }
+    *entry += 1;
+    Some(UdpSessionPermit { ip })
+}
+
 pub fn udp_idle_timeout() -> Duration {
     let secs = crate::settings::var("AETHER_UDP_IDLE_SECS")
         .ok()
@@ -604,5 +680,36 @@ mod tests {
         assert!(!limiter.is_locked(ip, now + Duration::from_secs(AUTH_LOCKOUT_BASE_SECS + 1)));
         limiter.record_success(ip);
         assert!(!limiter.is_locked(ip, now));
+    }
+
+    #[test]
+    fn dns_rebinding_origin_guard_and_udp_session_cap() {
+        assert!(is_browser_cross_origin_http_proxy_request(
+            "GET http://127.0.0.1/admin HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
+        assert!(is_browser_cross_origin_http_proxy_request(
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+        ));
+        assert!(!is_browser_cross_origin_http_proxy_request(
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/8.0\r\n\r\n"
+        ));
+        assert!(!is_browser_cross_origin_http_proxy_request(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
+
+        let peer: IpAddr = "198.51.100.77".parse().unwrap();
+        let mut permits = Vec::new();
+        for _ in 0..64 {
+            permits.push(acquire_udp_session(peer).expect("within per-client cap"));
+        }
+        assert!(
+            acquire_udp_session(peer).is_none(),
+            "65th concurrent UDP ASSOCIATE session from same peer must be rejected"
+        );
+        permits.pop();
+        assert!(
+            acquire_udp_session(peer).is_some(),
+            "dropping a permit must free slot immediately"
+        );
     }
 }

@@ -78,6 +78,16 @@ use crate::relay::TaskGuard;
 
 const DEFAULT_CONFIG: &str = "aether.toml";
 
+/// Disables core dumps and non-privileged `ptrace` attachment on Linux/Android so
+/// in-memory WARP keys and Zero Trust tokens cannot be harvested from crash dumps.
+fn harden_process_dumpable() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is a standard Linux syscall with no pointers.
+        let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    }
+}
+
 pub(crate) fn init_rustls_ring() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -218,6 +228,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     let _ = log_builder.try_init();
 
     log::info!("Aether v{}", env!("CARGO_PKG_VERSION"));
+    harden_process_dumpable();
     sysprofile::log_summary();
     sysprofile::raise_fd_limit();
     egress::init()?;

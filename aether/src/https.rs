@@ -88,7 +88,7 @@ pub async fn send_fragmented(
         ech,
         timeout,
         fragment,
-        crate::tls::verify_enabled(),
+        crate::tls::api_verify_enabled(),
     )
     .await
 }
@@ -228,8 +228,9 @@ async fn exchange(
                 };
                 let Some((list, retry)) = retry else {
                     return Err(AetherError::Tls(format!(
-                        "handshake with {}: {message}",
-                        authority(address, port)
+                        "handshake with {}: {message}{}",
+                        authority(address, port),
+                        crate::tls::clock_skew_hint(&message),
                     )));
                 };
                 log::debug!(
@@ -861,11 +862,13 @@ mod tests {
             headers: &headers,
             body: Some(b"{\"key\":\"x\"}"),
         };
-        let response = send(
+        let response = send_with_verify(
             &request,
             &Fingerprint::default(),
             None,
             Duration::from_secs(10),
+            FragmentConfig::disabled(),
+            false,
         )
         .await
         .expect("an answer");
@@ -921,11 +924,13 @@ mod tests {
             headers: &headers,
             body: None,
         };
-        let response = send(
+        let response = send_with_verify(
             &request,
             &Fingerprint::default(),
             None,
             Duration::from_secs(5),
+            FragmentConfig::disabled(),
+            false,
         )
         .await
         .expect("an answer before the connection ends");
@@ -1120,11 +1125,13 @@ mod tests {
             headers: &headers,
             body: None,
         };
-        let response = send(
+        let response = send_with_verify(
             &request,
             &Fingerprint::default(),
             None,
             Duration::from_secs(10),
+            FragmentConfig::disabled(),
+            false,
         )
         .await
         .expect("an answer");
