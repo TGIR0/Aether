@@ -137,6 +137,7 @@ pub struct ScanConfig {
     pub timeout_ms: Option<u64>,
     pub attempts: Option<u32>,
     pub ironclad_port: Option<u16>,
+    pub max_bytes: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -547,10 +548,13 @@ impl AetherConfig {
             .or(self.oob_region.as_deref())
         {
             let r = region.trim();
-            if !r.is_empty() && (r.len() != 2 || !r.bytes().all(|b| b.is_ascii_alphabetic())) {
+            if !r.is_empty()
+                && !r.eq_ignore_ascii_case("auto")
+                && (r.len() != 2 || !r.bytes().all(|b| b.is_ascii_alphabetic()))
+            {
                 push(
                     "transport.masque.oob_region",
-                    format!("invalid oob_region '{region}' (expected 2-letter ISO code like DE)"),
+                    format!("invalid oob_region '{region}' (expected 'auto' or 2-letter ISO code like DE)"),
                 );
             }
         }
@@ -705,6 +709,7 @@ impl AetherConfig {
             self.transport.scan.ironclad_port.map(u64::from),
             None,
         );
+        out.str("AETHER_SCAN_MAX_BYTES", &self.transport.scan.max_bytes, None);
 
         // MASQUE
         let m = &self.transport.masque;
