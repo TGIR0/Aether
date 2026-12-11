@@ -389,7 +389,7 @@ async fn fallback_doh_lookup(
 async fn query_udp(server: SocketAddr, domain: &str) -> Result<Vec<u8>> {
     let (sock, _, _detour) = crate::upstream::bind_via_upstream(server).await?;
     let (query, id) = build_query(domain, RR_HTTPS);
-    let mut buf = [0u8; 4096];
+    let mut buf = vec![0u8; 4096];
 
     // Asked again and again until an answer comes or the lookup gives up, see
     // fetch_ech_config.

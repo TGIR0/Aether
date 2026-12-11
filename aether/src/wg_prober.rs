@@ -440,7 +440,7 @@ async fn verify_one_wg(
         local_ipv4: probe.local_ipv4,
         local_ipv6: probe
             .local_ipv6
-            .unwrap_or_else(|| "::1".parse().unwrap()),
+            .unwrap_or(std::net::Ipv6Addr::LOCALHOST),
         aethernoize: probe.aethernoize.clone(),
     };
     match crate::tunnelping::wg_http_ping_established(session, &params, WG_IRONCLAD_TCPING_TIMEOUT)

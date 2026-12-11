@@ -1785,7 +1785,10 @@ mod tests {
 
     /// A hold on --api-address, --api-sni and --api-host, which the whole process shares, for a
     /// test that sets them: they start out clear, and are cleared again as it ends.
-    struct ApiSettingsHeld(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    struct ApiSettingsHeld(
+        #[allow(dead_code, reason = "RAII mutex guard held for test serialization")]
+        std::sync::MutexGuard<'static, ()>,
+    );
 
     impl Drop for ApiSettingsHeld {
         fn drop(&mut self) {
@@ -1809,7 +1812,10 @@ mod tests {
     /// A hold on the name of the API that answered, which the whole process shares, for a test
     /// that sets it or calls the API more than one way: it starts out clear, and is cleared again
     /// as the test ends.
-    struct AnsweredHeld(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+    struct AnsweredHeld(
+        #[allow(dead_code, reason = "RAII mutex guard held for test serialization")]
+        tokio::sync::MutexGuard<'static, ()>,
+    );
 
     impl Drop for AnsweredHeld {
         fn drop(&mut self) {

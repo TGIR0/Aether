@@ -232,8 +232,14 @@ impl ResolverSpec {
         let raw = crate::settings::var("AETHER_DNS").unwrap_or_default();
         let mut list = Self::parse_list(&raw);
         if list.is_empty() {
-            list.push(Self::Udp("1.1.1.1:53".parse().unwrap()));
-            list.push(Self::Udp("1.0.0.1:53".parse().unwrap()));
+            list.push(Self::Udp(SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::new(1, 1, 1, 1),
+                53,
+            ))));
+            list.push(Self::Udp(SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::new(1, 0, 0, 1),
+                53,
+            ))));
         }
         list
     }
@@ -802,7 +808,7 @@ tokio::task_local! {
 }
 
 pub async fn with_mux<F: Future>(mux: Arc<MuxUdp>, fut: F) -> F::Output {
-    TASK_MUX.scope(mux, fut).await
+    TASK_MUX.scope(mux, Box::pin(fut)).await
 }
 
 pub(crate) fn current_mux() -> Option<Arc<MuxUdp>> {
@@ -1980,8 +1986,8 @@ impl DnsEngine {
             }
             DnsStrategy::Dual => {
                 let (r4, r6) = tokio::join!(
-                    self.query_qtype_hedged(stack, resolvers, name, QTYPE_A),
-                    self.query_qtype_hedged(stack, resolvers, name, QTYPE_AAAA),
+                    Box::pin(self.query_qtype_hedged(stack, resolvers, name, QTYPE_A)),
+                    Box::pin(self.query_qtype_hedged(stack, resolvers, name, QTYPE_AAAA)),
                 );
                 let mut v4s = Vec::new();
                 let mut v6s = Vec::new();
@@ -2187,13 +2193,13 @@ impl DnsEngine {
         };
         let engine = Arc::clone(self);
         let mux = current_mux();
-        tokio::spawn(async move {
-            let work = async {
+        crate::context::spawn(async move {
+            let work = Box::pin(async {
                 let res = engine
                     .resolve_network(&stack, &resolvers, &norm, strategy)
                     .await;
                 let _ = engine.finish_flight(guard, res);
-            };
+            });
             match mux {
                 Some(m) => with_mux(m, work).await,
                 None => work.await,

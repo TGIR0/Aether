@@ -90,6 +90,7 @@ async fn guard<T, F>(cancel: &Cancel, work: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
+    let work = Box::pin(work);
     tokio::select! {
         biased;
         _ = cancel.wait() => Err(AetherError::Cancelled),
@@ -596,23 +597,23 @@ pub async fn connect(
         let tunnel = async {
             match spec.transport {
                 Transport::Masque => {
-                    crate::modes::masque::run_masque_tunnel(
+                    Box::pin(crate::modes::masque::run_masque_tunnel(
                         identity,
                         peer,
                         spec.ech.clone(),
                         spec.noize.clone(),
                         &listeners,
-                    )
+                    ))
                     .await
                 }
                 Transport::WireGuard => {
-                    crate::modes::wireguard::run_wireguard_tunnel(
+                    Box::pin(crate::modes::wireguard::run_wireguard_tunnel(
                         identity.clone(),
                         peer,
                         spec.aethernoize.clone(),
                         spec.keepalive,
                         &listeners,
-                    )
+                    ))
                     .await
                 }
             }

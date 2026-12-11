@@ -275,7 +275,11 @@ async fn gool_inner_identity(
         return Ok(identity);
     }
 
-    let listener = socks::bind_listener("socks5", "127.0.0.1:0".parse().unwrap(), "--bind").await?;
+    let loopback = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    ));
+    let listener = socks::bind_listener("socks5", loopback, "--bind").await?;
     let through = listener.local_addr()?;
     let stack = outer.clone();
     let socks_task = crate::context::spawn(async move { socks::serve(listener, stack).await });

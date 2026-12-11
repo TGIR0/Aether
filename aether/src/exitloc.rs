@@ -479,7 +479,7 @@ async fn read_trace(stack: &StackHandle) -> Result<String> {
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_io);
 
         let up = crate::context::spawn(async move {
-            let mut buf = [0u8; 4096];
+            let mut buf = vec![0u8; 4096];
             while let Ok(n) = bridge_rd.read(&mut buf).await {
                 if n == 0 || sender.send(buf[..n].to_vec()).await.is_err() {
                     break;

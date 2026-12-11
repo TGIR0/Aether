@@ -779,7 +779,10 @@ pub async fn run(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal H2 tunnel loop receives split channels and handshake state"
+)]
 async fn run_over_io<IO>(
     io: IO,
     cfg: &H2TunnelConfig,

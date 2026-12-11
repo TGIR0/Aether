@@ -1414,6 +1414,7 @@ tokio::task_local! {
 }
 
 pub async fn with_force_verify<F: std::future::Future>(force: bool, fut: F) -> F::Output {
+    let fut = Box::pin(fut);
     if force {
         TASK_FORCE_VERIFY.scope(true, fut).await
     } else {

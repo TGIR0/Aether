@@ -2442,7 +2442,7 @@ pub mod wintun {
         let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(256);
 
         let wtx_clone = writer_tx.clone();
-        let writer_bridge = tokio::spawn(async move {
+        let writer_bridge = crate::context::spawn(async move {
             while let Some(pkt) = to_os_rx.recv().await {
                 let _ = wtx_clone.try_send(Some(pkt));
             }
@@ -2641,7 +2641,7 @@ mod iphlpapi_native {
     }
 
     #[repr(C)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "Windows SDK MIB_UNICASTIPADDRESS_ROW ABI layout fields")]
     struct MibUnicastIpaddressRow {
         address: SockaddrInet,
         interface_luid: u64,
@@ -2658,7 +2658,7 @@ mod iphlpapi_native {
     }
 
     #[repr(C)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "Windows SDK MIB_IPINTERFACE_ROW ABI layout fields")]
     struct MibIpinterfaceRow {
         family: u16,
         interface_luid: u64,
@@ -2698,7 +2698,7 @@ mod iphlpapi_native {
     }
 
     #[repr(C)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "Windows SDK MIB_IPFORWARD_ROW2 ABI layout fields")]
     struct MibIpforwardRow2 {
         interface_luid: u64,
         interface_index: u32,
@@ -3123,7 +3123,10 @@ mod iphlpapi_native {
     type PowerUnregisterFn = unsafe extern "system" fn(*mut c_void) -> u32;
 
     #[repr(C)]
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "Windows Win32 MIB_IPFORWARD_ROW2 / NotifyIpInterfaceChange ABI fields"
+    )]
     struct DeviceNotifySubscribeParameters {
         callback: PowerCallbackFn,
         context: *mut c_void,
@@ -3446,25 +3449,34 @@ pub fn local_egress_snapshot_for(peer: Option<IpAddr>) -> NetSnapshot {
     // Probe the bypassed tunnel peer when available so TUN split routes do not mask physical changes.
     let v4_target = match peer {
         Some(IpAddr::V4(v4)) if !v4.is_loopback() => SocketAddr::new(IpAddr::V4(v4), 443),
-        _ => "1.1.1.1:443".parse().unwrap(),
+        _ => SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443)),
     };
     let v6_target = match peer {
         Some(IpAddr::V6(v6)) if !v6.is_loopback() => SocketAddr::new(IpAddr::V6(v6), 443),
-        _ => "[2606:4700:4700::1111]:443".parse().unwrap(),
+        _ => SocketAddr::V6(std::net::SocketAddrV6::new(
+            Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+            443,
+            0,
+            0,
+        )),
     };
 
-    let local_v4 = probe_local_addr("0.0.0.0:0".parse().unwrap(), v4_target).and_then(|ip| {
-        match ip {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        }
+    let local_v4 = probe_local_addr(
+        SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        v4_target,
+    )
+    .and_then(|ip| match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
     });
 
-    let local_v6 = probe_local_addr("[::]:0".parse().unwrap(), v6_target).and_then(|ip| {
-        match ip {
-            IpAddr::V6(v6) => Some(v6),
-            IpAddr::V4(_) => None,
-        }
+    let local_v6 = probe_local_addr(
+        SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        v6_target,
+    )
+    .and_then(|ip| match ip {
+        IpAddr::V6(v6) => Some(v6),
+        IpAddr::V4(_) => None,
     });
 
     NetSnapshot { local_v4, local_v6 }

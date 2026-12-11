@@ -50,8 +50,18 @@ pub async fn detect_ipv6_reachable(timeout: Duration) -> bool {
         return false;
     }
     let targets: [SocketAddr; 2] = [
-        "[2606:4700:103::1]:4443".parse().unwrap(),
-        "[2606:4700:103::2]:4443".parse().unwrap(),
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, 1),
+            4443,
+            0,
+            0,
+        )),
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, 2),
+            4443,
+            0,
+            0,
+        )),
     ];
     let mut set = JoinSet::new();
     for target in targets {

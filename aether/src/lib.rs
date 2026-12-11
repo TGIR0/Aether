@@ -146,7 +146,7 @@ pub(crate) fn reqwest_client_builder() -> reqwest::ClientBuilder {
 }
 
 pub async fn run() -> Result<()> {
-    run_with(std::env::args().skip(1).collect()).await
+    Box::pin(run_with(std::env::args().skip(1).collect())).await
 }
 
 pub async fn run_with(args: Vec<String>) -> Result<()> {
@@ -255,7 +255,10 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             .trim()
             .parse()
             .map_err(|_| AetherError::from(crate::cli::CliError::BadListen(value.clone())))?,
-        _ => "127.0.0.1:1819".parse().unwrap(),
+        _ => SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            1819,
+        )),
     };
 
     let (core_end, core_ended) = tokio::sync::mpsc::unbounded_channel::<AetherError>();
@@ -410,8 +413,13 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
                     );
                     let _ech = tls::EchSession::start(resolve_ech().await?);
                     let lastconn_path = lastconn_path(&config_path);
-                    return auto_transport::run(identity, listeners, lastconn_path, ip_auto_v6)
-                        .await;
+                    return Box::pin(auto_transport::run(
+                        identity,
+                        listeners,
+                        lastconn_path,
+                        ip_auto_v6,
+                    ))
+                    .await;
                 }
                 select_masque_transport().await;
                 let config_path = masque_config_path(&base_config);
@@ -424,7 +432,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
                 );
                 let _ech = tls::EchSession::start(resolve_ech().await?);
                 let lastconn_path = lastconn_path(&config_path);
-                run_masque(identity, listeners, lastconn_path, None).await
+                Box::pin(run_masque(identity, listeners, lastconn_path, None)).await
             }
             Protocol::WireGuard => {
                 let config_path = warp_config_path(&base_config);
@@ -437,7 +445,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
                 );
 
                 let lastconn_path = lastconn_path(&config_path);
-                run_wireguard(identity, listeners, lastconn_path).await
+                Box::pin(run_wireguard(identity, listeners, lastconn_path)).await
             }
             Protocol::WarpInWarp if !gool_classic() => {
                 select_masque_transport().await;
@@ -450,7 +458,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
                 );
                 let _ech = tls::EchSession::start(resolve_ech().await?);
                 let lastconn_path = lastconn_path(&config_path);
-                run_masque(identity, listeners, lastconn_path, Some(inner_path)).await
+                Box::pin(run_masque(identity, listeners, lastconn_path, Some(inner_path))).await
             }
             Protocol::WarpInWarp => {
                 let primary_path = warp_config_path(&base_config);
@@ -464,7 +472,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
                     secondary.device_id,
                     secondary.ipv4
                 );
-                run_gool(primary, secondary, listeners).await
+                Box::pin(run_gool(primary, secondary, listeners)).await
             }
             Protocol::MasqueInMasque => {
                 select_masque_transport().await;
@@ -480,7 +488,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
                     secondary.ipv4
                 );
                 let _ech = tls::EchSession::start(resolve_ech().await?);
-                run_mim(primary, secondary, listeners).await
+                Box::pin(run_mim(primary, secondary, listeners)).await
             }
         }
     };

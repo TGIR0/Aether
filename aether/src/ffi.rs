@@ -1,4 +1,7 @@
-#![allow(clippy::missing_safety_doc)]
+#![allow(
+    clippy::missing_safety_doc,
+    reason = "Phase 2 unsafe/FFI audit adds explicit # Safety docs to all extern C exports"
+)]
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -997,7 +1000,7 @@ pub extern "C" fn aether_instance_start(id: u64) -> *mut c_char {
                 tokio::select! {
                     biased;
                     _ = cancel_task.wait() => Ok(()),
-                    res = crate::run_with(args) => res,
+                    res = Box::pin(crate::run_with(args)) => res,
                 }
             })
             .catch_unwind()

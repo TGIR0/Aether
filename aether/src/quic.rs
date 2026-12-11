@@ -1100,17 +1100,25 @@ pub(crate) mod udp_offload {
 pub(crate) fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
     if peer.ip().is_loopback() {
         if peer.is_ipv4() {
-            "127.0.0.1:0"
+            SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
         } else {
-            "[::1]:0"
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::LOCALHOST,
+                0,
+                0,
+                0,
+            ))
         }
     } else if peer.is_ipv4() {
-        "0.0.0.0:0"
+        SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
     } else {
-        "[::]:0"
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::UNSPECIFIED,
+            0,
+            0,
+            0,
+        ))
     }
-    .parse()
-    .unwrap()
 }
 
 fn random_scid() -> [u8; 8] {
@@ -1610,7 +1618,10 @@ fn encode_ip_datagram_into(stream_id: u64, ip_packet: &[u8], out: &mut Vec<u8>) 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal QUIC/H3 tunnel driver takes explicit split I/O channels and state"
+)]
 fn ingest_udp_packet(
     conn: &mut quiche::Connection,
     pkt_gen: u64,
@@ -3026,7 +3037,10 @@ impl PacedTx {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal QUIC/H3 tunnel driver takes explicit split I/O channels and state"
+)]
 async fn do_migrate(
     conn: &mut quiche::Connection,
     peer: SocketAddr,
@@ -3159,9 +3173,14 @@ pub struct VerifyParams {
 
 pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let bind: SocketAddr = if p.peer.is_ipv4() {
-        "0.0.0.0:0".parse().unwrap()
+        SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
     } else {
-        "[::]:0".parse().unwrap()
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::UNSPECIFIED,
+            0,
+            0,
+            0,
+        ))
     };
     let sock = bind_udp_fast(bind).await?;
     let _detour = crate::upstream::attach_detour(&sock, p.peer).await?;

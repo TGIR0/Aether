@@ -475,6 +475,10 @@ mod tests {
     #[test]
     fn inherit_boxes_large_futures_to_prevent_stack_bloat() {
         let wrapped = inherit(async {
+            #[allow(
+                clippy::large_stack_arrays,
+                reason = "deliberately oversized stack buffer to verify Box::pin future isolation"
+            )]
             let big = [0u8; 8192];
             tokio::task::yield_now().await;
             big[0]

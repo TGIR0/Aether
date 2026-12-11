@@ -388,7 +388,10 @@ pub fn raise_fd_limit() {
         return;
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(unused_mut, reason = "mutated only on macOS sysctl path")
+    )]
     let mut wanted = limit.rlim_max;
     #[cfg(target_os = "macos")]
     {

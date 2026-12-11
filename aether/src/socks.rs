@@ -607,7 +607,11 @@ async fn handle_socks_forward(mut sock: TcpStream, to: SocketAddr) -> Result<()>
     let mut named: Option<String> = None;
 
     if matches!(target, Target::Ip(_)) && sniff_enabled() && routes().has_domain_rules() {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
         replied = true;
         if !read_sniff_head(&mut sock, &mut head).await {
             return Ok(());
@@ -643,7 +647,11 @@ async fn handle_socks_forward(mut sock: TcpStream, to: SocketAddr) -> Result<()>
     };
 
     if !replied {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
     }
     if !head.is_empty() {
         remote.write_all(&head).await?;
@@ -1364,7 +1372,11 @@ async fn handle_connect(
     let mut named: Option<String> = None;
 
     if matches!(target, Target::Ip(_)) && sniff_enabled() && routes().has_domain_rules() {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
         replied = true;
 
         if !read_sniff_head(&mut sock, &mut head).await {
@@ -1565,7 +1577,11 @@ async fn handle_connect(
     };
 
     if !replied {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
     }
 
     let (sender, from_stack, leftover) = conn;
@@ -1633,7 +1649,11 @@ where
     let mut named: Option<String> = None;
 
     if matches!(target, Target::Ip(_)) && sniff_enabled() && routes().has_domain_rules() {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
         replied = true;
         if !read_sniff_head(&mut sock, &mut head).await {
             return Ok(());
@@ -2137,7 +2157,11 @@ async fn handle_direct(
     }
 
     if !replied {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
     }
 
     relay_direct(sock, upstream, half_close_linger()).await;
@@ -2501,6 +2525,7 @@ async fn handle_udp_associate(
                                             }
                                         }
                                     };
+                                    let fut = Box::pin(fut);
                                     match mux {
                                         Some(m) => crate::resolver::with_mux(m, fut).await,
                                         None => fut.await,

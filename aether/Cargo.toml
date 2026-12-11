@@ -35,7 +35,6 @@ octets = "0.3.7"
 log = "0.4"
 env_logger = "0.11"
 thiserror = "2"
-anyhow = "1"
 futures = "0.3"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-ipv4-fragmentation", "socket-tcp", "socket-tcp-cubic", "socket-udp", "assembler-max-segment-count-32"] }
 boringtun = "0.7"
@@ -77,3 +76,18 @@ strip = true
 inherits = "release"
 opt-level = "z"
 panic = "abort"
+
+[lints.rust]
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+rc_mutex = "deny"
+large_futures = "deny"
+large_stack_arrays = "deny"
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+allow_attributes_without_reason = "deny"

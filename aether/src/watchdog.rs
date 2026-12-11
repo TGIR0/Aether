@@ -514,9 +514,17 @@ fn wan_probe_targets(snap: &crate::tun::NetSnapshot) -> Vec<IpAddr> {
 
 async fn probe_single_wan_dns(server: IpAddr, timeout: Duration) -> bool {
     let bind: SocketAddr = if server.is_ipv4() {
-        "0.0.0.0:0".parse().unwrap()
+        SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ))
     } else {
-        "[::]:0".parse().unwrap()
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::UNSPECIFIED,
+            0,
+            0,
+            0,
+        ))
     };
     let Ok(sock) = crate::egress::udp_bind(bind) else {
         return false;

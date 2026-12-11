@@ -1312,14 +1312,15 @@ fn service_tcp(s: &mut NetStack) -> (bool, bool) {
         }
 
         if !s.tcp_conns[&id].established {
-            let st = s.tcp_conns.get_mut(&id).unwrap();
-            let abandoned = st.connect_resp.as_ref().is_none_or(|resp| resp.is_closed());
-            if abandoned || now >= st.connect_deadline {
-                if let Some(resp) = st.connect_resp.take() {
-                    let _ = resp.send(Err("connection timed out".into()));
+            if let Some(st) = s.tcp_conns.get_mut(&id) {
+                let abandoned = st.connect_resp.as_ref().is_none_or(|resp| resp.is_closed());
+                if abandoned || now >= st.connect_deadline {
+                    if let Some(resp) = st.connect_resp.take() {
+                        let _ = resp.send(Err("connection timed out".into()));
+                    }
+                    s.sockets.remove(handle);
+                    s.tcp_conns.remove(&id);
                 }
-                s.sockets.remove(handle);
-                s.tcp_conns.remove(&id);
             }
             continue;
         }
@@ -1327,15 +1328,16 @@ fn service_tcp(s: &mut NetStack) -> (bool, bool) {
         {
             let socket = s.sockets.get_mut::<tcp::Socket>(handle);
             if socket.can_send() {
-                let st = s.tcp_conns.get_mut(&id).unwrap();
-                if !st.pending.is_empty() {
-                    let sent = socket.send_slice(&st.pending).unwrap_or(0);
-                    if sent > 0 {
-                        progress = true;
-                        st.pending.advance(sent);
-                        st.tx_budget.add_permits(sent);
-                        if st.pending.is_empty() && st.pending.capacity() > 256 * 1024 {
-                            st.pending = BytesMut::new();
+                if let Some(st) = s.tcp_conns.get_mut(&id) {
+                    if !st.pending.is_empty() {
+                        let sent = socket.send_slice(&st.pending).unwrap_or(0);
+                        if sent > 0 {
+                            progress = true;
+                            st.pending.advance(sent);
+                            st.tx_budget.add_permits(sent);
+                            if st.pending.is_empty() && st.pending.capacity() > 256 * 1024 {
+                                st.pending = BytesMut::new();
+                            }
                         }
                     }
                 }
@@ -1403,7 +1405,9 @@ fn service_tcp(s: &mut NetStack) -> (bool, bool) {
         }
 
         if app_gone {
-            let st = s.tcp_conns.get_mut(&id).unwrap();
+            let Some(st) = s.tcp_conns.get_mut(&id) else {
+                continue;
+            };
             let socket = s.sockets.get_mut::<tcp::Socket>(handle);
             let orphaned_at = *st.orphaned_at.get_or_insert(now);
             if socket.can_recv() || now.duration_since(orphaned_at) >= s.tcp_limits.orphan_linger {

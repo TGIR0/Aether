@@ -224,7 +224,8 @@ static GLOBAL_FAKEIP: LazyLock<FakeIpPool> = LazyLock::new(|| {
         .and_then(|v| FakeIpPool::parse_cidr(&v))
         .unwrap_or((DEFAULT_FAKEIP_BASE, DEFAULT_FAKEIP_PREFIX));
     FakeIpPool::new(base, prefix, FakeIpPool::tier_capacity()).unwrap_or_else(|| {
-        FakeIpPool::new(DEFAULT_FAKEIP_BASE, DEFAULT_FAKEIP_PREFIX, 4096).unwrap()
+        FakeIpPool::new(DEFAULT_FAKEIP_BASE, DEFAULT_FAKEIP_PREFIX, 4096)
+            .expect("static 198.18.0.0/15 Fake-IP pool is valid")
     })
 });
 

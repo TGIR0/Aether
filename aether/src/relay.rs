@@ -81,7 +81,10 @@ pub(crate) async fn spawn_udp_forwarder(
     outer: &netstack::StackHandle,
     remote: SocketAddr,
 ) -> Result<(SocketAddr, TaskGuard)> {
-    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let loopback = SocketAddr::V4(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    ));
     let sock = crate::egress::udp_bind(loopback)?;
     let _ = crate::egress::disable_udp_connreset(&sock);
     let sock = std::sync::Arc::new(sock);
