@@ -1011,7 +1011,7 @@ impl RouteGuard {
         }
         self.split_installed = true;
         self.active_owner = Some(owner_id);
-        if self.backend.persists_journal() {
+        if self.backend.persists_journal() && !crate::config::ephemeral_enabled() {
             let journal = TunJournal {
                 pid: std::process::id(),
                 tun_name: self.name.clone(),

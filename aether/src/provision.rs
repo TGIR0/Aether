@@ -8,7 +8,7 @@ use crate::relay::TaskGuard;
 use crate::{account, config, consts, psiphon, socks, tor, zerotrust};
 
 pub(crate) fn team_scope() -> Option<String> {
-    zerotrust::TeamSettings::from_env().map(|settings| settings.team)
+    zerotrust::TeamSettings::from_env().map(|settings| settings.team.clone())
 }
 
 fn enrolled_teams(base: &str) -> Vec<String> {

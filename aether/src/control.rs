@@ -94,6 +94,7 @@ const ALLOWED_EXTRA_KEYS: &[&str] = &[
     "AETHER_ECH_DNS",
     "AETHER_ECH_DOMAIN",
     "AETHER_ENABLE_ECH_GREASE",
+    "AETHER_EPHEMERAL",
     "AETHER_EXIT_LOC",
     "AETHER_EXIT_LOC_SECS",
     "AETHER_H2_POOL",
@@ -800,7 +801,26 @@ async fn handle_connection(mut stream: TcpStream, token: Option<&str>) -> std::i
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
     if path != "/healthz" {
+        let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+        if token.is_some() && peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+            let body = "{\"error\":\"too_many_requests\"}\n";
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n\
+                 {body}",
+                body.len()
+            );
+            let _ = tokio::time::timeout(HTTP_WRITE_TIMEOUT, stream.write_all(resp.as_bytes())).await;
+            return Ok(());
+        }
         if !authorized(&text, token) {
+            if token.is_some() {
+                if let Some(ip) = peer_ip {
+                    crate::proxy_guard::auth_record_failure(ip);
+                }
+            }
             let body = "{\"error\":\"unauthorized\"}\n";
             let resp = format!(
                 "HTTP/1.1 401 Unauthorized\r\n\
@@ -813,6 +833,11 @@ async fn handle_connection(mut stream: TcpStream, token: Option<&str>) -> std::i
             );
             let _ = tokio::time::timeout(HTTP_WRITE_TIMEOUT, stream.write_all(resp.as_bytes())).await;
             return Ok(());
+        }
+        if token.is_some() {
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_success(ip);
+            }
         }
         // Defend unauthenticated loopback listeners against DNS rebinding and cross-origin CSRF.
         if token.is_none() && !loopback_request_allowed(&text, method, path) {

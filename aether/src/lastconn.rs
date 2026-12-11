@@ -93,6 +93,9 @@ fn write_atomic(path: &str, contents: &str) -> std::io::Result<()> {
 }
 
 pub fn load(path: &str) -> Option<LastConnection> {
+    if crate::config::ephemeral_enabled() {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     toml::from_str(&text).ok()
 }
@@ -102,6 +105,9 @@ pub fn save(path: &str, peer: &str, profile: &str, carrier: &str) {
 }
 
 pub fn save_with_rtt(path: &str, peer: &str, profile: &str, carrier: &str, rtt_ms: Option<u64>) {
+    if crate::config::ephemeral_enabled() {
+        return;
+    }
     let _ = crate::config::with_file_lock(Path::new(path), || {
         save_with_rtt_unlocked(path, peer, profile, carrier, rtt_ms);
     });
@@ -183,6 +189,9 @@ fn save_with_rtt_unlocked(path: &str, peer: &str, profile: &str, carrier: &str, 
 }
 
 pub fn record_failure(path: &str, peer: &str, carrier: &str, cooldown_secs: u64) {
+    if crate::config::ephemeral_enabled() {
+        return;
+    }
     let _ = crate::config::with_file_lock(Path::new(path), || {
         record_failure_unlocked(path, peer, carrier, cooldown_secs);
     });

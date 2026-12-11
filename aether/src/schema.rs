@@ -26,6 +26,7 @@ pub struct StorageConfig {
     pub masque_config: Option<String>,
     pub wg_config: Option<String>,
     pub native_lib_dir: Option<String>,
+    pub ephemeral: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -630,6 +631,7 @@ impl AetherConfig {
             &self.storage.native_lib_dir,
             Some(&self.native_lib_dir),
         );
+        out.flag("AETHER_EPHEMERAL", self.storage.ephemeral, None);
 
         // 2. Inbound
         out.str("AETHER_SOCKS", &self.inbound.socks, Some(&self.socks));
@@ -1012,7 +1014,9 @@ pub fn resolve_base_config_path(default_name: &str) -> String {
         let trimmed = data_dir.trim();
         if !trimmed.is_empty() {
             let dir = PathBuf::from(trimmed);
-            let _ = std::fs::create_dir_all(&dir);
+            if !crate::config::ephemeral_enabled() {
+                let _ = std::fs::create_dir_all(&dir);
+            }
             return dir.join(cfg_path).to_string_lossy().into_owned();
         }
     }

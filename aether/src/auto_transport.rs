@@ -170,6 +170,9 @@ pub fn strategy_path(lastconn_path: &str) -> String {
 }
 
 pub fn load_profile(path: &str) -> Option<TransportProfile> {
+    if crate::config::ephemeral_enabled() {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     parse_profile(&text)
 }
@@ -186,7 +189,7 @@ pub fn save_profile(path: &str, profile: &TransportProfile) {
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    if !profile.is_valid() {
+    if crate::config::ephemeral_enabled() || !profile.is_valid() {
         return;
     }
     let text = match toml::to_string_pretty(profile) {

@@ -495,6 +495,8 @@ Advanced:
                            trace: everything, including per-packet noise
   --verbose                shortcut for --log-level debug (RUST_LOG overrides both)
   --profile-file <path>    load a declarative TOML or JSON settings profile before startup
+  --data-dir <dir>         base directory for identity/state files (anchor for relative paths)
+  --ephemeral              RAM-only zero-disk mode: never read or write state files on disk
   --api-listen <ip:port>   enable local HTTP control and Prometheus /metrics endpoint
   --api-token <secret>     require Authorization: Bearer <secret> on control API requests
 
@@ -953,6 +955,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--profile-file" => set("AETHER_PROFILE_FILE", next_value!()),
             "--config-json" => set("AETHER_CONFIG_JSON_FILE", next_value!()),
             "--data-dir" => set("AETHER_CONFIG_DIR", next_value!()),
+            "--ephemeral" => set("AETHER_EPHEMERAL", "1"),
             "--native-lib-dir" => set("AETHER_NATIVE_LIB_DIR", next_value!()),
             "--tun-fd" => {
                 set("AETHER_TUN_FD", next_value!());

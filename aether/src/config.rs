@@ -156,7 +156,15 @@ fn quarantine(path: &str) -> Option<PathBuf> {
     }
 }
 
+/// Returns true when `--ephemeral` (`AETHER_EPHEMERAL=1`) zero-disk / RAM-only mode is active.
+pub fn ephemeral_enabled() -> bool {
+    crate::settings::flag("AETHER_EPHEMERAL")
+}
+
 pub fn load(path: &str) -> Result<Option<Identity>> {
+    if ephemeral_enabled() {
+        return Ok(None);
+    }
     if !Path::new(path).exists() {
         return Ok(None);
     }
@@ -490,6 +498,9 @@ fn restrict_windows_acl_handle(handle: *mut std::ffi::c_void) -> std::io::Result
 }
 
 pub fn save(path: &str, identity: &Identity) -> Result<()> {
+    if ephemeral_enabled() {
+        return Ok(());
+    }
     let persisted = PersistedIdentity::from(identity);
     let text = toml::to_string_pretty(&persisted)
         .map_err(|e| AetherError::from(ConfigError::Encode(e.to_string())))?;
@@ -502,6 +513,9 @@ pub fn save_masque_creds(
     key_pem: &[u8],
     issued_at: u64,
 ) -> Result<()> {
+    if ephemeral_enabled() {
+        return Ok(());
+    }
     if !Path::new(path).exists() {
         return Ok(());
     }
@@ -813,6 +827,43 @@ wg_peer_public_key = \"AAAA\"
         assert_eq!(
             std::fs::read_to_string(&path).expect("read unicode path"),
             "device_id = \"unicode-ok\""
+        );
+    }
+
+    #[test]
+    fn ephemeral_mode_writes_zero_files_to_disk() {
+        let _ctx = crate::settings::fresh();
+        crate::settings::set("AETHER_EPHEMERAL", "1");
+        let dir = scratch("ephemeral-zero-disk");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("aether.toml");
+        let lastconn_path = dir.join("aether-lastconn.toml");
+        let strategy_path = dir.join("aether-strategy.toml");
+
+        let id = crate::account::handshake_identity();
+        save(cfg_path.to_str().unwrap(), &id).expect("ephemeral save");
+        assert!(load(cfg_path.to_str().unwrap()).unwrap().is_none());
+        crate::lastconn::save(
+            lastconn_path.to_str().unwrap(),
+            "162.159.199.2:4443",
+            "off",
+            crate::lastconn::CARRIER_MASQUE_H3,
+        );
+        assert!(crate::lastconn::load(lastconn_path.to_str().unwrap()).is_none());
+        let prof = crate::auto_transport::TransportProfile {
+            ip_family: "v4".into(),
+            transport: "h3".into(),
+            peer: "162.159.199.2:4443".into(),
+            sni: "www.cloudflare.com".into(),
+            frag_mode: "off".into(),
+            noize_profile: "off".into(),
+            rtt_ms: 80,
+        };
+        crate::auto_transport::save_profile(strategy_path.to_str().unwrap(), &prof);
+        assert!(crate::auto_transport::load_profile(strategy_path.to_str().unwrap()).is_none());
+        assert!(
+            !dir.exists(),
+            "ephemeral mode must create zero directories or files on disk"
         );
     }
 }

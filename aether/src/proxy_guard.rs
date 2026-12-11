@@ -21,6 +21,138 @@ const GATEWAY_COOLDOWN_BASE_SECS: u64 = 30;
 const GATEWAY_COOLDOWN_MAX_SECS: u64 = 300;
 const UDP_NAT_CAP: usize = 1024;
 const UDP_NAT_TTL: Duration = Duration::from_secs(120);
+const AUTH_LIMITER_CAP: usize = 1024;
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILURES: u32 = 10;
+const AUTH_LOCKOUT_BASE_SECS: u64 = 15;
+const AUTH_LOCKOUT_MAX_SECS: u64 = 300;
+
+/// Detects RFC 9112 §6.3 HTTP request smuggling primitives in a proxy request header block:
+/// simultaneous `Transfer-Encoding` + `Content-Length`, duplicate `Content-Length` headers,
+/// or malformed/obfuscated `Transfer-Encoding` headers.
+pub fn has_http_smuggling_headers(head: &str) -> bool {
+    let mut cl_count = 0usize;
+    let mut has_te = false;
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let Some((raw_name, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        // Reject obs-fold / whitespace before colon in header names (smuggling vector).
+        if raw_name.ends_with(|c: char| c.is_ascii_whitespace()) {
+            return true;
+        }
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            cl_count += 1;
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_te = true;
+            if val.is_empty() {
+                return true;
+            }
+        }
+    }
+    cl_count > 1 || (has_te && cl_count > 0)
+}
+
+#[derive(Debug, Clone)]
+struct AuthAttemptState {
+    window_start: Instant,
+    failures: u32,
+    locked_until: Option<Instant>,
+    lockout_strikes: u32,
+}
+
+/// Bounded per-IP brute-force rate limiter for proxy (`--proxy-auth`) and control API (`--api-token`).
+#[derive(Default)]
+pub struct AuthRateLimiter {
+    entries: HashMap<IpAddr, AuthAttemptState>,
+}
+
+impl AuthRateLimiter {
+    pub fn is_locked(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let key = canonical_ip(ip);
+        match self.entries.get(&key) {
+            Some(st) => st.locked_until.is_some_and(|until| now < until),
+            None => false,
+        }
+    }
+
+    pub fn record_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let key = canonical_ip(ip);
+        if self.entries.len() >= AUTH_LIMITER_CAP && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, st| {
+                st.locked_until.is_some_and(|u| now < u)
+                    || now.duration_since(st.window_start) < AUTH_WINDOW
+            });
+            if self.entries.len() >= AUTH_LIMITER_CAP {
+                if let Some(&oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, st)| st.window_start)
+                    .map(|(k, _)| k)
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+        let entry = self.entries.entry(key).or_insert(AuthAttemptState {
+            window_start: now,
+            failures: 0,
+            locked_until: None,
+            lockout_strikes: 0,
+        });
+        if now.duration_since(entry.window_start) >= AUTH_WINDOW {
+            entry.window_start = now;
+            entry.failures = 0;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= AUTH_MAX_FAILURES {
+            entry.lockout_strikes = entry.lockout_strikes.saturating_add(1);
+            let shift = entry.lockout_strikes.saturating_sub(1).min(5);
+            let secs = (AUTH_LOCKOUT_BASE_SECS << shift).min(AUTH_LOCKOUT_MAX_SECS);
+            entry.locked_until = Some(now + Duration::from_secs(secs));
+            entry.failures = 0;
+            entry.window_start = now;
+            return true;
+        }
+        false
+    }
+
+    pub fn record_success(&mut self, ip: IpAddr) {
+        self.entries.remove(&canonical_ip(ip));
+    }
+}
+
+static GLOBAL_AUTH_LIMITER: LazyLock<Mutex<AuthRateLimiter>> =
+    LazyLock::new(|| Mutex::new(AuthRateLimiter::default()));
+
+pub fn auth_rate_limited(ip: IpAddr) -> bool {
+    GLOBAL_AUTH_LIMITER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_locked(ip, Instant::now())
+}
+
+pub fn auth_record_failure(ip: IpAddr) -> bool {
+    GLOBAL_AUTH_LIMITER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .record_failure(ip, Instant::now())
+}
+
+pub fn auth_record_success(ip: IpAddr) {
+    GLOBAL_AUTH_LIMITER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .record_success(ip);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credentials {
@@ -443,5 +575,34 @@ mod tests {
         assert!(matches!(auth_policy(), AuthPolicy::Invalid));
         assert!(check_config().is_err());
         crate::settings::remove("AETHER_PROXY_AUTH");
+    }
+
+    #[test]
+    fn http_smuggling_headers_and_auth_rate_limiter_enforce_bounds() {
+        assert!(!has_http_smuggling_headers(
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n"
+        ));
+        assert!(has_http_smuggling_headers(
+            "POST http://example.com/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"
+        ));
+        assert!(has_http_smuggling_headers(
+            "POST http://example.com/ HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n"
+        ));
+        assert!(has_http_smuggling_headers(
+            "GET http://example.com/ HTTP/1.1\r\nHost : example.com\r\n\r\n"
+        ));
+
+        let mut limiter = AuthRateLimiter::default();
+        let ip: IpAddr = "192.0.2.55".parse().unwrap();
+        let now = Instant::now();
+        for _ in 0..(AUTH_MAX_FAILURES - 1) {
+            assert!(!limiter.record_failure(ip, now));
+            assert!(!limiter.is_locked(ip, now));
+        }
+        assert!(limiter.record_failure(ip, now));
+        assert!(limiter.is_locked(ip, now));
+        assert!(!limiter.is_locked(ip, now + Duration::from_secs(AUTH_LOCKOUT_BASE_SECS + 1)));
+        limiter.record_success(ip);
+        assert!(!limiter.is_locked(ip, now));
     }
 }

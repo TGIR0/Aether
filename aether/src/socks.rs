@@ -667,12 +667,39 @@ async fn handle_http_forward(mut sock: TcpStream, to: SocketAddr) -> Result<()> 
         ));
     }
     let text = String::from_utf8_lossy(&head).to_string();
-    let http_auth_ok = match crate::proxy_guard::auth_policy() {
-        crate::proxy_guard::AuthPolicy::Disabled => true,
-        crate::proxy_guard::AuthPolicy::Required(cred) => cred.verify_http_proxy_auth(&text),
-        crate::proxy_guard::AuthPolicy::Invalid => false,
-    };
-    if !http_auth_ok {
+    if crate::proxy_guard::has_http_smuggling_headers(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head rejected by request smuggling guard".into(),
+        ));
+    }
+    let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
+    if let crate::proxy_guard::AuthPolicy::Required(ref cred) = crate::proxy_guard::auth_policy() {
+        if peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+            let _ = sock
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        if !cred.verify_http_proxy_auth(&text) {
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_failure(ip);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+        if let Some(ip) = peer_ip {
+            crate::proxy_guard::auth_record_success(ip);
+        }
+    } else if matches!(crate::proxy_guard::auth_policy(), crate::proxy_guard::AuthPolicy::Invalid) {
         let _ = sock
             .write_all(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n\
@@ -1003,6 +1030,11 @@ async fn handshake(sock: &mut TcpStream) -> Result<()> {
             return Err(AetherError::from(SocksError::BadGreeting));
         }
         crate::proxy_guard::AuthPolicy::Required(cred) => {
+            let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
+            if peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+                let _ = sock.write_all(&[VER, 0xff]).await;
+                return Err(AetherError::from(SocksError::BadGreeting));
+            }
             if !methods.contains(&0x02) {
                 let _ = sock.write_all(&[VER, 0xff]).await;
                 return Err(AetherError::from(SocksError::BadGreeting));
@@ -1021,8 +1053,14 @@ async fn handshake(sock: &mut TcpStream) -> Result<()> {
             let mut pass = vec![0u8; plen[0] as usize];
             sock.read_exact(&mut pass).await?;
             if !cred.verify(&user, &pass) {
+                if let Some(ip) = peer_ip {
+                    crate::proxy_guard::auth_record_failure(ip);
+                }
                 let _ = sock.write_all(&[0x01, 0x01]).await;
                 return Err(AetherError::from(SocksError::BadGreeting));
+            }
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_success(ip);
             }
             sock.write_all(&[0x01, 0x00]).await?;
             return Ok(());
@@ -3589,12 +3627,39 @@ where
         ));
     }
     let text = String::from_utf8_lossy(&head).to_string();
-    let http_auth_ok = match crate::proxy_guard::auth_policy() {
-        crate::proxy_guard::AuthPolicy::Disabled => true,
-        crate::proxy_guard::AuthPolicy::Required(cred) => cred.verify_http_proxy_auth(&text),
-        crate::proxy_guard::AuthPolicy::Invalid => false,
-    };
-    if !http_auth_ok {
+    if crate::proxy_guard::has_http_smuggling_headers(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head rejected by request smuggling guard".into(),
+        ));
+    }
+    let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
+    if let crate::proxy_guard::AuthPolicy::Required(ref cred) = crate::proxy_guard::auth_policy() {
+        if peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+            let _ = sock
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        if !cred.verify_http_proxy_auth(&text) {
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_failure(ip);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+        if let Some(ip) = peer_ip {
+            crate::proxy_guard::auth_record_success(ip);
+        }
+    } else if matches!(crate::proxy_guard::auth_policy(), crate::proxy_guard::AuthPolicy::Invalid) {
         let _ = sock
             .write_all(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n\
@@ -3985,12 +4050,39 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         ));
     }
     let text = String::from_utf8_lossy(&head).to_string();
-    let http_auth_ok = match crate::proxy_guard::auth_policy() {
-        crate::proxy_guard::AuthPolicy::Disabled => true,
-        crate::proxy_guard::AuthPolicy::Required(cred) => cred.verify_http_proxy_auth(&text),
-        crate::proxy_guard::AuthPolicy::Invalid => false,
-    };
-    if !http_auth_ok {
+    if crate::proxy_guard::has_http_smuggling_headers(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head rejected by request smuggling guard".into(),
+        ));
+    }
+    let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
+    if let crate::proxy_guard::AuthPolicy::Required(ref cred) = crate::proxy_guard::auth_policy() {
+        if peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+            let _ = sock
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        if !cred.verify_http_proxy_auth(&text) {
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_failure(ip);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+        if let Some(ip) = peer_ip {
+            crate::proxy_guard::auth_record_success(ip);
+        }
+    } else if matches!(crate::proxy_guard::auth_policy(), crate::proxy_guard::AuthPolicy::Invalid) {
         let _ = sock
             .write_all(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n\
