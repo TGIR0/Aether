@@ -257,7 +257,48 @@ pub async fn shutdown_signal() {
             } => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        use tokio::sync::Notify;
+
+        static CTRL_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+        let notify = Arc::clone(CTRL_NOTIFY.get_or_init(|| {
+            let n = Arc::new(Notify::new());
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn SetConsoleCtrlHandler(
+                    handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                    add: i32,
+                ) -> i32;
+            }
+            unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+                // CTRL_C_EVENT(0), CTRL_BREAK_EVENT(1), CTRL_CLOSE_EVENT(2),
+                // CTRL_LOGOFF_EVENT(5), CTRL_SHUTDOWN_EVENT(6)
+                if matches!(ctrl_type, 0 | 1 | 2 | 5 | 6) {
+                    if let Some(n) = CTRL_NOTIFY.get() {
+                        n.notify_waiters();
+                    }
+                    // Give the async teardown a brief window on console close/shutdown before OS kills us.
+                    if matches!(ctrl_type, 2 | 5 | 6) {
+                        std::thread::sleep(Duration::from_millis(600));
+                    }
+                    return 1;
+                }
+                0
+            }
+            unsafe {
+                SetConsoleCtrlHandler(Some(handler), 1);
+            }
+            n
+        }));
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = notify.notified() => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
     }
@@ -642,6 +683,181 @@ pub trait RouteBackend: Send + Sync {
     fn remove_default_split_routes(&self, name: &str, has_v6: bool);
     fn install_peer_bypass(&self, peer: IpAddr) -> Result<Option<PeerBypassEntry>>;
     fn remove_peer_bypass(&self, entry: &PeerBypassEntry);
+
+    /// Whether this backend mutates the host OS routing table (and therefore should persist a
+    /// crash-recovery journal on disk). Override to `false` for no-op/mock backends.
+    fn persists_journal(&self) -> bool {
+        true
+    }
+
+    /// Optional OS interface index (used on Windows for native journal cleanup after a hard crash).
+    fn os_if_index(&self) -> Option<u32> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TunJournal {
+    pub pid: u32,
+    pub tun_name: String,
+    pub has_v6: bool,
+    pub if_index: Option<u32>,
+    pub peer: Option<String>,
+    pub peer_gateway: Option<String>,
+    pub peer_dev_or_index: Option<String>,
+}
+
+const TUN_JOURNAL_FILE: &str = "aether-tun-journal.json";
+
+pub fn tun_journal_path() -> std::path::PathBuf {
+    let base = crate::settings::var("AETHER_CONFIG_DIR")
+        .ok()
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(TUN_JOURNAL_FILE)
+}
+
+fn write_tun_journal_to(path: &std::path::Path, journal: &TunJournal) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let body = serde_json::to_vec_pretty(journal)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body)?;
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn read_tun_journal_from(path: &std::path::Path) -> io::Result<Option<TunJournal>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let parsed = serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Ok(Some(parsed))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && code == STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn apply_journal_route_cleanup(journal: &TunJournal) {
+    let bypass = journal
+        .peer
+        .as_deref()
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .map(|peer| PeerBypassEntry {
+            peer,
+            gateway: journal.peer_gateway.clone(),
+            dev_or_index: journal.peer_dev_or_index.clone(),
+        });
+
+    #[cfg(windows)]
+    {
+        if let Some(if_index) = journal.if_index {
+            iphlpapi_native::remove_split_routes_by_index(if_index, journal.has_v6);
+        }
+        if let Some(ref entry) = bypass {
+            iphlpapi_native::remove_peer_bypass_entry(entry);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let backend = LinuxRouteBackend {
+            tun_name: journal.tun_name.clone(),
+        };
+        backend.remove_default_split_routes(&journal.tun_name, journal.has_v6);
+        if let Some(ref entry) = bypass {
+            backend.remove_peer_bypass(entry);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let backend = MacosRouteBackend {
+            tun_name: journal.tun_name.clone(),
+        };
+        backend.remove_default_split_routes(&journal.tun_name, journal.has_v6);
+        if let Some(ref entry) = bypass {
+            backend.remove_peer_bypass(entry);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = bypass;
+    }
+}
+
+/// Inspects the crash-recovery journal (`aether-tun-journal.json`) and removes any stale TUN
+/// split routes or peer bypass routes left behind by a hard-killed process or power loss.
+/// Returns `Ok(true)` if a journal was cleaned, or `Ok(false)` if none existed or its owner is live.
+pub fn cleanup_stale_journal(force: bool) -> Result<bool> {
+    let path = tun_journal_path();
+    let Some(journal) = read_tun_journal_from(&path).map_err(AetherError::Io)? else {
+        return Ok(false);
+    };
+    if !force && journal.pid != std::process::id() && pid_is_alive(journal.pid) {
+        log::info!(
+            "[*] tun journal belongs to live pid {}; skipping cleanup (pass --cleanup to inspect)",
+            journal.pid
+        );
+        return Ok(false);
+    }
+    log::info!(
+        "[*] cleaning stale TUN routes from journal (pid={}, tun={})",
+        journal.pid,
+        journal.tun_name
+    );
+    apply_journal_route_cleanup(&journal);
+    let _ = std::fs::remove_file(&path);
+    Ok(true)
 }
 
 fn rfc1624_update_u16(csum: u16, old: u16, new: u16) -> u16 {
@@ -751,6 +967,9 @@ impl RouteGuard {
         actual_name: &str,
         backend: Box<dyn RouteBackend>,
     ) -> Result<Self> {
+        if !cfg.no_route && backend.persists_journal() {
+            let _ = cleanup_stale_journal(false);
+        }
         // Configure IP and MTU now, but defer split /1 default routes until a tunnel validates.
         backend.configure_interface(actual_name, cfg.mtu, &cfg.ipv4, cfg.ipv6.as_deref())?;
         Ok(Self {
@@ -792,6 +1011,23 @@ impl RouteGuard {
         }
         self.split_installed = true;
         self.active_owner = Some(owner_id);
+        if self.backend.persists_journal() {
+            let journal = TunJournal {
+                pid: std::process::id(),
+                tun_name: self.name.clone(),
+                has_v6: self.has_v6,
+                if_index: self.backend.os_if_index(),
+                peer: self.peer_bypass.as_ref().map(|e| e.peer.to_string()),
+                peer_gateway: self.peer_bypass.as_ref().and_then(|e| e.gateway.clone()),
+                peer_dev_or_index: self
+                    .peer_bypass
+                    .as_ref()
+                    .and_then(|e| e.dev_or_index.clone()),
+            };
+            if let Err(e) = write_tun_journal_to(&tun_journal_path(), &journal) {
+                log::debug!("tun journal write skipped: {e}");
+            }
+        }
         Ok(())
     }
 
@@ -802,6 +1038,7 @@ impl RouteGuard {
     }
 
     fn deactivate_all(&mut self) {
+        let had_routes = self.split_installed || self.peer_bypass.is_some();
         if self.split_installed {
             self.backend
                 .remove_default_split_routes(&self.name, self.has_v6);
@@ -811,6 +1048,9 @@ impl RouteGuard {
             self.backend.remove_peer_bypass(&entry);
         }
         self.active_owner = None;
+        if had_routes && self.backend.persists_journal() {
+            let _ = std::fs::remove_file(tun_journal_path());
+        }
     }
 }
 
@@ -1291,6 +1531,10 @@ impl RouteBackend for NoopRouteBackend {
     }
 
     fn remove_peer_bypass(&self, _entry: &PeerBypassEntry) {}
+
+    fn persists_journal(&self) -> bool {
+        false
+    }
 }
 
 /// Wraps an externally opened Unix TUN file descriptor (for example Android
@@ -1897,7 +2141,6 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
 #[cfg(windows)]
 pub mod wintun {
     use std::ffi::c_void;
-    use std::net::Ipv4Addr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1921,25 +2164,6 @@ pub mod wintun {
     pub type ReleaseReceivePacketFn = unsafe extern "system" fn(*mut c_void, *const u8);
     pub type AllocateSendPacketFn = unsafe extern "system" fn(*mut c_void, u32) -> *mut u8;
     pub type SendPacketFn = unsafe extern "system" fn(*mut c_void, *const u8);
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MibIpforwardRow {
-        dw_forward_dest: u32,
-        dw_forward_mask: u32,
-        dw_forward_policy: u32,
-        dw_forward_next_hop: u32,
-        dw_forward_if_index: u32,
-        dw_forward_type: u32,
-        dw_forward_proto: u32,
-        dw_forward_age: u32,
-        dw_forward_next_hop_as: u32,
-        dw_forward_metric1: u32,
-        dw_forward_metric2: u32,
-        dw_forward_metric3: u32,
-        dw_forward_metric4: u32,
-        dw_forward_metric5: u32,
-    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1967,39 +2191,6 @@ pub mod wintun {
     extern "system" {
         fn ConvertInterfaceLuidToIndex(interface_luid: *const u64, interface_index: *mut u32)
             -> u32;
-        fn GetBestRoute(
-            dw_dest_addr: u32,
-            dw_source_addr: u32,
-            p_best_route: *mut MibIpforwardRow,
-        ) -> u32;
-    }
-
-    pub(crate) fn best_v4_route(dest: Ipv4Addr) -> std::io::Result<(Ipv4Addr, u32)> {
-        let mut row = MibIpforwardRow {
-            dw_forward_dest: 0,
-            dw_forward_mask: 0,
-            dw_forward_policy: 0,
-            dw_forward_next_hop: 0,
-            dw_forward_if_index: 0,
-            dw_forward_type: 0,
-            dw_forward_proto: 0,
-            dw_forward_age: 0,
-            dw_forward_next_hop_as: 0,
-            dw_forward_metric1: 0,
-            dw_forward_metric2: 0,
-            dw_forward_metric3: 0,
-            dw_forward_metric4: 0,
-            dw_forward_metric5: 0,
-        };
-        let dest_nbo = u32::from_ne_bytes(dest.octets());
-        let rc = unsafe { GetBestRoute(dest_nbo, 0, &mut row) };
-        if rc != 0 {
-            return Err(std::io::Error::from_raw_os_error(rc as i32));
-        }
-        Ok((
-            Ipv4Addr::from(row.dw_forward_next_hop.to_ne_bytes()),
-            row.dw_forward_if_index,
-        ))
     }
 
     pub struct WintunLib {
@@ -2157,6 +2348,7 @@ pub mod wintun {
     pub(crate) struct OpenedWintun {
         pub(crate) from_os: tokio::sync::mpsc::Receiver<Vec<u8>>,
         pub(crate) to_os: tokio::sync::mpsc::Sender<Vec<u8>>,
+        pub(crate) luid: u64,
         pub(crate) if_index: u32,
         pub(crate) driver: WintunDriver,
     }
@@ -2303,76 +2495,780 @@ pub mod wintun {
         Ok(OpenedWintun {
             from_os: from_os_rx,
             to_os: to_os_tx,
+            luid,
             if_index,
             driver,
         })
     }
 }
 
+/// Native Windows IP Helper (`iphlpapi.dll`) interface and route configuration.
+/// Eliminates spawning `netsh.exe` processes, removes Windows locale dependencies, sets low
+/// interface metric (`5`) to mitigate Windows SMHNR DNS/route preference leaks, and supports
+/// both IPv4 and IPv6 host bypass routes via `GetBestRoute2`.
+// shortcut: WFP dynamic kill-switch filters require an isolated elevated VM for safe live
+// verification; enforce route isolation via low-metric iphlpapi routes + crash-recovery journal.
+#[cfg(windows)]
+mod iphlpapi_native {
+    use super::{PeerBypassEntry, Result};
+    use crate::error::AetherError;
+    use ipnet::{Ipv4Net, Ipv6Net};
+    use std::ffi::c_void;
+    use std::mem::{align_of, offset_of, size_of};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    const AF_UNSPEC: u16 = 0;
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    const MIB_IPPROTO_NETMGMT: u32 = 3;
+    const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
+    const ERROR_NOT_FOUND: u32 = 1168;
+    const TUN_INTERFACE_METRIC: u32 = 5;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockaddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockaddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union SockaddrInet {
+        ipv4: SockaddrIn,
+        ipv6: SockaddrIn6,
+        si_family: u16,
+    }
+
+    impl SockaddrInet {
+        fn zeroed() -> Self {
+            unsafe { std::mem::zeroed() }
+        }
+
+        fn from_ip(ip: IpAddr) -> Self {
+            match ip {
+                IpAddr::V4(v4) => Self {
+                    ipv4: SockaddrIn {
+                        sin_family: AF_INET,
+                        sin_port: 0,
+                        sin_addr: v4.octets(),
+                        sin_zero: [0; 8],
+                    },
+                },
+                IpAddr::V6(v6) => Self {
+                    ipv6: SockaddrIn6 {
+                        sin6_family: AF_INET6,
+                        sin6_port: 0,
+                        sin6_flowinfo: 0,
+                        sin6_addr: v6.octets(),
+                        sin6_scope_id: 0,
+                    },
+                },
+            }
+        }
+
+        fn to_ip(self) -> Option<IpAddr> {
+            unsafe {
+                match self.si_family {
+                    AF_INET => Some(IpAddr::V4(Ipv4Addr::from(self.ipv4.sin_addr))),
+                    AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from(self.ipv6.sin6_addr))),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IpAddressPrefix {
+        prefix: SockaddrInet,
+        prefix_length: u8,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct MibUnicastIpaddressRow {
+        address: SockaddrInet,
+        interface_luid: u64,
+        interface_index: u32,
+        prefix_origin: u32,
+        suffix_origin: u32,
+        valid_lifetime: u32,
+        preferred_lifetime: u32,
+        on_link_prefix_length: u8,
+        skip_as_source: u8,
+        dad_state: u32,
+        scope_id: u32,
+        creation_time_stamp: i64,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct MibIpinterfaceRow {
+        family: u16,
+        interface_luid: u64,
+        interface_index: u32,
+        max_reassembly_size: u32,
+        interface_identifier: u64,
+        min_router_advertisement_interval: u32,
+        max_router_advertisement_interval: u32,
+        advertising_enabled: u8,
+        forwarding_enabled: u8,
+        weak_host_send: u8,
+        weak_host_receive: u8,
+        use_automatic_metric: u8,
+        use_neighbor_unreachability_detection: u8,
+        managed_address_configuration_supported: u8,
+        other_stateful_configuration_supported: u8,
+        advertise_default_route: u8,
+        router_discovery_behavior: i32,
+        dad_transmits: u32,
+        base_reachable_time: u32,
+        retransmit_time: u32,
+        path_mtu_discovery_timeout: u32,
+        link_local_address_behavior: i32,
+        link_local_address_timeout: u32,
+        zone_indices: [u32; 16],
+        site_prefix_length: u32,
+        metric: u32,
+        nl_mtu: u32,
+        connected: u8,
+        supports_wake_up_patterns: u8,
+        supports_neighbor_discovery: u8,
+        supports_router_discovery: u8,
+        reachable_time: u32,
+        transmit_offload: u8,
+        receive_offload: u8,
+        disable_default_routes: u8,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct MibIpforwardRow2 {
+        interface_luid: u64,
+        interface_index: u32,
+        destination_prefix: IpAddressPrefix,
+        next_hop: SockaddrInet,
+        site_prefix_length: u8,
+        valid_lifetime: u32,
+        preferred_lifetime: u32,
+        metric: u32,
+        protocol: u32,
+        loopback: u8,
+        autoconfigure_address: u8,
+        publish: u8,
+        immortal: u8,
+        age: u32,
+        origin: u32,
+    }
+
+    // Verified against Windows SDK 10.0.26100.0 netioapi.h / ws2ipdef.h.
+    const _: () = {
+        assert!(size_of::<SockaddrIn>() == 16);
+        assert!(size_of::<SockaddrIn6>() == 28);
+        assert!(size_of::<SockaddrInet>() == 28);
+        assert!(align_of::<SockaddrInet>() == 4);
+        assert!(size_of::<IpAddressPrefix>() == 32);
+        assert!(offset_of!(IpAddressPrefix, prefix_length) == 28);
+        assert!(size_of::<MibUnicastIpaddressRow>() == 80);
+        assert!(align_of::<MibUnicastIpaddressRow>() == 8);
+        assert!(offset_of!(MibUnicastIpaddressRow, interface_luid) == 32);
+        assert!(offset_of!(MibUnicastIpaddressRow, interface_index) == 40);
+        assert!(offset_of!(MibUnicastIpaddressRow, on_link_prefix_length) == 60);
+        assert!(offset_of!(MibUnicastIpaddressRow, creation_time_stamp) == 72);
+        assert!(size_of::<MibIpinterfaceRow>() == 168);
+        assert!(align_of::<MibIpinterfaceRow>() == 8);
+        assert!(offset_of!(MibIpinterfaceRow, interface_luid) == 8);
+        assert!(offset_of!(MibIpinterfaceRow, interface_index) == 16);
+        assert!(offset_of!(MibIpinterfaceRow, use_automatic_metric) == 44);
+        assert!(offset_of!(MibIpinterfaceRow, metric) == 148);
+        assert!(offset_of!(MibIpinterfaceRow, nl_mtu) == 152);
+        assert!(offset_of!(MibIpinterfaceRow, disable_default_routes) == 166);
+        assert!(size_of::<MibIpforwardRow2>() == 104);
+        assert!(align_of::<MibIpforwardRow2>() == 8);
+        assert!(offset_of!(MibIpforwardRow2, interface_index) == 8);
+        assert!(offset_of!(MibIpforwardRow2, destination_prefix) == 12);
+        assert!(offset_of!(MibIpforwardRow2, next_hop) == 44);
+        assert!(offset_of!(MibIpforwardRow2, site_prefix_length) == 72);
+        assert!(offset_of!(MibIpforwardRow2, metric) == 84);
+        assert!(offset_of!(MibIpforwardRow2, protocol) == 88);
+        assert!(offset_of!(MibIpforwardRow2, loopback) == 92);
+        assert!(offset_of!(MibIpforwardRow2, age) == 96);
+    };
+
+    type MibChangeCallback = unsafe extern "system" fn(*const c_void, *const c_void, u32);
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn InitializeUnicastIpAddressEntry(row: *mut MibUnicastIpaddressRow);
+        fn CreateUnicastIpAddressEntry(row: *const MibUnicastIpaddressRow) -> u32;
+        fn InitializeIpInterfaceEntry(row: *mut MibIpinterfaceRow);
+        fn GetIpInterfaceEntry(row: *mut MibIpinterfaceRow) -> u32;
+        fn SetIpInterfaceEntry(row: *mut MibIpinterfaceRow) -> u32;
+        fn InitializeIpForwardEntry(row: *mut MibIpforwardRow2);
+        fn CreateIpForwardEntry2(row: *const MibIpforwardRow2) -> u32;
+        fn DeleteIpForwardEntry2(row: *const MibIpforwardRow2) -> u32;
+        fn GetBestRoute2(
+            interface_luid: *const u64,
+            interface_index: u32,
+            source_address: *const SockaddrInet,
+            destination_address: *const SockaddrInet,
+            address_sort_options: u32,
+            best_route: *mut MibIpforwardRow2,
+            best_source_address: *mut SockaddrInet,
+        ) -> u32;
+        fn NotifyIpInterfaceChange(
+            family: u16,
+            callback: MibChangeCallback,
+            caller_context: *const c_void,
+            initial_notification: u8,
+            notification_handle: *mut *mut c_void,
+        ) -> u32;
+        fn NotifyRouteChange2(
+            family: u16,
+            callback: MibChangeCallback,
+            caller_context: *const c_void,
+            initial_notification: u8,
+            notification_handle: *mut *mut c_void,
+        ) -> u32;
+        fn CancelMibChangeNotify2(notification_handle: *mut c_void) -> u32;
+    }
+
+    fn os_err(op: &str, code: u32) -> AetherError {
+        AetherError::Io(std::io::Error::new(
+            std::io::Error::from_raw_os_error(code as i32).kind(),
+            format!("{op} failed (win32 error {code})"),
+        ))
+    }
+
+    fn add_unicast_addr(luid: u64, ip: IpAddr, prefix_len: u8) -> Result<()> {
+        let mut row: MibUnicastIpaddressRow = unsafe { std::mem::zeroed() };
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.interface_luid = luid;
+        row.address = SockaddrInet::from_ip(ip);
+        row.on_link_prefix_length = prefix_len;
+        row.dad_state = 4; // IpDadStatePreferred
+
+        // Newly created WinTun adapters can take a brief moment to bind to TCP/IP.
+        let mut last_rc = 0u32;
+        for attempt in 0..5 {
+            let rc = unsafe { CreateUnicastIpAddressEntry(&row) };
+            if rc == 0 || rc == ERROR_OBJECT_ALREADY_EXISTS {
+                return Ok(());
+            }
+            last_rc = rc;
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        Err(os_err("CreateUnicastIpAddressEntry", last_rc))
+    }
+
+    fn set_interface_mtu_and_metric(luid: u64, family: u16, mtu: u16) -> Result<()> {
+        let mut row: MibIpinterfaceRow = unsafe { std::mem::zeroed() };
+        unsafe { InitializeIpInterfaceEntry(&mut row) };
+        row.family = family;
+        row.interface_luid = luid;
+        let rc = unsafe { GetIpInterfaceEntry(&mut row) };
+        if rc != 0 {
+            return Err(os_err("GetIpInterfaceEntry", rc));
+        }
+        // Per MSDN SetIpInterfaceEntry contract, SitePrefixLength must be 0 for IPv4.
+        if family == AF_INET {
+            row.site_prefix_length = 0;
+        }
+        row.nl_mtu = mtu as u32;
+        row.use_automatic_metric = 0;
+        row.metric = TUN_INTERFACE_METRIC;
+        let rc = unsafe { SetIpInterfaceEntry(&mut row) };
+        if rc != 0 {
+            return Err(os_err("SetIpInterfaceEntry", rc));
+        }
+        Ok(())
+    }
+
+    fn build_route_row(
+        luid: Option<u64>,
+        if_index: u32,
+        dest: IpAddr,
+        prefix_len: u8,
+        next_hop: IpAddr,
+        metric: u32,
+    ) -> MibIpforwardRow2 {
+        let mut row: MibIpforwardRow2 = unsafe { std::mem::zeroed() };
+        unsafe { InitializeIpForwardEntry(&mut row) };
+        if let Some(l) = luid {
+            row.interface_luid = l;
+        }
+        row.interface_index = if_index;
+        row.destination_prefix = IpAddressPrefix {
+            prefix: SockaddrInet::from_ip(dest),
+            prefix_length: prefix_len,
+        };
+        row.next_hop = SockaddrInet::from_ip(next_hop);
+        row.metric = metric;
+        row.protocol = MIB_IPPROTO_NETMGMT;
+        row
+    }
+
+    fn add_route(row: &MibIpforwardRow2) -> Result<()> {
+        let rc = unsafe { CreateIpForwardEntry2(row) };
+        if rc == 0 || rc == ERROR_OBJECT_ALREADY_EXISTS {
+            Ok(())
+        } else {
+            Err(os_err("CreateIpForwardEntry2", rc))
+        }
+    }
+
+    fn del_route(row: &MibIpforwardRow2) {
+        let rc = unsafe { DeleteIpForwardEntry2(row) };
+        if rc != 0 && rc != ERROR_NOT_FOUND {
+            log::debug!("DeleteIpForwardEntry2 returned win32 error {rc}");
+        }
+    }
+
+    pub(super) fn configure_interface(
+        luid: u64,
+        mtu: u16,
+        ipv4: &str,
+        ipv6: Option<&str>,
+    ) -> Result<()> {
+        let net: Ipv4Net = ipv4
+            .parse()
+            .map_err(|_| AetherError::Other(format!("invalid --tun-ipv4 '{ipv4}'")))?;
+        add_unicast_addr(luid, IpAddr::V4(net.addr()), net.prefix_len())?;
+        set_interface_mtu_and_metric(luid, AF_INET, mtu)?;
+
+        if let Some(raw_v6) = ipv6 {
+            let v6: Ipv6Net = raw_v6
+                .parse()
+                .map_err(|_| AetherError::Other(format!("invalid --tun-ipv6 '{raw_v6}'")))?;
+            add_unicast_addr(luid, IpAddr::V6(v6.addr()), v6.prefix_len())?;
+            set_interface_mtu_and_metric(luid, AF_INET6, mtu)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_split_routes(luid: u64, if_index: u32, has_v6: bool) -> Result<()> {
+        let v4_a = build_route_row(
+            Some(luid),
+            if_index,
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            1,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            TUN_INTERFACE_METRIC,
+        );
+        let v4_b = build_route_row(
+            Some(luid),
+            if_index,
+            IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)),
+            1,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            TUN_INTERFACE_METRIC,
+        );
+        add_route(&v4_a)?;
+        if let Err(e) = add_route(&v4_b) {
+            del_route(&v4_a);
+            return Err(e);
+        }
+        if has_v6 {
+            let v6_a = build_route_row(
+                Some(luid),
+                if_index,
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                1,
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                TUN_INTERFACE_METRIC,
+            );
+            let v6_b = build_route_row(
+                Some(luid),
+                if_index,
+                IpAddr::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)),
+                1,
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                TUN_INTERFACE_METRIC,
+            );
+            if let Err(e) = add_route(&v6_a) {
+                del_route(&v4_a);
+                del_route(&v4_b);
+                return Err(e);
+            }
+            if let Err(e) = add_route(&v6_b) {
+                del_route(&v6_a);
+                del_route(&v4_a);
+                del_route(&v4_b);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_split_routes_by_index(if_index: u32, has_v6: bool) {
+        for dest in [
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)),
+        ] {
+            let row = build_route_row(
+                None,
+                if_index,
+                dest,
+                1,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                TUN_INTERFACE_METRIC,
+            );
+            del_route(&row);
+        }
+        if has_v6 {
+            for dest in [
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                IpAddr::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)),
+            ] {
+                let row = build_route_row(
+                    None,
+                    if_index,
+                    dest,
+                    1,
+                    IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    TUN_INTERFACE_METRIC,
+                );
+                del_route(&row);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn best_route(peer: IpAddr) -> Result<(IpAddr, u32)> {
+        let dst = SockaddrInet::from_ip(peer);
+        let mut best: MibIpforwardRow2 = unsafe { std::mem::zeroed() };
+        let mut best_src = SockaddrInet::zeroed();
+        let rc = unsafe {
+            GetBestRoute2(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &dst,
+                0,
+                &mut best,
+                &mut best_src,
+            )
+        };
+        if rc != 0 {
+            return Err(os_err("GetBestRoute2", rc));
+        }
+        let next_hop = best.next_hop.to_ip().unwrap_or(match peer {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        });
+        Ok((next_hop, best.interface_index))
+    }
+
+    pub(super) fn install_peer_bypass(
+        tun_if_index: u32,
+        peer: IpAddr,
+    ) -> Result<Option<PeerBypassEntry>> {
+        let dst = SockaddrInet::from_ip(peer);
+        let mut best: MibIpforwardRow2 = unsafe { std::mem::zeroed() };
+        let mut best_src = SockaddrInet::zeroed();
+        let rc = unsafe {
+            GetBestRoute2(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &dst,
+                0,
+                &mut best,
+                &mut best_src,
+            )
+        };
+        if rc != 0 {
+            return Err(os_err("GetBestRoute2", rc));
+        }
+        if best.interface_index == tun_if_index {
+            return Err(AetherError::Other(format!(
+                "best route for {peer} already points into TUN ifIndex {tun_if_index}; refusing routing loop"
+            )));
+        }
+        let next_hop = best.next_hop.to_ip().unwrap_or(match peer {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        });
+        let prefix_len = if peer.is_ipv6() { 128 } else { 32 };
+        let row = build_route_row(
+            Some(best.interface_luid),
+            best.interface_index,
+            peer,
+            prefix_len,
+            next_hop,
+            TUN_INTERFACE_METRIC,
+        );
+        add_route(&row)?;
+        Ok(Some(PeerBypassEntry {
+            peer,
+            gateway: Some(next_hop.to_string()),
+            dev_or_index: Some(best.interface_index.to_string()),
+        }))
+    }
+
+    pub(super) fn remove_peer_bypass_entry(entry: &PeerBypassEntry) {
+        let Some(if_index) = entry
+            .dev_or_index
+            .as_deref()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return;
+        };
+        let next_hop = entry
+            .gateway
+            .as_deref()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .unwrap_or(match entry.peer {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            });
+        let prefix_len = if entry.peer.is_ipv6() { 128 } else { 32 };
+        let row = build_route_row(
+            None,
+            if_index,
+            entry.peer,
+            prefix_len,
+            next_hop,
+            TUN_INTERFACE_METRIC,
+        );
+        del_route(&row);
+    }
+
+    pub(super) const POWER_NONE: u32 = 0;
+    pub(super) const POWER_SUSPEND: u32 = 1;
+    pub(super) const POWER_RESUME: u32 = 2;
+
+    struct WinMonitorCtx {
+        notify: Arc<Notify>,
+        power_event: Arc<AtomicU32>,
+    }
+
+    unsafe extern "system" fn mib_change_cb(
+        caller_context: *const c_void,
+        _row: *const c_void,
+        _notification_type: u32,
+    ) {
+        if !caller_context.is_null() {
+            let ctx = &*(caller_context as *const WinMonitorCtx);
+            ctx.notify.notify_one();
+        }
+    }
+
+    const DEVICE_NOTIFY_CALLBACK: u32 = 2;
+    const PBT_APMSUSPEND: u32 = 4;
+    const PBT_APMRESUMESUSPEND: u32 = 7;
+    const PBT_APMRESUMEAUTOMATIC: u32 = 18;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    type PowerCallbackFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> u32;
+    type PowerRegisterFn = unsafe extern "system" fn(u32, *const c_void, *mut *mut c_void) -> u32;
+    type PowerUnregisterFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct DeviceNotifySubscribeParameters {
+        callback: PowerCallbackFn,
+        context: *mut c_void,
+    }
+
+    unsafe extern "system" fn power_change_cb(
+        context: *mut c_void,
+        event_type: u32,
+        _setting: *mut c_void,
+    ) -> u32 {
+        if !context.is_null() {
+            let ctx = &*(context as *const WinMonitorCtx);
+            match event_type {
+                PBT_APMSUSPEND => {
+                    ctx.power_event.store(POWER_SUSPEND, Ordering::Release);
+                    ctx.notify.notify_one();
+                }
+                PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
+                    ctx.power_event.store(POWER_RESUME, Ordering::Release);
+                    ctx.notify.notify_one();
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+
+    pub(super) struct WinNetEventGuard {
+        iface_handle: *mut c_void,
+        route_handle: *mut c_void,
+        power_handle: *mut c_void,
+        power_module: *mut c_void,
+        power_unregister: Option<PowerUnregisterFn>,
+        ctx_raw: *mut WinMonitorCtx,
+    }
+
+    unsafe impl Send for WinNetEventGuard {}
+    unsafe impl Sync for WinNetEventGuard {}
+
+    impl WinNetEventGuard {
+        pub(super) fn register(notify: Arc<Notify>, power_event: Arc<AtomicU32>) -> (Self, bool) {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+                fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+            }
+
+            let ctx_raw = Box::into_raw(Box::new(WinMonitorCtx {
+                notify,
+                power_event,
+            }));
+            let mut iface_handle: *mut c_void = std::ptr::null_mut();
+            let mut route_handle: *mut c_void = std::ptr::null_mut();
+            let mut active = false;
+
+            unsafe {
+                if NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    mib_change_cb,
+                    ctx_raw.cast::<c_void>(),
+                    0,
+                    &mut iface_handle,
+                ) == 0
+                {
+                    active = true;
+                } else {
+                    iface_handle = std::ptr::null_mut();
+                }
+
+                if NotifyRouteChange2(
+                    AF_UNSPEC,
+                    mib_change_cb,
+                    ctx_raw.cast::<c_void>(),
+                    0,
+                    &mut route_handle,
+                ) == 0
+                {
+                    active = true;
+                } else {
+                    route_handle = std::ptr::null_mut();
+                }
+            }
+
+            // Load powrprof.dll safely from System32 so suspend/resume events wake the monitor.
+            let mut power_handle: *mut c_void = std::ptr::null_mut();
+            let mut power_unregister: Option<PowerUnregisterFn> = None;
+            let wide: Vec<u16> = "powrprof.dll".encode_utf16().chain(Some(0)).collect();
+            let power_module =
+                unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if !power_module.is_null() {
+                let reg_ptr = unsafe {
+                    GetProcAddress(
+                        power_module,
+                        c"PowerRegisterSuspendResumeNotification"
+                            .as_ptr()
+                            .cast::<u8>(),
+                    )
+                };
+                let unreg_ptr = unsafe {
+                    GetProcAddress(
+                        power_module,
+                        c"PowerUnregisterSuspendResumeNotification"
+                            .as_ptr()
+                            .cast::<u8>(),
+                    )
+                };
+                if !reg_ptr.is_null() && !unreg_ptr.is_null() {
+                    let reg_fn: PowerRegisterFn = unsafe { std::mem::transmute_copy(&reg_ptr) };
+                    let unreg_fn: PowerUnregisterFn =
+                        unsafe { std::mem::transmute_copy(&unreg_ptr) };
+                    let params = DeviceNotifySubscribeParameters {
+                        callback: power_change_cb,
+                        context: ctx_raw.cast::<c_void>(),
+                    };
+                    let rc = unsafe {
+                        reg_fn(
+                            DEVICE_NOTIFY_CALLBACK,
+                            (&params as *const DeviceNotifySubscribeParameters).cast::<c_void>(),
+                            &mut power_handle,
+                        )
+                    };
+                    if rc == 0 && !power_handle.is_null() {
+                        power_unregister = Some(unreg_fn);
+                    } else {
+                        power_handle = std::ptr::null_mut();
+                    }
+                }
+            }
+
+            (
+                Self {
+                    iface_handle,
+                    route_handle,
+                    power_handle,
+                    power_module,
+                    power_unregister,
+                    ctx_raw,
+                },
+                active,
+            )
+        }
+    }
+
+    impl Drop for WinNetEventGuard {
+        fn drop(&mut self) {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn FreeLibrary(module: *mut c_void) -> i32;
+            }
+
+            // Cancel all OS notification handles BEFORE freeing `ctx_raw` so no callback can run
+            // concurrently with or after the Box deallocation.
+            unsafe {
+                if !self.iface_handle.is_null() {
+                    let _ = CancelMibChangeNotify2(self.iface_handle);
+                    self.iface_handle = std::ptr::null_mut();
+                }
+                if !self.route_handle.is_null() {
+                    let _ = CancelMibChangeNotify2(self.route_handle);
+                    self.route_handle = std::ptr::null_mut();
+                }
+                if !self.power_handle.is_null() {
+                    if let Some(unreg) = self.power_unregister {
+                        let _ = unreg(self.power_handle);
+                    }
+                    self.power_handle = std::ptr::null_mut();
+                }
+                if !self.power_module.is_null() {
+                    FreeLibrary(self.power_module);
+                    self.power_module = std::ptr::null_mut();
+                }
+                if !self.ctx_raw.is_null() {
+                    drop(Box::from_raw(self.ctx_raw));
+                    self.ctx_raw = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 struct WindowsRouteBackend {
+    luid: u64,
     if_index: u32,
-}
-
-#[cfg(windows)]
-fn windows_netsh_path() -> std::io::Result<std::path::PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
-    }
-
-    let mut buf = vec![0u16; 260];
-    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-    if len == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let len = if (len as usize) > buf.len() {
-        buf.resize(len as usize, 0);
-        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-        if n == 0 || (n as usize) > buf.len() {
-            return Err(std::io::Error::last_os_error());
-        }
-        n as usize
-    } else {
-        len as usize
-    };
-    let sys_dir = OsString::from_wide(&buf[..len]);
-    let netsh_exe = std::path::PathBuf::from(sys_dir).join("netsh.exe");
-    if !netsh_exe.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("system netsh not found at {}", netsh_exe.display()),
-        ));
-    }
-    Ok(netsh_exe)
-}
-
-#[cfg(windows)]
-fn netsh(args: &[&str]) -> Result<String> {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // Resolve System32\netsh.exe directly so elevated --tun cannot be CWD-hijacked.
-    let exe = windows_netsh_path().map_err(AetherError::Io)?;
-    let out = std::process::Command::new(&exe)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(AetherError::Io)?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        Err(AetherError::Other(format!(
-            "netsh {} failed: {detail}",
-            args.join(" ")
-        )))
-    }
 }
 
 #[cfg(windows)]
@@ -2384,212 +3280,27 @@ impl RouteBackend for WindowsRouteBackend {
         ipv4: &str,
         ipv6: Option<&str>,
     ) -> Result<()> {
-        let net: Ipv4Net = ipv4
-            .parse()
-            .map_err(|_| AetherError::Other(format!("invalid --tun-ipv4 '{ipv4}'")))?;
-        let idx = format!("name={}", self.if_index);
-        let iface = format!("interface={}", self.if_index);
-        let addr = format!("address={}", net.addr());
-        let mask = format!("mask={}", net.netmask());
-        let mtu_arg = format!("mtu={mtu}");
-
-        // Newly created WinTun adapters can take a brief moment to bind to TCP/IP.
-        let mut last_err = None;
-        for attempt in 0..5 {
-            match netsh(&[
-                "interface",
-                "ipv4",
-                "set",
-                "address",
-                &idx,
-                "source=static",
-                &addr,
-                &mask,
-                "store=active",
-            ]) {
-                Ok(_) => {
-                    last_err = None;
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 4 {
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                }
-            }
-        }
-        if let Some(e) = last_err {
-            return Err(e);
-        }
-
-        netsh(&[
-            "interface",
-            "ipv4",
-            "set",
-            "subinterface",
-            &iface,
-            &mtu_arg,
-            "store=active",
-        ])?;
-
-        if let Some(v6) = ipv6 {
-            let v6_addr = format!("address={v6}");
-            netsh(&[
-                "interface",
-                "ipv6",
-                "add",
-                "address",
-                &iface,
-                &v6_addr,
-                "store=active",
-            ])?;
-            netsh(&[
-                "interface",
-                "ipv6",
-                "set",
-                "subinterface",
-                &iface,
-                &mtu_arg,
-                "store=active",
-            ])?;
-        }
-        Ok(())
+        iphlpapi_native::configure_interface(self.luid, mtu, ipv4, ipv6)
     }
 
     fn install_default_split_routes(&self, _name: &str, has_v6: bool) -> Result<()> {
-        let iface = format!("interface={}", self.if_index);
-        let add = |fam: &str, pfx: &str, nh: &str| {
-            netsh(&[
-                "interface",
-                fam,
-                "add",
-                "route",
-                pfx,
-                &iface,
-                nh,
-                "metric=5",
-                "store=active",
-            ])
-        };
-        add("ipv4", "0.0.0.0/1", "nexthop=0.0.0.0")?;
-        if let Err(e) = add("ipv4", "128.0.0.0/1", "nexthop=0.0.0.0") {
-            let _ = netsh(&[
-                "interface",
-                "ipv4",
-                "delete",
-                "route",
-                "0.0.0.0/1",
-                &iface,
-                "nexthop=0.0.0.0",
-                "store=active",
-            ]);
-            return Err(e);
-        }
-        if has_v6 {
-            if let Err(e) = add("ipv6", "::/1", "nexthop=::") {
-                self.remove_default_split_routes("", false);
-                return Err(e);
-            }
-            if let Err(e) = add("ipv6", "8000::/1", "nexthop=::") {
-                let _ = netsh(&[
-                    "interface",
-                    "ipv6",
-                    "delete",
-                    "route",
-                    "::/1",
-                    &iface,
-                    "nexthop=::",
-                    "store=active",
-                ]);
-                self.remove_default_split_routes("", false);
-                return Err(e);
-            }
-        }
-        Ok(())
+        iphlpapi_native::install_split_routes(self.luid, self.if_index, has_v6)
     }
 
     fn remove_default_split_routes(&self, _name: &str, has_v6: bool) {
-        let iface = format!("interface={}", self.if_index);
-        for pfx in ["0.0.0.0/1", "128.0.0.0/1"] {
-            let _ = netsh(&[
-                "interface",
-                "ipv4",
-                "delete",
-                "route",
-                pfx,
-                &iface,
-                "nexthop=0.0.0.0",
-                "store=active",
-            ]);
-        }
-        if has_v6 {
-            for pfx in ["::/1", "8000::/1"] {
-                let _ = netsh(&[
-                    "interface",
-                    "ipv6",
-                    "delete",
-                    "route",
-                    pfx,
-                    &iface,
-                    "nexthop=::",
-                    "store=active",
-                ]);
-            }
-        }
+        iphlpapi_native::remove_split_routes_by_index(self.if_index, has_v6);
     }
 
     fn install_peer_bypass(&self, peer: IpAddr) -> Result<Option<PeerBypassEntry>> {
-        let IpAddr::V4(v4) = peer else {
-            return Err(AetherError::Other(
-                "Windows IPv6 host bypass route is not automated yet; pass --tun-no-route or use an IPv4 outer peer with --tun-ipv6"
-                    .to_string(),
-            ));
-        };
-        let (gw, orig_if) = wintun::best_v4_route(v4).map_err(AetherError::Io)?;
-        if orig_if == self.if_index {
-            return Err(AetherError::Other(format!(
-                "best route for {v4} already points into TUN ifIndex {}; refusing routing loop",
-                self.if_index
-            )));
-        }
-        let prefix = format!("{v4}/32");
-        let iface = format!("interface={orig_if}");
-        let nh = format!("nexthop={gw}");
-        netsh(&[
-            "interface",
-            "ipv4",
-            "add",
-            "route",
-            &prefix,
-            &iface,
-            &nh,
-            "metric=5",
-            "store=active",
-        ])?;
-        Ok(Some(PeerBypassEntry {
-            peer,
-            gateway: Some(gw.to_string()),
-            dev_or_index: Some(orig_if.to_string()),
-        }))
+        iphlpapi_native::install_peer_bypass(self.if_index, peer)
     }
 
     fn remove_peer_bypass(&self, entry: &PeerBypassEntry) {
-        let IpAddr::V4(v4) = entry.peer else {
-            return;
-        };
-        let Some(ref idx) = entry.dev_or_index else {
-            return;
-        };
-        let prefix = format!("{v4}/32");
-        let iface = format!("interface={idx}");
-        let nh = entry.gateway.as_ref().map(|g| format!("nexthop={g}"));
-        let mut args = vec!["interface", "ipv4", "delete", "route", &prefix, &iface];
-        if let Some(ref nh) = nh {
-            args.push(nh);
-        }
-        args.push("store=active");
-        let _ = netsh(&args);
+        iphlpapi_native::remove_peer_bypass_entry(entry);
+    }
+
+    fn os_if_index(&self) -> Option<u32> {
+        Some(self.if_index)
     }
 }
 
@@ -2606,6 +3317,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
             _driver: Box::new(opened.driver),
         },
         Box::new(WindowsRouteBackend {
+            luid: opened.luid,
             if_index: opened.if_index,
         }),
     ))
@@ -2733,19 +3445,80 @@ pub fn spawn_net_monitor_for(
     let (tx, rx) = watch::channel(initial.clone());
     let task = crate::context::spawn(async move {
         let mut last = initial;
-        let poll = interval.max(Duration::from_millis(500));
-        loop {
-            tokio::time::sleep(poll).await;
-            let current = local_egress_snapshot_for(peer);
-            if current != last {
-                log::info!(
-                    "[*] network interface change detected: {:?} -> {:?}",
-                    last,
-                    current
-                );
-                last = current.clone();
-                if tx.send(current).is_err() {
-                    break;
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::AtomicU32;
+            use tokio::sync::Notify;
+
+            let notify = Arc::new(Notify::new());
+            let power_event = Arc::new(AtomicU32::new(iphlpapi_native::POWER_NONE));
+            let (_guard, os_events_active) = iphlpapi_native::WinNetEventGuard::register(
+                Arc::clone(&notify),
+                Arc::clone(&power_event),
+            );
+            // When kernel MIB notifications are registered, drop the fallback timer to 15s
+            // so the monitor consumes near-zero CPU while idle yet still reacts instantaneously.
+            let fallback_poll = if os_events_active {
+                interval.max(Duration::from_secs(15))
+            } else {
+                interval.max(Duration::from_millis(500))
+            };
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => {
+                        // Brief coalesce window for multi-event NIC transitions (link + IP + route).
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    _ = tokio::time::sleep(fallback_poll) => {}
+                }
+                let pwr = power_event.swap(iphlpapi_native::POWER_NONE, Ordering::AcqRel);
+                if pwr == iphlpapi_native::POWER_SUSPEND {
+                    log::info!("[*] system entering sleep/suspend");
+                    if let Some(ctx) = crate::context::current() {
+                        ctx.notify_power_state(true);
+                    }
+                } else if pwr == iphlpapi_native::POWER_RESUME {
+                    log::info!("[*] system resumed from sleep; re-checking egress network");
+                    if let Some(ctx) = crate::context::current() {
+                        ctx.notify_power_state(false);
+                        ctx.notify_network_changed(None);
+                    }
+                }
+                let current = local_egress_snapshot_for(peer);
+                if current != last {
+                    log::info!(
+                        "[*] network interface change detected: {:?} -> {:?}",
+                        last,
+                        current
+                    );
+                    last = current.clone();
+                    if tx.send(current).is_err() {
+                        break;
+                    }
+                } else if pwr == iphlpapi_native::POWER_RESUME {
+                    // Force watchers to observe wake-from-sleep even when the DHCP IP stayed the same.
+                    if tx.send(current).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let poll = interval.max(Duration::from_millis(500));
+            loop {
+                tokio::time::sleep(poll).await;
+                let current = local_egress_snapshot_for(peer);
+                if current != last {
+                    log::info!(
+                        "[*] network interface change detected: {:?} -> {:?}",
+                        last,
+                        current
+                    );
+                    last = current.clone();
+                    if tx.send(current).is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -2910,6 +3683,10 @@ mod tests {
 
         fn remove_peer_bypass(&self, entry: &PeerBypassEntry) {
             self.state.lock().bypasses_removed.push(entry.peer);
+        }
+
+        fn persists_journal(&self) -> bool {
+            false
         }
     }
 
@@ -3445,20 +4222,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_netsh_resolves_absolute_system32_binary() {
-        let path = windows_netsh_path().expect("resolve System32\\netsh.exe");
-        assert!(is_local_drive_abs_path(&path.to_string_lossy()));
-        assert!(path.is_file());
-        assert!(path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("netsh.exe")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_best_v4_route_resolves_gateway_and_if_index() {
-        if let Ok((gw, if_index)) = wintun::best_v4_route(Ipv4Addr::new(1, 1, 1, 1)) {
+    fn windows_best_route2_resolves_gateway_and_if_index() {
+        if let Ok((gw, if_index)) = iphlpapi_native::best_route(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+        {
             assert_ne!(if_index, 0);
             assert!(!gw.is_loopback());
         }
@@ -3670,5 +4436,43 @@ mod tests {
             }
             let _ = clamp_tcp_syn_mss(&mut bad, 1280);
         }
+    }
+
+    #[test]
+    fn tun_journal_roundtrip_and_live_pid_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-journal-test-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(TUN_JOURNAL_FILE);
+        let j = TunJournal {
+            pid: std::process::id(),
+            tun_name: "aether0".to_string(),
+            has_v6: true,
+            if_index: Some(42),
+            peer: Some("162.159.198.1".to_string()),
+            peer_gateway: Some("192.168.1.1".to_string()),
+            peer_dev_or_index: Some("12".to_string()),
+        };
+        write_tun_journal_to(&path, &j).expect("write journal");
+        let loaded = read_tun_journal_from(&path)
+            .expect("read journal")
+            .expect("present");
+        assert_eq!(loaded, j);
+        assert!(pid_is_alive(std::process::id()));
+        assert!(!pid_is_alive(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn net_monitor_spawns_and_aborts_cleanly_without_leak() {
+        let (rx, handle) = spawn_net_monitor(Duration::from_millis(500));
+        let _snap = rx.borrow().clone();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        handle.abort();
+        // Give abort a brief tick to run Drop on any OS notification guard.
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

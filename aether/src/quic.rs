@@ -298,14 +298,199 @@ impl Internals {
 type NetPacket = (u64, SocketAddr, SocketAddr, Vec<u8>);
 type NetBatch = Vec<NetPacket>;
 
-/// Raises Windows timer resolution to 1ms for the lifetime of an active QUIC session so BBR2
-/// `send_info.at` pacing sleeps do not quantize to 15.6ms OS scheduler ticks.
-struct WinTimerGuard;
+/// High-resolution pacing timer for Windows BBR2 `send_info.at` sleeps.
+/// Uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` on Windows 10 1803+
+/// so pacing achieves sub-millisecond precision without locking the global OS tick via
+/// `timeBeginPeriod(1)` (preserving CPU deep C-states / Modern Standby while idle).
+/// Falls back to `timeBeginPeriod(1)` only on legacy Windows versions that lack high-res timers.
+struct WinTimerGuard {
+    #[cfg(windows)]
+    inner: WinTimerBackend,
+}
+
+#[cfg(windows)]
+enum WinTimerBackend {
+    HighRes(WinHighResTimer),
+    LegacyPeriod,
+}
+
+#[cfg(windows)]
+struct WinHighResTimer {
+    timer: *mut std::ffi::c_void,
+    stop_event: *mut std::ffi::c_void,
+    seq: Arc<std::sync::atomic::AtomicU64>,
+    rx: tokio::sync::watch::Receiver<u64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WinHighResTimer {}
+#[cfg(windows)]
+unsafe impl Sync for WinHighResTimer {}
+
+#[cfg(windows)]
+impl WinHighResTimer {
+    fn try_new() -> Option<Self> {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateWaitableTimerExW(
+                attrs: *mut c_void,
+                name: *const u16,
+                flags: u32,
+                desired_access: u32,
+            ) -> *mut c_void;
+            fn CreateEventW(
+                attrs: *mut c_void,
+                manual_reset: i32,
+                initial_state: i32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn WaitForMultipleObjects(
+                count: u32,
+                handles: *const *mut c_void,
+                wait_all: i32,
+                timeout_ms: u32,
+            ) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                null_mut(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if timer.is_null() {
+            return None;
+        }
+        let stop_event = unsafe { CreateEventW(null_mut(), 1, 0, std::ptr::null()) };
+        if stop_event.is_null() {
+            unsafe { CloseHandle(timer) };
+            return None;
+        }
+
+        let seq = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let t_timer = timer as usize;
+        let t_stop = stop_event as usize;
+        let t_seq = Arc::clone(&seq);
+
+        let thread = match std::thread::Builder::new()
+            .name("aether-quic-pacer".to_string())
+            .spawn(move || {
+                let handles = [t_timer as *mut c_void, t_stop as *mut c_void];
+                loop {
+                    let rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    if rc == WAIT_OBJECT_0 {
+                        let current = t_seq.load(Ordering::Acquire);
+                        if tx.send(current).is_err() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }) {
+            Ok(h) => h,
+            Err(_) => {
+                unsafe {
+                    CloseHandle(timer);
+                    CloseHandle(stop_event);
+                }
+                return None;
+            }
+        };
+
+        Some(Self {
+            timer,
+            stop_event,
+            seq,
+            rx,
+            thread: Some(thread),
+        })
+    }
+
+    async fn sleep(&mut self, dur: Duration) {
+        use std::ffi::c_void;
+        use std::sync::atomic::Ordering;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetWaitableTimer(
+                timer: *mut c_void,
+                due_time: *const i64,
+                period: i32,
+                completion_routine: *const c_void,
+                arg: *mut c_void,
+                resume: i32,
+            ) -> i32;
+        }
+
+        let target = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -ticks_100ns;
+        let ok = unsafe {
+            SetWaitableTimer(
+                self.timer,
+                &due_time,
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 {
+            tokio::time::sleep(dur).await;
+            return;
+        }
+        let _ = self.rx.wait_for(|&v| v >= target).await;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinHighResTimer {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetEvent(handle: *mut c_void) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            SetEvent(self.stop_event);
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        unsafe {
+            CloseHandle(self.timer);
+            CloseHandle(self.stop_event);
+        }
+    }
+}
 
 impl WinTimerGuard {
     fn acquire() -> Self {
         #[cfg(windows)]
         {
+            if let Some(hr) = WinHighResTimer::try_new() {
+                return Self {
+                    inner: WinTimerBackend::HighRes(hr),
+                };
+            }
             #[link(name = "winmm")]
             extern "system" {
                 fn timeBeginPeriod(u_period: u32) -> u32;
@@ -313,8 +498,33 @@ impl WinTimerGuard {
             unsafe {
                 timeBeginPeriod(1);
             }
+            Self {
+                inner: WinTimerBackend::LegacyPeriod,
+            }
         }
-        Self
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    async fn sleep_pacing(&mut self, timeout: Option<Duration>) {
+        match timeout {
+            None => std::future::pending::<()>().await,
+            Some(d) if d.is_zero() => {}
+            Some(d) => {
+                #[cfg(windows)]
+                {
+                    if d <= Duration::from_millis(20) {
+                        if let WinTimerBackend::HighRes(ref mut hr) = self.inner {
+                            hr.sleep(d).await;
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(d).await;
+            }
+        }
     }
 }
 
@@ -322,12 +532,14 @@ impl Drop for WinTimerGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
         {
-            #[link(name = "winmm")]
-            extern "system" {
-                fn timeEndPeriod(u_period: u32) -> u32;
-            }
-            unsafe {
-                timeEndPeriod(1);
+            if matches!(self.inner, WinTimerBackend::LegacyPeriod) {
+                #[link(name = "winmm")]
+                extern "system" {
+                    fn timeEndPeriod(u_period: u32) -> u32;
+                }
+                unsafe {
+                    timeEndPeriod(1);
+                }
             }
         }
     }
@@ -1720,7 +1932,7 @@ pub async fn run(
     )
     .await;
 
-    let _timer_guard = WinTimerGuard::acquire();
+    let mut timer_guard = WinTimerGuard::acquire();
     let (net_tx, mut net_rx) = mpsc::channel::<NetBatch>(net_queue().max(256));
 
     let mut next_gen = 1u64;
@@ -2045,7 +2257,7 @@ pub async fn run(
                 conn.on_timeout();
             }
 
-            _ = sleep_opt(aux_timeout) => {}
+            _ = timer_guard.sleep_pacing(aux_timeout) => {}
         }
 
         let mut net_extra = 0usize;
@@ -5196,5 +5408,20 @@ mod quic_datapath_tests {
             store_quic_session(&format!("bound-{i}.example"), false, &[i as u8, 9]);
         }
         assert!(quic_session_cache().lock().len() <= QUIC_SESSION_CACHE_MAX);
+    }
+
+    #[tokio::test]
+    async fn win_timer_guard_high_res_pacing_sleep_wakes_and_drops_cleanly() {
+        let mut guard = WinTimerGuard::acquire();
+        let started = Instant::now();
+        guard.sleep_pacing(Some(Duration::from_millis(3))).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "pacing sleep took too long: {elapsed:?}"
+        );
+        // Second call verifies timer re-arming works cleanly without hanging.
+        guard.sleep_pacing(Some(Duration::from_millis(2))).await;
+        drop(guard);
     }
 }

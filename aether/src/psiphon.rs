@@ -780,7 +780,7 @@ struct Notice {
 }
 
 #[cfg(windows)]
-mod job_object {
+pub(crate) mod job_object {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
@@ -847,13 +847,13 @@ mod job_object {
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    pub(super) struct JobGuard(*mut c_void);
+    pub(crate) struct JobGuard(*mut c_void);
 
     unsafe impl Send for JobGuard {}
     unsafe impl Sync for JobGuard {}
 
     impl JobGuard {
-        pub(super) fn create() -> Option<Self> {
+        pub(crate) fn create() -> Option<Self> {
             unsafe {
                 let job = CreateJobObjectW(null(), null());
                 if job.is_null() {
@@ -875,7 +875,7 @@ mod job_object {
             }
         }
 
-        pub(super) fn assign(&self, process_handle: *mut c_void) -> bool {
+        pub(crate) fn assign(&self, process_handle: *mut c_void) -> bool {
             if process_handle.is_null() || self.0.is_null() {
                 return false;
             }

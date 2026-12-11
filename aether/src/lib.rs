@@ -456,16 +456,17 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             }
         }
     };
-    if tun_active {
-        // Dropping `session` tears down TunAttachGuard and TunRuntime so OS routes restore cleanly.
-        tokio::select! {
-            res = until_core_end(session, core_ended) => res,
-            () = tun::shutdown_signal() => {
+    // Tear down cleanly on SIGINT/SIGTERM/CTRL_CLOSE_EVENT so TUN routes, recovery journals,
+    // and child processes (psiphon/tor) are always cleaned up before exit.
+    tokio::select! {
+        res = until_core_end(session, core_ended) => res,
+        () = tun::shutdown_signal() => {
+            if tun_active {
                 log::info!("[*] shutdown signal received; tearing down TUN and restoring routes");
-                Ok(())
+            } else {
+                log::info!("[*] shutdown signal received; closing tunnel cleanly");
             }
+            Ok(())
         }
-    } else {
-        until_core_end(session, core_ended).await
     }
 }

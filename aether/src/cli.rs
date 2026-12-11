@@ -72,6 +72,7 @@ Connection:
                            at the TUN boundary (keeps 198.18.0.0/15 Fake-IP)
   --wintun-dll <path>      absolute path to wintun.dll on Windows (default: next
                            to aether.exe)
+  --cleanup                clean stale TUN routes from crash-recovery journal and exit
   --upstream <url>         dial out through a proxy already running here, e.g.
                            socks5://127.0.0.1:1080 or http://user:pass@host:8080;
                            tor and psiphon dial through it as well when no tunnel
@@ -753,6 +754,15 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--tun-no-route" => set("AETHER_TUN_NO_ROUTE", "1"),
             "--tun-bypass-private" => set("AETHER_TUN_BYPASS_PRIVATE", "1"),
             "--wintun-dll" => set("AETHER_WINTUN_DLL", next_value!()),
+            "--cleanup" => {
+                let cleaned = crate::tun::cleanup_stale_journal(true)?;
+                if cleaned {
+                    println!("aether: cleaned stale TUN routes and removed recovery journal");
+                } else {
+                    println!("aether: no stale TUN recovery journal found");
+                }
+                return Ok(Parsed::Done);
+            }
             "--upstream" => set("AETHER_UPSTREAM", next_value!()),
             "--tor" => set("AETHER_TOR", "chain"),
             "--tor-reverse" => set("AETHER_TOR", "reverse"),
