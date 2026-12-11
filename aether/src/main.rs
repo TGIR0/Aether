@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {}", error.detail());
-            ExitCode::FAILURE
+            ExitCode::from(error.exit_code())
         }
     }
 }

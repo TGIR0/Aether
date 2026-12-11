@@ -707,7 +707,7 @@ returns a job handle; `aether_job_poll` reports progress; `aether_job_cancel`
 stops it. Separate entry points cover the individual steps: identity, Zero Trust
 sign-in, endpoint scan, verification, and the tunnel. Every reply is JSON, every
 returned string is released with `aether_string_free`, and no panic crosses the
-boundary. The header is `ios/Shared/aether.h` in the Oblivion client.
+boundary. The header is [`aether/include/aether.h`](../aether/include/aether.h). See [`Docs/SDK.md`](SDK.md) for the SDK v2 multi-instance API, canonical JSON schema v2, CLI exit codes, and platform templates (Android, iOS, Windows, Linux systemd, macOS pf, OpenWrt).
 
 The data path is channel based and contains no tun device code, so an embedder
 feeds packets in and reads them out directly.
@@ -784,3 +784,17 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_DISABLE_EXTENSION_PERMUTATION` | `1` keeps one order of the extensions (see TLS) |
 | `AETHER_PERF_PROFILE` | `low`, `medium`, `high` |
 | `AETHER_LOG_LEVEL` | `error` to `trace` |
+| `AETHER_LOG_FORMAT` | `text` (default) or `json` (NDJSON lines) |
+| `AETHER_OOB_REGION` | `auto` or 2-letter ISO code (e.g. `DE`) for QUIC Geo-Migration |
+| `AETHER_OOB_PROXY` | temporary SOCKS5/HTTP proxy URL for OOB QUIC bootstrap |
+| `AETHER_SCAN_MAX_BYTES` | hard scan byte cap (e.g. `512K`, `2M`) |
+| `AETHER_EPHEMERAL` | `1` for zero-disk RAM-only mode (`--ephemeral`) |
+| `AETHER_PROXY_AUTH` | `user:pass` for SOCKS5 RFC 1929 / HTTP Basic auth |
+| `AETHER_ALLOW_FROM` | comma-separated client IPs/CIDRs allowed on inbound proxies |
+| `AETHER_EXTRA_MASQUE_PINS` | comma-separated backup SPKI SHA-256 hex pins |
+| `AETHER_CONFIG_DIR` | `--data-dir` override for identity and state files |
+| `AETHER_TUN`, `AETHER_TUN_FD` | enable native L3 TUN mode or adopt an OS-provided TUN FD |
+
+## Diagnostics & Recovery
+
+Run `aether doctor` (or `aether doctor --json`) for a fast read-only check of system limits, local IPv4/IPv6 egress, bind port availability, direct Cloudflare PoP and clock skew, captive portals, TCP/UDP reachability, and stale TUN journals. If a TUN process was hard-killed, run `aether --cleanup` to clear leftover routes.

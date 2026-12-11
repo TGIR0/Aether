@@ -5,7 +5,7 @@
 <a href="https://trendshift.io/repositories/112657" target="_blank"><img src="https://trendshift.io/api/badge/repositories/112657" alt="CluvexStudio%2FAether | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
 
 ### اینترنت آزاد برای همه:))
-**[راهنمای فارسی](README.fa.md)** · **[English Guide](Docs/DOCS.en.md)** · **[راهنمای کامل فارسی](Docs/DOCS.fa.md)**
+**[راهنمای فارسی](README.fa.md)** · **[English Guide](Docs/DOCS.en.md)** · **[راهنمای کامل فارسی](Docs/DOCS.fa.md)** · **[SDK v2 & Embedding](Docs/SDK.md)** · **[Security](SECURITY.md)** · **[Contributing](CONTRIBUTING.md)**
 
 Telegram: https://t.me/CluvexStudio
 
@@ -26,8 +26,10 @@ Unlike traditional VPN clients, Aether is built for environments where Deep Pack
 - Upstream proxy support, so Aether can dial out through another VPN or proxy already running on the machine
 - Optional Tor exit (`--tor`), with Tor carried inside the tunnel, so the exit address is a Tor exit
 - Automatic reconnection, and quick-reconnect to your last known-good gateway to skip rescanning
-- Local SOCKS5 proxy
-- Command-line flags, environment variables, or interactive prompts — your choice
+- Local SOCKS5 and optional HTTP CONNECT proxy, with optional `--proxy-auth`, `--allow-from`, and native L3 `--tun` mode (with crash-recovery `--cleanup`)
+- Out-of-band QUIC Geo-Migration (`--oob-region auto|<CC>`, `--oob-proxy`) for foreign WARP exit over direct UDP
+- Self-diagnostics (`aether doctor [--json]`), zero-disk RAM-only mode (`--ephemeral`), structured JSON logs (`--log-format json`), metered scan caps (`--scan-max-bytes`), and C-ABI SDK v2 ([`Docs/SDK.md`](Docs/SDK.md))
+- Command-line flags, environment variables, canonical JSON v2 schema (`--config-json`), or interactive prompts — your choice
 - Linux, Windows, macOS and Android (Termux)
 
 ## Download

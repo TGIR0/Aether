@@ -31,6 +31,8 @@ pub enum CliError {
     TwoRegistrationCarriers,
     #[error("--fragment-mode takes tcp, tls, or oob, not '{0}'")]
     UnknownFragmentMode(String),
+    #[error("--log-format takes text or json, not '{0}'")]
+    UnknownLogFormat(String),
 }
 
 const USAGE: &str = "\
@@ -39,6 +41,7 @@ network, opens an encrypted tunnel, and serves it as a local SOCKS5 proxy.
 
 Usage:
   aether [OPTIONS]
+  aether doctor [--json]   run read-only network, PoP, clock-skew & port diagnostics
   aether help              show this text
 
 Run it with no options and it asks for what it needs: protocol, scan mode, IP
@@ -188,9 +191,10 @@ Out-of-band QUIC bootstrap:
   --oob-h2                 bootstrap the QUIC/H3 handshake inside a temporary
                            HTTP/2 tunnel, then migrate directly to UDP
   --oob-h2-peer <ip:port>  override the temporary HTTP/2 bootstrap peer
-  --oob-region <CC>        bootstrap QUIC/H3 connect-ip via an ephemeral foreign
-                           region (e.g. DE) on the same PoP, then migrate to direct
-                           UDP and tear down the bootstrap carrier (full direct speed
+  --oob-region <auto|CC>   bootstrap QUIC/H3 connect-ip via an ephemeral foreign
+                           region (auto matches your direct Cloudflare PoP, or a
+                           2-letter ISO code like DE), then migrate to direct UDP
+                           and tear down the bootstrap carrier (full direct speed
                            with foreign WARP IPv4+IPv6 exit)
   --oob-proxy <url>        use an existing SOCKS5/HTTP proxy for the temporary
                            OOB QUIC bootstrap instead of spawning Psiphon
@@ -653,6 +657,10 @@ Environment variables:
   AETHER_API_HOST                  --api-host
   AETHER_PERF_PROFILE              --perf
   AETHER_LOG_LEVEL                 --log-level
+  AETHER_LOG_FORMAT                --log-format (text or json)
+  AETHER_EPHEMERAL                 1 for --ephemeral (zero-disk RAM-only mode)
+  AETHER_SCAN_MAX_BYTES            --scan-max-bytes (e.g. 512K, 2M)
+  AETHER_EXTRA_MASQUE_PINS         comma-separated backup SPKI SHA-256 hex pins
   AETHER_DNS_STRATEGY              --dns-strategy
   AETHER_DNS_NO_CACHE              1 for --dns-no-cache
   AETHER_DNS_NO_STALE              1 for --dns-no-stale
@@ -705,15 +713,16 @@ default. Check it with:
 
   curl -x socks5h://127.0.0.1:1819 https://www.cloudflare.com/cdn-cgi/trace
 
-The reply should show a Cloudflare colo and warp=on. The proxy has no
-authentication, so bind it to 0.0.0.0 only when you mean to share the tunnel
-with your network.
+The reply should show a Cloudflare colo and warp=on. By default the proxy binds
+loopback without authentication; pass --proxy-auth <user:pass> and --allow-from
+<cidrs> whenever binding to a non-loopback address.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parsed {
     Run,
     Done,
+    Doctor { json: bool },
 }
 
 pub fn parse_and_apply() -> crate::error::Result<Parsed> {
@@ -723,6 +732,8 @@ pub fn parse_and_apply() -> crate::error::Result<Parsed> {
 pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut i = 0;
     let mut dump_config = false;
+    let mut doctor = false;
+    let mut doctor_json = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -744,6 +755,13 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "-h" | "--help" | "help" => {
                 print!("{USAGE}");
                 return Ok(Parsed::Done);
+            }
+
+            "doctor" | "--doctor" => {
+                doctor = true;
+            }
+            "--json" => {
+                doctor_json = true;
             }
 
             "--bind" => set("AETHER_SOCKS", next_value!()),
@@ -1031,6 +1049,14 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--tls-verify" => set("AETHER_TLS_VERIFY", "1"),
             "--perf" => set("AETHER_PERF_PROFILE", next_value!()),
             "--log-level" => set("AETHER_LOG_LEVEL", next_value!()),
+            "--log-format" => {
+                let raw = next_value!();
+                let fmt = raw.trim();
+                if !fmt.eq_ignore_ascii_case("text") && !fmt.eq_ignore_ascii_case("json") {
+                    return Err(CliError::UnknownLogFormat(raw.clone()).into());
+                }
+                set("AETHER_LOG_FORMAT", fmt);
+            }
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),
             "--dns-listen" => set("AETHER_DNS_LISTEN", next_value!()),
             "--dns-fakeip" => set("AETHER_DNS_FAKEIP", "1"),
@@ -1042,6 +1068,17 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
         }
 
         i += 1;
+    }
+
+    if doctor {
+        let json = doctor_json
+            || crate::settings::var("AETHER_LOG_FORMAT")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+        return Ok(Parsed::Doctor { json });
+    }
+    if doctor_json {
+        return Err(CliError::UnknownOption("--json".to_string()).into());
     }
 
     if dump_config {

@@ -306,6 +306,7 @@ pub struct AccountSectionConfig {
 #[serde(default)]
 pub struct RuntimeSectionConfig {
     pub log_level: Option<String>,
+    pub log_format: Option<String>,
     pub perf_profile: Option<String>,
     pub stats: Option<bool>,
     pub stats_secs: Option<u64>,
@@ -571,6 +572,16 @@ impl AetherConfig {
                 push(
                     "runtime.log_level",
                     format!("invalid log_level '{lvl}'"),
+                );
+            }
+        }
+
+        if let Some(fmt) = self.runtime.log_format.as_deref() {
+            let f = fmt.trim().to_ascii_lowercase();
+            if !f.is_empty() && !matches!(f.as_str(), "text" | "json") {
+                push(
+                    "runtime.log_format",
+                    format!("invalid log_format '{fmt}' (expected text or json)"),
                 );
             }
         }
@@ -936,6 +947,7 @@ impl AetherConfig {
         // 10. Runtime
         let rt = &self.runtime;
         out.str("AETHER_LOG_LEVEL", &rt.log_level, Some(&self.log_level));
+        out.str("AETHER_LOG_FORMAT", &rt.log_format, None);
         out.str("AETHER_PERF_PROFILE", &rt.perf_profile, None);
         out.flag("AETHER_STATS", rt.stats, None);
         out.num("AETHER_STATS_SECS", rt.stats_secs, None);
