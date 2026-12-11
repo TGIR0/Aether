@@ -620,6 +620,7 @@ pub struct NetStack {
     pmtu_probe_at: Option<std::time::Instant>,
     pmtu_recovered_at: Option<std::time::Instant>,
     pmtu_backoff: std::time::Duration,
+    udp_drop_warned_at: Option<std::time::Instant>,
 }
 
 // RFC 6335 §6 IANA dynamic/private ephemeral port range (49152-65535).
@@ -829,6 +830,7 @@ fn spawn_with_limits(
         pmtu_probe_at: None,
         pmtu_recovered_at: None,
         pmtu_backoff: PMTU_INITIAL_RECOVERY,
+        udp_drop_warned_at: None,
     };
 
     crate::context::spawn(run(
@@ -1218,6 +1220,27 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
     }
 }
 
+const UDP_DROP_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn warn_udp_drop(
+    last_warn: &mut Option<std::time::Instant>,
+    dst: SocketAddr,
+    payload_len: usize,
+    send_cap: usize,
+    mtu: usize,
+    reason: &str,
+) {
+    let now = std::time::Instant::now();
+    if last_warn.is_some_and(|prev| now.duration_since(prev) < UDP_DROP_WARN_INTERVAL) {
+        return;
+    }
+    *last_warn = Some(now);
+    log::warn!(
+        "[-] netstack dropped/risked UDP datagram ({payload_len}B) to {dst}: {reason} \
+         (tunnel_mtu={mtu}, socket_cap={send_cap})"
+    );
+}
+
 fn handle_data(s: &mut NetStack, d: DataIn) {
     match d {
         DataIn::Tcp(id, data) => {
@@ -1233,8 +1256,27 @@ fn handle_data(s: &mut NetStack, d: DataIn) {
         DataIn::Udp(id, dst, data) => {
             if let Some(st) = s.udp_conns.get_mut(&id) {
                 let sock = s.sockets.get_mut::<udp::Socket>(st.handle);
-                if data.len() > sock.payload_send_capacity() {
+                let send_cap = sock.payload_send_capacity();
+                if data.len() > send_cap {
+                    warn_udp_drop(
+                        &mut s.udp_drop_warned_at,
+                        dst,
+                        data.len(),
+                        send_cap,
+                        s.device.mtu,
+                        "exceeds socket payload capacity",
+                    );
                     return;
+                }
+                if dst.is_ipv6() && data.len().saturating_add(48) > s.device.mtu {
+                    warn_udp_drop(
+                        &mut s.udp_drop_warned_at,
+                        dst,
+                        data.len(),
+                        send_cap,
+                        s.device.mtu,
+                        "exceeds IPv6 tunnel MTU (no IPv6 fragmentation)",
+                    );
                 }
                 if st.pending_tx.is_empty() {
                     if let Err(udp::SendError::BufferFull) =
@@ -1242,10 +1284,28 @@ fn handle_data(s: &mut NetStack, d: DataIn) {
                     {
                         if st.pending_tx.len() < st.max_pending_tx {
                             st.pending_tx.push_back((dst, data));
+                        } else {
+                            warn_udp_drop(
+                                &mut s.udp_drop_warned_at,
+                                dst,
+                                data.len(),
+                                send_cap,
+                                s.device.mtu,
+                                "udp pending_tx queue full",
+                            );
                         }
                     }
                 } else if st.pending_tx.len() < st.max_pending_tx {
                     st.pending_tx.push_back((dst, data));
+                } else {
+                    warn_udp_drop(
+                        &mut s.udp_drop_warned_at,
+                        dst,
+                        data.len(),
+                        send_cap,
+                        s.device.mtu,
+                        "udp pending_tx queue full",
+                    );
                 }
             }
         }
@@ -1900,6 +1960,7 @@ mod tests {
             pmtu_probe_at: None,
             pmtu_recovered_at: None,
             pmtu_backoff: PMTU_INITIAL_RECOVERY,
+            udp_drop_warned_at: None,
         };
 
         handle_cmd(
@@ -1948,6 +2009,7 @@ mod tests {
             pmtu_probe_at: None,
             pmtu_recovered_at: None,
             pmtu_backoff: PMTU_INITIAL_RECOVERY,
+            udp_drop_warned_at: None,
         };
 
         for _ in 0..10 {

@@ -533,9 +533,11 @@ impl UdpNatTable {
 }
 
 pub fn loopback_bind_ip(listen_ip: IpAddr, peer_local: IpAddr) -> IpAddr {
+    let listen_ip = canonical_ip(listen_ip);
     if !listen_ip.is_unspecified() {
         return listen_ip;
     }
+    let peer_local = canonical_ip(peer_local);
     if !peer_local.is_unspecified() {
         return peer_local;
     }
@@ -710,6 +712,25 @@ mod tests {
         assert!(
             acquire_udp_session(peer).is_some(),
             "dropping a permit must free slot immediately"
+        );
+    }
+
+    #[test]
+    fn loopback_bind_ip_unmaps_v4_mapped_v6() {
+        let any_v6: IpAddr = "::".parse().unwrap();
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let mapped_lan: IpAddr = "::ffff:10.0.0.5".parse().unwrap();
+        assert_eq!(
+            loopback_bind_ip(any_v6, mapped_loopback),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            loopback_bind_ip(any_v6, mapped_lan),
+            "10.0.0.5".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            loopback_bind_ip(mapped_loopback, any_v6),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
     }
 }
