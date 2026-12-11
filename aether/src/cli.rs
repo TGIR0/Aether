@@ -1152,3 +1152,39 @@ fn append(key: &str, value: &str) {
         _ => crate::settings::set(key, value),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn parse_args_handles_new_frontier_flags_and_rejects_bad_inputs() {
+        let ctx = Arc::new(crate::context::InstanceContext::new());
+        crate::context::scope(Arc::clone(&ctx), async {
+            let res = parse_args(vec![
+                "--ephemeral".into(),
+                "--scan-max-bytes".into(),
+                "2M".into(),
+                "--oob-region".into(),
+                "auto".into(),
+                "--log-format".into(),
+                "json".into(),
+                "--masque".into(),
+            ])
+            .unwrap();
+            assert_eq!(res, Parsed::Run);
+            assert!(crate::config::ephemeral_enabled());
+            assert_eq!(crate::settings::var("AETHER_SCAN_MAX_BYTES").unwrap(), "2M");
+            assert_eq!(crate::settings::var("AETHER_OOB_REGION").unwrap(), "auto");
+            assert_eq!(crate::settings::var("AETHER_LOG_FORMAT").unwrap(), "json");
+
+            assert!(parse_args(vec!["--no-such-flag".into()]).is_err());
+            assert!(parse_args(vec!["--bind".into()]).is_err());
+            assert!(parse_args(vec!["--fragment-mode".into(), "bogus".into()]).is_err());
+            assert!(parse_args(vec!["--log-format".into(), "yaml".into()]).is_err());
+            assert!(parse_args(vec!["--healthcheck".into(), "not-a-socket".into()]).is_err());
+        })
+        .await;
+    }
+}

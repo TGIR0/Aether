@@ -86,6 +86,21 @@ pub fn parse_http_date_skew(date_header: &str, now_unix: i64) -> Option<i64> {
     Some(now_unix - parsed.timestamp())
 }
 
+/// Extracts a 3-letter Cloudflare IATA PoP code from a `CF-RAY` response header (e.g. `a685...-EWR`).
+pub fn parse_cf_ray_colo(headers: &str) -> Option<String> {
+    headers.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("cf-ray") {
+            let (_, colo) = v.trim().rsplit_once('-')?;
+            let c = colo.trim().to_ascii_uppercase();
+            if c.len() == 3 && c.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Some(c);
+            }
+        }
+        None
+    })
+}
+
 /// Extracts `(colo, loc)` from Cloudflare `/cdn-cgi/trace` response body.
 pub fn parse_trace_colo_loc(body: &str) -> (Option<String>, Option<String>) {
     let mut colo = None;
@@ -176,17 +191,7 @@ async fn probe_cloudflare_trace() -> CloudflareTraceCheck {
             None
         }
     });
-    let cf_ray_colo = headers.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        if k.trim().eq_ignore_ascii_case("cf-ray") {
-            let (_, colo) = v.trim().rsplit_once('-')?;
-            let c = colo.trim().to_ascii_uppercase();
-            if c.len() == 3 && c.bytes().all(|b| b.is_ascii_alphabetic()) {
-                return Some(c);
-            }
-        }
-        None
-    });
+    let cf_ray_colo = parse_cf_ray_colo(headers);
     let now_unix = Utc::now().timestamp();
     let clock_skew_secs = date_hdr.and_then(|d| parse_http_date_skew(d, now_unix));
     let clock_skew_warning = clock_skew_secs
@@ -543,6 +548,14 @@ mod tests {
         let skew = parse_http_date_skew("Wed, 18 Feb 2015 23:16:09 GMT", 1_424_301_569);
         assert_eq!(skew, Some(200));
         assert_eq!(parse_http_date_skew("not-a-date", 1_700_000_000), None);
+    }
+
+    #[test]
+    fn parse_cf_ray_colo_recovers_pop_from_301_redirect_headers() {
+        let redirect_headers = "HTTP/1.1 301 Moved Permanently\r\nServer: cloudflare\r\nDate: Fri, 11 Dec 2026 14:06:09 GMT\r\nLocation: https://1.1.1.1/cdn-cgi/trace\r\nCF-RAY: a6850c5bfa5407b5-EWR\r\n";
+        assert_eq!(parse_cf_ray_colo(redirect_headers).as_deref(), Some("EWR"));
+        assert_eq!(parse_cf_ray_colo("HTTP/1.1 200 OK\r\nCF-RAY: bad\r\n"), None);
+        assert_eq!(parse_cf_ray_colo("HTTP/1.1 200 OK\r\nCF-RAY: 1234-123\r\n"), None);
     }
 
     #[test]

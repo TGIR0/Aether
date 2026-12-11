@@ -506,3 +506,24 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_run_future_stays_small_on_stack_for_windows_1mb_limit() {
+        let fut = run();
+        let bytes = std::mem::size_of_val(&fut);
+        assert!(
+            bytes <= 4096,
+            "aether::run() future must stay boxed and <=4096 bytes on stack (got {bytes})"
+        );
+    }
+
+    #[test]
+    fn init_rustls_ring_is_idempotent() {
+        init_rustls_ring();
+        init_rustls_ring();
+    }
+}

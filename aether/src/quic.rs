@@ -878,8 +878,8 @@ pub(crate) mod udp_offload {
             };
             // SAFETY: `ctrl_storage` is `usize`-aligned (`8 * size_of::<usize>() >= hdr_aligned + 4`), fitting `WsaCmsgHdr` and the 4-byte GSO size.
             unsafe {
+                std::ptr::write(ctrl_storage.as_mut_ptr().cast::<WsaCmsgHdr>(), hdr);
                 let base = ctrl_storage.as_mut_ptr().cast::<u8>();
-                std::ptr::write(base.cast::<WsaCmsgHdr>(), hdr);
                 let val = (seg_size as u32).to_ne_bytes();
                 std::ptr::copy_nonoverlapping(val.as_ptr(), base.add(hdr_aligned), 4);
             }

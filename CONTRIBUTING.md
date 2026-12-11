@@ -14,19 +14,30 @@
 
 ## Verification Gates
 
+Workspace lints are pinned in `aether/Cargo.toml` (`[lints.rust]` + `[lints.clippy]`) and `aether/clippy.toml` (`future-size-threshold = 16384`, `array-size-threshold = 4096`, `msrv = "1.88.0"`), enforcing `unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`, `large_futures`, `large_stack_arrays`, `unwrap_used`, `await_holding_lock`, `cast_ptr_alignment`, `mem_forget`, and `allow_attributes_without_reason`.
+
 Before opening a pull request, every change must pass on Linux, Windows, and macOS:
 
 ```bash
 cd aether
-cargo clippy --all-targets -- -D warnings -D clippy::await_holding_lock
+cargo clippy --all-targets -- -D warnings
+cargo clippy --features tor --lib -- -D warnings
 cargo test --lib
 cargo test --tests
+```
+
+Optional supply-chain and UB verification:
+
+```bash
+cd aether
+cargo deny check
+cargo +nightly miri test --lib zeroize
 ```
 
 If modifying `aether/include/aether.h` or `aether/src/ffi.rs`, compile the C examples strictly:
 
 ```bash
-cc -std=c99 -Wall -Wextra -Werror -Iaether/include -fsyntax-only aether/examples/sdk_smoke.c
+cc -std=c99 -Wall -Wextra -Werror -Wshadow -Wconversion -Wstrict-prototypes -Iaether/include -fsyntax-only aether/examples/sdk_smoke.c
 ```
 
 ## Guidelines
