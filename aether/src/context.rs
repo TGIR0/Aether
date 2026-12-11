@@ -374,7 +374,9 @@ mod tests {
     use std::sync::Mutex;
 
     extern "C" fn capture_event(user_data: *mut c_void, json: *const c_char) {
+        // SAFETY: Test passes `Arc::as_ptr(&events)` which stays alive until the callback is unregistered.
         let bucket = unsafe { &*(user_data as *const Mutex<Vec<String>>) };
+        // SAFETY: `emit_event` passes a valid NUL-terminated CString pointer for the duration of the callback.
         let text = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
         bucket.lock().unwrap().push(text);
     }

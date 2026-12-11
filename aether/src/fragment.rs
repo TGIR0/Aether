@@ -915,6 +915,7 @@ fn send_oob_raw(stream: &tokio::net::TcpStream, byte: u8) -> io::Result<()> {
     extern "system" {
         fn send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32;
     }
+    // SAFETY: `stream` owns the live Winsock handle and `&byte` points to 1 valid readable byte.
     let ret = unsafe { send(stream.as_raw_socket() as usize, &byte, 1, MSG_OOB) };
     if ret < 0 {
         Err(io::Error::last_os_error())
@@ -928,6 +929,7 @@ fn send_oob_raw(stream: &tokio::net::TcpStream, byte: u8) -> io::Result<()> {
 #[cfg(unix)]
 fn send_oob_raw(stream: &tokio::net::TcpStream, byte: u8) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    // SAFETY: `stream` owns the live socket FD and `&byte` points to 1 valid readable byte.
     let ret = unsafe {
         libc::send(
             stream.as_raw_fd(),

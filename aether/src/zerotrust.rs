@@ -43,10 +43,12 @@ impl std::fmt::Debug for TeamSettings {
 impl Drop for TeamSettings {
     fn drop(&mut self) {
         if let Some(ref mut secret) = self.client_secret {
+            // SAFETY: Overwriting `String` bytes with 0x00 produces valid UTF-8 before `clear()`.
             unsafe { crate::account::zeroize_bytes(secret.as_bytes_mut()) };
             secret.clear();
         }
         if let Some(ref mut tok) = self.token {
+            // SAFETY: Overwriting `String` bytes with 0x00 produces valid UTF-8 before `clear()`.
             unsafe { crate::account::zeroize_bytes(tok.as_bytes_mut()) };
             tok.clear();
         }

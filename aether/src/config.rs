@@ -315,6 +315,7 @@ pub(crate) fn with_file_lock<T>(target: &Path, f: impl FnOnce() -> T) -> std::io
         use std::os::unix::io::AsRawFd;
         let fd = lock_file.as_raw_fd();
         loop {
+            // SAFETY: `fd` is borrowed from open `lock_file` which outlives the `flock` call.
             let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
             if rc == 0 {
                 break;
@@ -327,6 +328,7 @@ pub(crate) fn with_file_lock<T>(target: &Path, f: impl FnOnce() -> T) -> std::io
         struct UnlockGuard(libc::c_int);
         impl Drop for UnlockGuard {
             fn drop(&mut self) {
+                // SAFETY: `UnlockGuard` is dropped before `lock_file`, so `self.0` is still a valid open FD.
                 unsafe {
                     libc::flock(self.0, libc::LOCK_UN);
                 }
@@ -376,6 +378,7 @@ pub(crate) fn with_file_lock<T>(target: &Path, f: impl FnOnce() -> T) -> std::io
             offset_high: 0,
             event: std::ptr::null_mut(),
         };
+        // SAFETY: `handle` is borrowed from open `lock_file` and `ov` is a valid zeroed `Overlapped`.
         let ok = unsafe { LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut ov) };
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
@@ -390,6 +393,7 @@ pub(crate) fn with_file_lock<T>(target: &Path, f: impl FnOnce() -> T) -> std::io
                     offset_high: 0,
                     event: std::ptr::null_mut(),
                 };
+                // SAFETY: `UnlockGuard` drops before `lock_file`, so `self.0` is a valid open Windows handle.
                 unsafe {
                     UnlockFileEx(self.0, 0, 1, 0, &mut ov);
                 }
@@ -454,6 +458,7 @@ fn restrict_windows_acl_handle(handle: *mut std::ffi::c_void) -> std::io::Result
         .chain(std::iter::once(0))
         .collect();
 
+    // SAFETY: `sddl` and `wide_path` are NUL-terminated UTF-16 buffers; `sd` is freed via `LocalFree` if non-null.
     unsafe {
         let mut sd: *mut c_void = std::ptr::null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(

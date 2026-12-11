@@ -1,8 +1,3 @@
-#![allow(
-    clippy::missing_safety_doc,
-    reason = "Phase 2 unsafe/FFI audit adds explicit # Safety docs to all extern C exports"
-)]
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -70,6 +65,7 @@ impl log::Log for CallbackLogger {
             return;
         }
         let user = LOG_USER.load(Ordering::Acquire) as *mut c_void;
+        // SAFETY: `cb_ptr` was stored from a valid `LogCallback` fn pointer via `aether_set_log_cb` and checked non-null.
         let cb: LogCallback = unsafe { std::mem::transmute(cb_ptr) };
         let Ok(target) = CString::new(record.target().replace('\0', " ")) else {
             return;
@@ -261,7 +257,8 @@ unsafe fn read_str(raw: *const c_char) -> std::result::Result<String, String> {
     if raw.is_null() {
         return Err("a required argument was null".to_string());
     }
-    CStr::from_ptr(raw)
+    // SAFETY: Caller guarantees `raw` is a valid NUL-terminated C string for the duration of the call.
+    unsafe { CStr::from_ptr(raw) }
         .to_str()
         .map(|value| value.to_string())
         .map_err(|_| "an argument was not valid utf-8".to_string())
@@ -270,7 +267,8 @@ unsafe fn read_str(raw: *const c_char) -> std::result::Result<String, String> {
 unsafe fn read_json<T: serde::de::DeserializeOwned>(
     raw: *const c_char,
 ) -> std::result::Result<T, String> {
-    let text = read_str(raw)?;
+    // SAFETY: Caller guarantees `raw` is a valid NUL-terminated C string for the duration of the call.
+    let text = unsafe { read_str(raw) }?;
     serde_json::from_str(&text).map_err(|e| format!("the payload is not usable json: {e}"))
 }
 
@@ -442,11 +440,16 @@ pub extern "C" fn aether_version() -> *mut c_char {
     respond(|| Ok(json!({"version": env!("CARGO_PKG_VERSION")})))
 }
 
+/// Releases a NUL-terminated UTF-8 string previously returned by an `aether_*` FFI function.
+///
+/// # Safety
+/// `raw` must be either null or a pointer previously returned by this library that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn aether_string_free(raw: *mut c_char) {
     if raw.is_null() {
         return;
     }
+    // SAFETY: Caller guarantees `raw` came from `CString::into_raw` in this library and is freed at most once.
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         drop(CString::from_raw(raw));
     }));
@@ -493,9 +496,14 @@ pub extern "C" fn aether_job_free(id: u64) -> *mut c_char {
     })
 }
 
+/// Opens or provisions a WARP/MASQUE identity asynchronously.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_identity_open(payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: OpenPayload = unsafe { read_json(payload) }?;
         let transport = transport_of(&payload.transport);
 
@@ -549,9 +557,14 @@ pub extern "C" fn aether_identity_free(id: u64) -> *mut c_char {
     })
 }
 
+/// Starts an asynchronous endpoint scan using an open identity handle.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_scan_start(identity: u64, payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: ScanPayload = unsafe { read_json(payload) }?;
         let identity = identity_of(identity)?;
         let transport = transport_of(&payload.transport);
@@ -611,9 +624,14 @@ fn tunnel_spec_of(payload: &TunnelPayload) -> std::result::Result<api::TunnelSpe
     Ok(spec)
 }
 
+/// Starts asynchronous verification of a candidate peer endpoint.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_verify_start(identity: u64, payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: TunnelPayload = unsafe { read_json(payload) }?;
         let identity = identity_of(identity)?;
         let peer = socket_of(&payload.peer, "the peer address")?;
@@ -631,9 +649,14 @@ pub unsafe extern "C" fn aether_verify_start(identity: u64, payload: *const c_ch
     })
 }
 
+/// Starts an asynchronous tunnel session using a legacy v1 identity handle.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_tunnel_start(identity: u64, payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: TunnelPayload = unsafe { read_json(payload) }?;
         let identity = identity_of(identity)?;
         let peer = socket_of(&payload.peer, "the peer address")?;
@@ -653,12 +676,17 @@ pub unsafe extern "C" fn aether_tunnel_start(identity: u64, payload: *const c_ch
     })
 }
 
+/// Starts the legacy full CLI pipeline asynchronously from a JSON string array of arguments.
+///
+/// # Safety
+/// `arguments` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_core_start(arguments: *const c_char) -> *mut c_char {
     respond(|| {
         let arguments: Vec<String> = if arguments.is_null() {
             Vec::new()
         } else {
+            // SAFETY: `arguments` was checked non-null and caller guarantees a valid NUL-terminated C string.
             let text = unsafe { read_str(arguments) }?;
             match text.trim().is_empty() {
                 true => Vec::new(),
@@ -682,9 +710,14 @@ pub unsafe extern "C" fn aether_core_start(arguments: *const c_char) -> *mut c_c
     })
 }
 
+/// Performs Zero Trust team sign-in asynchronously.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_team_sign_in(payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: TeamPayload = unsafe { read_json(payload) }?;
         let credentials = payload.credentials()?;
 
@@ -695,9 +728,14 @@ pub unsafe extern "C" fn aether_team_sign_in(payload: *const c_char) -> *mut c_c
     })
 }
 
+/// Requests a Zero Trust email one-time code asynchronously.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_team_code_request(payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: TeamPayload = unsafe { read_json(payload) }?;
         let email = payload
             .email
@@ -734,9 +772,14 @@ pub extern "C" fn aether_team_code_resend(session: u64) -> *mut c_char {
     })
 }
 
+/// Submits a Zero Trust email verification code for an active session.
+///
+/// # Safety
+/// `code` must be null or a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_team_code_submit(session: u64, code: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `code` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let code = unsafe { read_str(code) }?;
         let session = session_of(session)?;
 
@@ -761,9 +804,14 @@ pub extern "C" fn aether_team_session_free(id: u64) -> *mut c_char {
     })
 }
 
+/// Stores a Zero Trust enrolment token in the active process environment.
+///
+/// # Safety
+/// `token` must be null or a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_team_token_set(token: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `token` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let token = unsafe { read_str(token) }?;
         run_on_runtime(async move { api::team_use_token(&token).await.map_err(describe) })??;
         Ok(json!({"stored": true}))
@@ -785,9 +833,14 @@ pub extern "C" fn aether_stats_snapshot() -> *mut c_char {
     respond(|| Ok(crate::control::snapshot().to_json()))
 }
 
+/// Applies a TOML/JSON profile string to the active settings store.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_profile_apply(payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let raw = unsafe { read_str(payload) }?;
         let applied = crate::control::apply_profile_str(&raw, true).map_err(describe)?;
         Ok(json!({"applied": applied}))
@@ -831,12 +884,17 @@ pub extern "C" fn aether_schema_version() -> u32 {
     crate::schema::SCHEMA_VERSION
 }
 
+/// Validates a canonical `AetherConfig` v2 JSON payload without mutating runtime state.
+///
+/// # Safety
+/// `config_json` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_config_validate(config_json: *const c_char) -> *mut c_char {
     respond(|| {
         let raw = if config_json.is_null() {
             String::new()
         } else {
+            // SAFETY: `config_json` was checked non-null and caller guarantees a valid NUL-terminated C string.
             unsafe { read_str(config_json) }?
         };
         let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
@@ -849,12 +907,17 @@ pub unsafe extern "C" fn aether_config_validate(config_json: *const c_char) -> *
     })
 }
 
+/// Creates a new isolated SDK v2 `InstanceContext` handle from canonical `AetherConfig` JSON.
+///
+/// # Safety
+/// `config_json` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_instance_new(config_json: *const c_char) -> *mut c_char {
     respond(|| {
         let raw = if config_json.is_null() {
             String::new()
         } else {
+            // SAFETY: `config_json` was checked non-null and caller guarantees a valid NUL-terminated C string.
             unsafe { read_str(config_json) }?
         };
         let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
@@ -886,12 +949,17 @@ pub unsafe extern "C" fn aether_instance_new(config_json: *const c_char) -> *mut
     })
 }
 
+/// Merges a partial `AetherConfig` JSON update into an existing isolated instance handle.
+///
+/// # Safety
+/// `partial_json` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_instance_update_config(
     id: u64,
     partial_json: *const c_char,
 ) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `partial_json` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let raw = unsafe { read_str(partial_json) }?;
         let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
         for key in cfg.extra.keys() {
@@ -1060,6 +1128,10 @@ pub extern "C" fn aether_instance_stats(id: u64) -> *mut c_char {
     })
 }
 
+/// Notifies an isolated instance that the OS network or system DNS resolvers changed.
+///
+/// # Safety
+/// `dns_csv` must be null or a valid NUL-terminated UTF-8 comma-separated IP string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_instance_notify_network_changed(
     id: u64,
@@ -1069,6 +1141,7 @@ pub unsafe extern "C" fn aether_instance_notify_network_changed(
         let dns = if dns_csv.is_null() {
             None
         } else {
+            // SAFETY: `dns_csv` was checked non-null and caller guarantees a valid NUL-terminated C string.
             let raw = unsafe { read_str(dns_csv) }?;
             let parsed: Vec<IpAddr> = raw
                 .split([',', ';', ' ', '\n', '\r', '\t'])
@@ -1128,10 +1201,12 @@ mod tests {
 
     fn take(raw: *mut c_char) -> Value {
         assert!(!raw.is_null(), "the reply pointer must not be null");
+        // SAFETY: Test helper asserts `raw` is non-null and returned by an `aether_*` FFI export.
         let text = unsafe { CStr::from_ptr(raw) }
             .to_str()
             .expect("utf-8 reply")
             .to_string();
+        // SAFETY: Test frees either null or a pointer returned by an `aether_*` export once.
         unsafe { aether_string_free(raw) };
         serde_json::from_str(&text).expect("the reply must be json")
     }
@@ -1149,11 +1224,13 @@ mod tests {
 
     #[test]
     fn freeing_a_null_string_is_harmless() {
+        // SAFETY: Test frees either null or a pointer returned by an `aether_*` export once.
         unsafe { aether_string_free(std::ptr::null_mut()) };
     }
 
     #[test]
     fn a_null_payload_is_reported_instead_of_crashing() {
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_identity_open(std::ptr::null()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("null"));
@@ -1162,6 +1239,7 @@ mod tests {
     #[test]
     fn a_payload_that_is_not_json_is_reported() {
         let payload = text_of("not json at all");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_identity_open(payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("usable json"));
@@ -1194,6 +1272,7 @@ mod tests {
     #[test]
     fn a_bad_team_name_is_rejected_before_any_request_is_made() {
         let payload = text_of("{\"team\":\"bad name!\"}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_team_sign_in(payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("not a usable"));
@@ -1202,6 +1281,7 @@ mod tests {
     #[test]
     fn requesting_a_code_without_an_email_is_rejected() {
         let payload = text_of("{\"team\":\"acme\"}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_team_code_request(payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("email"));
@@ -1210,6 +1290,7 @@ mod tests {
     #[test]
     fn a_token_that_is_not_a_jwt_is_refused() {
         let token = text_of("not-a-jwt");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_team_token_set(token.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("jwt"));
@@ -1270,6 +1351,7 @@ mod tests {
         assert!(stats["bytes_down"].is_u64());
 
         let profile = text_of("{\"extra\":{\"AETHER_PERF_PROFILE\":\"high-throughput\"}}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let applied = take(unsafe { aether_profile_apply(profile.as_ptr()) });
         assert_eq!(applied["ok"], json!(true));
         assert_eq!(applied["applied"], json!(1));
@@ -1281,6 +1363,7 @@ mod tests {
 
         // Dangerous keys outside ALLOWED_EXTRA_KEYS must be rejected at the FFI boundary too.
         let dangerous = text_of("{\"extra\":{\"AETHER_PSIPHON_BIN\":\"\\\\\\\\evil\\\\p.exe\"}}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let rejected = take(unsafe { aether_profile_apply(dangerous.as_ptr()) });
         assert_eq!(rejected["ok"], json!(false));
         assert!(crate::settings::var("AETHER_PSIPHON_BIN").is_err());
@@ -1316,6 +1399,7 @@ mod tests {
     #[test]
     fn the_core_refuses_an_argument_list_that_is_not_a_json_array() {
         let payload = text_of("--socks 127.0.0.1:1819");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_core_start(payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("json array"));
@@ -1324,6 +1408,7 @@ mod tests {
     #[test]
     fn an_unparsable_socks_address_is_reported() {
         let payload = text_of("{\"peer\":\"1.2.3.4:443\",\"socks\":\"not-an-address\"}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_tunnel_start(1, payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
     }
@@ -1331,6 +1416,7 @@ mod tests {
     #[test]
     fn an_unparsable_peer_is_reported() {
         let payload = text_of("{\"peer\":\"nonsense\"}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_verify_start(1, payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
     }
@@ -1383,7 +1469,9 @@ mod tests {
             "{{\"peer\":\"{}\",\"socks\":\"127.0.0.1:0\",\"ech\":true}}",
             peer.local_addr().expect("its address")
         ));
+        // SAFETY: Test passes a valid NUL-terminated `CString` pointer to `aether_verify_start`.
         let verify = take(unsafe { aether_verify_start(identity, payload.as_ptr()) });
+        // SAFETY: Test passes a valid NUL-terminated `CString` pointer to `aether_tunnel_start`.
         let tunnel = take(unsafe { aether_tunnel_start(identity, payload.as_ptr()) });
         for started in [verify, tunnel] {
             let result = finished(started, std::time::Duration::from_secs(30));
@@ -1456,13 +1544,16 @@ mod tests {
             r#"{"schema_version":2,"protocol":"masque","auto":true,"noize":"stealth","tun_mtu":1240,"extra":{"AETHER_OFFLINE_GUARD":"1"}}"#,
         );
         assert_eq!(aether_schema_version(), 2);
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let val = take(unsafe { aether_config_validate(cfg.as_ptr()) });
         assert_eq!(val["valid"], json!(true), "{val}");
 
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let created = take(unsafe { aether_instance_new(cfg.as_ptr()) });
         assert_eq!(created["ok"], json!(true), "{created}");
         let id = created["instance"].as_u64().expect("instance id");
 
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let upd = take(unsafe {
             aether_instance_update_config(
                 id,
@@ -1472,6 +1563,7 @@ mod tests {
         assert_eq!(upd["ok"], json!(true), "{upd}");
         assert_eq!(upd["applied"], json!(1));
 
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let net = take(unsafe {
             aether_instance_notify_network_changed(id, text_of("8.8.8.8, 9.9.9.9").as_ptr())
         });

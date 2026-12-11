@@ -140,6 +140,7 @@ fn total_mem_mb() -> Option<u64> {
     let mut size: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     let name = b"hw.memsize\0";
+    // SAFETY: `name` is NUL-terminated; `mem` and `len` are valid writable local stack variables.
     let ret = unsafe {
         libc::sysctlbyname(
             name.as_ptr() as *const libc::c_char,
@@ -190,6 +191,7 @@ fn total_mem_mb() -> Option<u64> {
         avail_extended_virtual: 0,
     };
 
+    // SAFETY: `status` has `dw_length == size_of::<MemoryStatusEx>()` (const-asserted == 64) and is exclusively borrowed.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     if ok != 0 {
         Some(status.total_phys / 1024 / 1024)
@@ -384,6 +386,7 @@ pub fn raise_fd_limit() {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: `limit` is a valid initialized `libc::rlimit` struct exclusively borrowed for `getrlimit`.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
         return;
     }
@@ -406,6 +409,7 @@ pub fn raise_fd_limit() {
         rlim_cur: wanted,
         rlim_max: limit.rlim_max,
     };
+    // SAFETY: `raised` is a valid `libc::rlimit` with `rlim_cur <= rlim_max`.
     if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
         log::debug!(
             "[*] open file limit raised from {} to {}",
@@ -425,6 +429,7 @@ fn macos_max_files_per_proc() -> libc::rlim_t {
     let mut value: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>();
     let name = b"kern.maxfilesperproc\0";
+    // SAFETY: `name` is NUL-terminated; `max_files` and `len` are valid writable local stack variables.
     let ret = unsafe {
         libc::sysctlbyname(
             name.as_ptr() as *const libc::c_char,
@@ -447,6 +452,7 @@ pub fn open_file_limit() -> Option<usize> {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: `limit` is a valid initialized `libc::rlimit` struct exclusively borrowed for `getrlimit`.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0
         || limit.rlim_cur == libc::RLIM_INFINITY
     {

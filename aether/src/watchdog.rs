@@ -374,6 +374,7 @@ fn android_property_dns_servers() -> Vec<IpAddr> {
     let mut out = Vec::new();
     for key in [b"net.dns1\0", b"net.dns2\0", b"net.dns3\0", b"net.dns4\0"] {
         let mut buf = [0u8; 92];
+        // SAFETY: `key` is NUL-terminated and `buf` is 92 bytes (`PROP_VALUE_MAX`), as required by Bionic `__system_property_get`.
         let len = unsafe {
             __system_property_get(key.as_ptr().cast(), buf.as_mut_ptr().cast())
         };
@@ -438,23 +439,28 @@ fn system_dns_servers() -> Vec<IpAddr> {
     }
 
     let mut len: u32 = 0;
+    // SAFETY: Querying required buffer length with a null output pointer is documented by `GetNetworkParams`.
     let first = unsafe { GetNetworkParams(std::ptr::null_mut(), &mut len) };
     if first != ERROR_BUFFER_OVERFLOW || len < std::mem::size_of::<FixedInfo>() as u32 {
         return Vec::new();
     }
-    let mut buf = vec![0u8; len as usize];
+    let words = (len as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    // SAFETY: `buf` is `usize`-aligned (sufficient for `FixedInfo` pointers) and sized to at least `len` bytes.
     let rc = unsafe { GetNetworkParams(buf.as_mut_ptr().cast(), &mut len) };
     if rc != 0 {
         return Vec::new();
     }
 
     let mut out = crate::context::injected_system_dns();
+    // SAFETY: `GetNetworkParams` returned `ERROR_SUCCESS` and populated `FixedInfo` in aligned `buf`.
     let info = unsafe { &*(buf.as_ptr().cast::<FixedInfo>()) };
     let mut cur: *const IpAddrString = &info.dns_server_list;
     for _ in 0..16 {
         if cur.is_null() {
             break;
         }
+        // SAFETY: `cur` is non-null and points into the linked list inside `buf` populated by `GetNetworkParams`.
         let node = unsafe { &*cur };
         let nul = node
             .ip_address

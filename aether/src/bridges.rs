@@ -361,7 +361,7 @@ fn ask(path: &Path) -> Option<Vec<String>> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::process::CommandExt;
-        // Ensure a SIGKILL on the parent app never leaves an orphan PT probe child behind.
+        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe between `fork` and `exec`.
         unsafe {
             cmd.pre_exec(|| {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);

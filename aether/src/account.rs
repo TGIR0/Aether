@@ -179,6 +179,7 @@ impl std::fmt::Debug for Identity {
 
 pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid exclusive `&mut u8` reference within `buf`; volatile write prevents dead-store elimination.
         unsafe {
             std::ptr::write_volatile(b, 0);
         }
@@ -191,7 +192,7 @@ impl Drop for Identity {
         zeroize_bytes(&mut self.wg_private_key);
         zeroize_bytes(&mut self.key_pem);
         self.key_pem.clear();
-        // Zeroing a String's bytes yields valid UTF-8 (NULs) before clearing.
+        // SAFETY: Zeroing a String's bytes yields valid UTF-8 (NUL bytes) before `clear()`.
         unsafe {
             zeroize_bytes(self.access_token.as_bytes_mut());
         }

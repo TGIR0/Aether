@@ -849,11 +849,15 @@ pub(crate) mod job_object {
 
     pub(crate) struct JobGuard(*mut c_void);
 
+    // SAFETY: Win32 Job Object handles are process-global kernel objects safe to transfer across threads.
     unsafe impl Send for JobGuard {}
+    // SAFETY: `JobGuard` only assigns processes via kernel-synchronized Win32 API and closes on `&mut self` drop.
     unsafe impl Sync for JobGuard {}
 
     impl JobGuard {
         pub(crate) fn create() -> Option<Self> {
+            // SAFETY: Win32 `CreateJobObjectW` + `SetInformationJobObject` operate on a local zero-initialized
+            // `JobObjectExtendedLimitInformation` struct and close the handle on error.
             unsafe {
                 let job = CreateJobObjectW(null(), null());
                 if job.is_null() {
@@ -879,6 +883,7 @@ pub(crate) mod job_object {
             if process_handle.is_null() || self.0.is_null() {
                 return false;
             }
+            // SAFETY: `self.0` is a live Job Object handle owned by `JobGuard` and `process_handle` is non-null.
             unsafe { AssignProcessToJobObject(self.0, process_handle) != 0 }
         }
     }
@@ -886,6 +891,7 @@ pub(crate) mod job_object {
     impl Drop for JobGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` is uniquely owned by `JobGuard` and nulled immediately after closing.
                 unsafe {
                     CloseHandle(self.0);
                 }
@@ -1040,6 +1046,7 @@ async fn start_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // SAFETY: `prctl` and `getppid` are async-signal-safe between `fork` and `exec`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         let parent_pid = std::process::id();

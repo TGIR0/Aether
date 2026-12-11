@@ -214,6 +214,7 @@ fn apply_egress_protection(socket: &SockRef<'_>) -> io::Result<()> {
             if !ctx_ptr.is_null() {
                 invoked = true;
                 let user = ctx.egress.protect_ctx_user.load(Ordering::Acquire) as *mut c_void;
+                // SAFETY: `ctx_ptr` was stored from a valid `ProtectFdWithContextCallback` fn pointer and checked non-null.
                 let cb: ProtectFdWithContextCallback = unsafe { std::mem::transmute(ctx_ptr) };
                 let rc = cb(user, fd);
                 if rc != 0 {
@@ -225,6 +226,7 @@ fn apply_egress_protection(socket: &SockRef<'_>) -> io::Result<()> {
                 let leg_ptr = ctx.egress.protect_cb.load(Ordering::Acquire);
                 if !leg_ptr.is_null() {
                     invoked = true;
+                    // SAFETY: `leg_ptr` was stored from a valid `ProtectFdCallback` fn pointer and checked non-null.
                     let cb: ProtectFdCallback = unsafe { std::mem::transmute(leg_ptr) };
                     let rc = cb(fd);
                     if rc != 0 {
@@ -238,6 +240,7 @@ fn apply_egress_protection(socket: &SockRef<'_>) -> io::Result<()> {
         if !invoked {
             let cb_ptr = PROTECT_FD_CB.load(Ordering::Acquire);
             if !cb_ptr.is_null() {
+                // SAFETY: `cb_ptr` was stored from a valid `ProtectFdCallback` fn pointer and checked non-null.
                 let cb: ProtectFdCallback = unsafe { std::mem::transmute(cb_ptr) };
                 let rc = cb(fd);
                 if rc != 0 {
@@ -275,6 +278,7 @@ fn resolve_apple_if_index(iface: &str) -> io::Result<u32> {
     }
     let cname = CString::new(iface)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+    // SAFETY: `cname` is a NUL-terminated `CString` valid for the duration of `if_nametoindex`.
     let raw = unsafe { libc::if_nametoindex(cname.as_ptr()) };
     if raw == 0 {
         return Err(io::Error::new(
@@ -292,8 +296,10 @@ fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::R
     let idx = target.index;
     let fd = socket.as_raw_fd();
 
+    // SAFETY: `libc::sockaddr_storage` is a plain C struct where all-zeroes is a valid initial state.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `fd` is borrowed from a live socket; `storage` and `len` are valid writable local pointers.
     let rc_name = unsafe {
         libc::getsockname(
             fd,
@@ -306,6 +312,7 @@ fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::R
     }
 
     let set_v4 = || -> io::Result<()> {
+        // SAFETY: `fd` is a live socket and `idx` is a valid `u32` option value of size `size_of::<u32>()`.
         let rc = unsafe {
             libc::setsockopt(
                 fd,
@@ -322,6 +329,7 @@ fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::R
     };
 
     let set_v6 = || -> io::Result<()> {
+        // SAFETY: `fd` is a live socket and `idx` is a valid `u32` option value of size `size_of::<u32>()`.
         let rc = unsafe {
             libc::setsockopt(
                 fd,
@@ -373,6 +381,7 @@ fn resolve_windows_if_index(iface: &str) -> io::Result<u32> {
 
     let wide: Vec<u16> = OsStr::new(iface).encode_wide().chain(Some(0)).collect();
     let mut luid: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `luid` is a valid writable `u64`.
     let rc = unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) };
     if rc != 0 {
         return Err(io::Error::new(
@@ -381,6 +390,7 @@ fn resolve_windows_if_index(iface: &str) -> io::Result<u32> {
         ));
     }
     let mut index: u32 = 0;
+    // SAFETY: `luid` was populated by `ConvertInterfaceAliasToLuid` and `index` is a valid writable `u32`.
     let rc2 = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
     if rc2 != 0 || index == 0 {
         return Err(io::Error::new(
@@ -433,8 +443,10 @@ fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::R
     let idx = target.index;
     let raw = socket.as_raw_socket() as usize;
 
+    // SAFETY: `WsaProtocolInfoW` is a C ABI struct where all-zeroes is a valid initial state.
     let mut info: WsaProtocolInfoW = unsafe { std::mem::zeroed() };
     let mut info_len = std::mem::size_of::<WsaProtocolInfoW>() as i32;
+    // SAFETY: `raw` is a live Winsock handle and `info` has exact byte size `info_len`.
     let rc_info = unsafe {
         getsockopt(
             raw,
@@ -450,6 +462,7 @@ fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::R
 
     let set_v4 = || -> io::Result<()> {
         let v4_val = idx.to_be_bytes();
+        // SAFETY: `raw` is a live IPv4 Winsock socket and `v4_val` holds 4 valid bytes.
         let rc = unsafe { setsockopt(raw, IPPROTO_IP, IP_UNICAST_IF, v4_val.as_ptr(), 4) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -459,6 +472,7 @@ fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::R
 
     let set_v6 = || -> io::Result<()> {
         let v6_val = idx.to_ne_bytes();
+        // SAFETY: `raw` is a live IPv6 Winsock socket and `v6_val` holds 4 valid bytes.
         let rc = unsafe { setsockopt(raw, IPPROTO_IPV6, IPV6_UNICAST_IF, v6_val.as_ptr(), 4) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -775,6 +789,7 @@ pub(crate) fn disable_udp_connreset(socket: &impl std::os::windows::io::AsRawSoc
 
     let enable: u32 = 0;
     let mut returned: u32 = 0;
+    // SAFETY: `socket` is a live UDP Winsock handle; `flag` and `returned` are valid 4-byte stack locals.
     let rc = unsafe {
         WSAIoctl(
             socket.as_raw_socket() as usize,
@@ -1122,6 +1137,7 @@ mod tests {
             fn GetBestInterface(dest_addr: u32, best_if_index: *mut u32) -> u32;
         }
         let mut best_idx: u32 = 0;
+        // SAFETY: `best_idx` is a valid writable `u32` passed to `iphlpapi::GetBestInterface`.
         let rc = unsafe { GetBestInterface(u32::from_ne_bytes([1, 1, 1, 1]), &mut best_idx) };
         assert_eq!(rc, 0);
         set_egress_iface(Some(best_idx.to_string())).expect("set egress iface");
@@ -1147,6 +1163,7 @@ mod tests {
         }
         let mut best_idx: u32 = 0;
         let dest = u32::from_ne_bytes([1, 1, 1, 1]);
+        // SAFETY: `best_idx` is a valid writable `u32` passed to `iphlpapi::GetBestInterface`.
         let rc = unsafe { GetBestInterface(dest, &mut best_idx) };
         assert_eq!(rc, 0, "GetBestInterface failed with {rc}");
         assert!(best_idx > 0);

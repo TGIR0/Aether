@@ -372,43 +372,50 @@ fn cached_windows_root_ders() -> &'static [Vec<u8>] {
 
     unsafe fn allows_server_auth(ctx: *const CertContext) -> bool {
         let mut needed: u32 = 0;
-        SetLastError(0);
-        if CertGetEnhancedKeyUsage(ctx, 0, ptr::null_mut(), &mut needed) == 0 {
-            return GetLastError() == CRYPT_E_NOT_FOUND;
+        // SAFETY: `ctx` is a valid CryptoAPI `CERT_CONTEXT` pointer guaranteed by caller.
+        unsafe {
+            SetLastError(0);
+            if CertGetEnhancedKeyUsage(ctx, 0, ptr::null_mut(), &mut needed) == 0 {
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
         }
         if (needed as usize) < std::mem::size_of::<CertEnhKeyUsage>() {
             return false;
         }
         let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
         let mut buf = vec![0usize; words];
-        SetLastError(0);
-        if CertGetEnhancedKeyUsage(ctx, 0, buf.as_mut_ptr().cast(), &mut needed) == 0 {
-            return false;
+        // SAFETY: `buf` is usize-aligned and sized to at least `needed` bytes returned by CryptoAPI.
+        unsafe {
+            SetLastError(0);
+            if CertGetEnhancedKeyUsage(ctx, 0, buf.as_mut_ptr().cast(), &mut needed) == 0 {
+                return false;
+            }
+            let usage = &*(buf.as_ptr().cast::<CertEnhKeyUsage>());
+            if usage.c_usage_identifier == 0 {
+                // CRYPT_E_NOT_FOUND means unrestricted; ERROR_SUCCESS with 0 OIDs means disabled.
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
+            if usage.rgpsz_usage_identifier.is_null() {
+                return false;
+            }
+            let oids = std::slice::from_raw_parts(
+                usage.rgpsz_usage_identifier,
+                usage.c_usage_identifier as usize,
+            );
+            oids.iter().any(|&oid_ptr| {
+                !oid_ptr.is_null()
+                    && CStr::from_ptr(oid_ptr)
+                        .to_str()
+                        .is_ok_and(|oid| oid == SERVER_AUTH_OID || oid == ANY_EKU_OID)
+            })
         }
-        let usage = &*(buf.as_ptr().cast::<CertEnhKeyUsage>());
-        if usage.c_usage_identifier == 0 {
-            // CRYPT_E_NOT_FOUND means unrestricted; ERROR_SUCCESS with 0 OIDs means disabled.
-            return GetLastError() == CRYPT_E_NOT_FOUND;
-        }
-        if usage.rgpsz_usage_identifier.is_null() {
-            return false;
-        }
-        let oids = std::slice::from_raw_parts(
-            usage.rgpsz_usage_identifier,
-            usage.c_usage_identifier as usize,
-        );
-        oids.iter().any(|&oid_ptr| {
-            !oid_ptr.is_null()
-                && CStr::from_ptr(oid_ptr)
-                    .to_str()
-                    .is_ok_and(|oid| oid == SERVER_AUTH_OID || oid == ANY_EKU_OID)
-        })
     }
 
     static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     ROOTS.get_or_init(|| {
         let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
         let mut ders = Vec::new();
+        // SAFETY: CryptoAPI store handle is checked for null, enumerated while open, and closed before returning.
         unsafe {
             let store = CertOpenStore(
                 CERT_STORE_PROV_SYSTEM_W,
@@ -853,6 +860,7 @@ fn tls13_cipher_ids(list: &str) -> Result<Vec<u16>> {
 /// suites of `builder`, in order, in place of BoringSSL's own.
 fn set_tls13_ciphers(builder: &mut SslContextBuilder, list: &str) -> Result<()> {
     let ids = tls13_cipher_ids(list)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let set = unsafe {
         SSL_CTX_set1_tls13_ciphers(
             builder.as_ptr().cast(),
@@ -876,6 +884,7 @@ fn known_group_ids() -> &'static [u16] {
     static IDS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
     IDS.get_or_init(|| {
         (0..=u16::MAX)
+            // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
             .filter(|&id| !unsafe { SSL_get_group_name(id) }.is_null())
             .collect()
     })
@@ -896,6 +905,7 @@ fn group_ids(list: &str) -> Result<Vec<u16>> {
             let unknown = || AetherError::Tls(format!("{name:?} is no group BoringSSL takes"));
             let text = CString::new(name).map_err(|_| unknown())?;
             let ssl = Ssl::new(&context).map_err(tls)?;
+            // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
             let alone = unsafe { SSL_set1_groups_list(ssl.as_ptr().cast(), text.as_ptr()) };
             if name.is_empty() || alone != 1 {
                 return Err(unknown());
@@ -903,6 +913,7 @@ fn group_ids(list: &str) -> Result<Vec<u16>> {
             known_group_ids()
                 .iter()
                 .copied()
+                // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
                 .find(|id| unsafe { SSL_set1_client_key_shares(ssl.as_ptr().cast(), id, 1) } == 1)
                 .ok_or_else(unknown)
         })
@@ -917,6 +928,7 @@ fn group_ids(list: &str) -> Result<Vec<u16>> {
 /// order: each one of the groups of `ssl`, in their order, and named once.
 fn set_key_shares(ssl: &mut SslRef, list: &str) -> Result<()> {
     let ids = group_ids(list)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let set = unsafe { SSL_set1_client_key_shares(ssl.as_ptr().cast(), ids.as_ptr(), ids.len()) };
     if set != 1 {
         let _ = boring::error::ErrorStack::get();
@@ -940,8 +952,10 @@ fn known_sigalgs() -> &'static [(String, u16)] {
         (0..=u16::MAX)
             .filter(|&id| id != SIGN_RSA_PKCS1_MD5_SHA1)
             .filter_map(|id| {
+                // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
                 let name = unsafe { SSL_get_signature_algorithm_name(id, 1) };
                 (!name.is_null()).then(|| {
+                    // SAFETY: `name` was returned non-null by BoringSSL `SSL_get_signature_algorithm_name` (static C string).
                     let name = unsafe { CStr::from_ptr(name) };
                     (name.to_string_lossy().into_owned(), id)
                 })
@@ -975,6 +989,7 @@ fn sigalg_ids(list: &str) -> Result<Vec<u16>> {
 /// The handshake's own key signs as before: the client certificate of MASQUE is apart.
 fn set_sigalgs(builder: &mut SslContextBuilder, list: &str) -> Result<()> {
     let ids = sigalg_ids(list)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let set = unsafe {
         SSL_CTX_set_verify_algorithm_prefs(builder.as_ptr().cast(), ids.as_ptr(), ids.len())
     };
@@ -1059,6 +1074,7 @@ unsafe fn decompressed(
     decompress: fn(&[u8], &mut [u8]) -> bool,
 ) -> c_int {
     let mut data: *mut u8 = ptr::null_mut();
+    // SAFETY: BoringSSL allocates a `CRYPTO_BUFFER` and initializes `data` on success; checked for null below.
     let buffer = unsafe { CRYPTO_BUFFER_alloc(&mut data, len) };
     if buffer.is_null() || (len > 0 && data.is_null()) {
         return 0;
@@ -1066,11 +1082,13 @@ unsafe fn decompressed(
     let input = if input_len == 0 {
         &[][..]
     } else {
+        // SAFETY: BoringSSL guarantees pointer and length cover a valid readable byte slice for this call.
         unsafe { std::slice::from_raw_parts(input, input_len) }
     };
     let output = if len == 0 {
         &mut [][..]
     } else {
+        // SAFETY: `data` was allocated by `CRYPTO_BUFFER_alloc` for `len` writable bytes.
         unsafe {
             ptr::write_bytes(data, 0, len);
             std::slice::from_raw_parts_mut(data, len)
@@ -1080,9 +1098,11 @@ unsafe fn decompressed(
     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decompress(input, output)))
         .unwrap_or(false);
     if !done {
+        // SAFETY: `buffer` was allocated by `CRYPTO_BUFFER_alloc` and is freed once on decompression failure.
         unsafe { CRYPTO_BUFFER_free(buffer) };
         return 0;
     }
+    // SAFETY: BoringSSL passes a valid writable `out` pointer for the allocated `CRYPTO_BUFFER`.
     unsafe { *out = buffer };
     1
 }
@@ -1094,6 +1114,7 @@ unsafe extern "C" fn decompress_zlib(
     input: *const u8,
     input_len: usize,
 ) -> c_int {
+    // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
     unsafe { decompressed(out, len, input, input_len, zlib_into) }
 }
 
@@ -1104,6 +1125,7 @@ unsafe extern "C" fn decompress_brotli(
     input: *const u8,
     input_len: usize,
 ) -> c_int {
+    // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
     unsafe { decompressed(out, len, input, input_len, brotli_into) }
 }
 
@@ -1114,6 +1136,7 @@ unsafe extern "C" fn decompress_zstd(
     input: *const u8,
     input_len: usize,
 ) -> c_int {
+    // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
     unsafe { decompressed(out, len, input, input_len, zstd_into) }
 }
 
@@ -1129,6 +1152,7 @@ fn offer_cert_compression(builder: &mut SslContextBuilder, list: &str) -> Result
                     "{name:?} is no certificate compression Aether has (zlib, brotli and zstd)"
                 ))
             })?;
+        // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
         let added = unsafe {
             SSL_CTX_add_cert_compression_alg(
                 builder.as_ptr().cast(),
@@ -1185,6 +1209,7 @@ fn trust_anchor_ids(list: &str) -> Result<Vec<u8>> {
 /// Asks, on `builder`, for the trust anchors `list` names (see `trust_anchor_ids`), in order.
 fn ask_trust_anchors(builder: &mut SslContextBuilder, list: &str) -> Result<()> {
     let ids = trust_anchor_ids(list)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let set = unsafe {
         SSL_CTX_set1_requested_trust_anchors(builder.as_ptr().cast(), ids.as_ptr(), ids.len())
     };
@@ -1229,11 +1254,13 @@ fn alps_new_codepoint(codepoint: &str) -> Result<bool> {
 /// offers it: a server that takes ALPS gets them once the handshake is encrypted.
 fn offer_alps(ssl: &mut SslRef, codepoint: &str, alpn: &[u8]) -> Result<()> {
     let new = alps_new_codepoint(codepoint)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     unsafe { SSL_set_alps_use_new_codepoint(ssl.as_ptr().cast(), c_int::from(new)) };
     for protocol in alpn_protocols(alpn)
         .into_iter()
         .filter(|protocol| ALPS_PROTOCOLS.contains(protocol))
     {
+        // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
         let added = unsafe {
             SSL_add_application_settings(
                 ssl.as_ptr().cast(),
@@ -1264,6 +1291,7 @@ fn server_padding(value: &str) -> Result<u16> {
 /// Asks the server of `ssl` for the padding --tls-server-padding `value` gives.
 fn ask_server_padding(ssl: &mut SslRef, value: &str) -> Result<()> {
     let bytes = server_padding(value)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     unsafe { SSL_set_server_padding_request(ssl.as_ptr().cast(), bytes) };
     Ok(())
 }
@@ -1693,6 +1721,7 @@ pub fn inject_ech(conn: &mut quiche::Connection, ech_config_list: &[u8]) -> Resu
     let ssl: &mut boring::ssl::SslRef = conn.as_mut();
     let ssl_ptr = ssl.as_ptr() as *mut c_void;
 
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let rc = unsafe {
         SSL_set1_ech_config_list(ssl_ptr, ech_config_list.as_ptr(), ech_config_list.len())
     };
@@ -1798,6 +1827,7 @@ pub fn extract_ech_retry_configs(conn: &mut quiche::Connection) -> Option<Vec<u8
     let mut out: *const u8 = ptr::null();
     let mut out_len: usize = 0;
 
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     unsafe {
         SSL_get0_ech_retry_configs(ssl_ptr, &mut out, &mut out_len);
     }
@@ -1806,6 +1836,7 @@ pub fn extract_ech_retry_configs(conn: &mut quiche::Connection) -> Option<Vec<u8
         return None;
     }
 
+    // SAFETY: BoringSSL guarantees pointer and length cover a valid readable byte slice for this call.
     let slice = unsafe { std::slice::from_raw_parts(out, out_len) };
     usable_retry(slice)
 }
@@ -2297,6 +2328,7 @@ mod tests {
         impl EchKey {
             fn generate(public_name: &str, config_id: u8) -> Self {
                 let name = CString::new(public_name).unwrap();
+                // SAFETY: BoringSSL HPKE/ECH key handles are checked for null and freed in `Drop` or on error.
                 unsafe {
                     let key = EVP_HPKE_KEY_new();
                     assert_eq!(EVP_HPKE_KEY_generate(key, EVP_hpke_x25519_hkdf_sha256()), 1);
@@ -2328,6 +2360,7 @@ mod tests {
 
         impl Drop for EchKey {
             fn drop(&mut self) {
+                // SAFETY: BoringSSL HPKE/ECH key handles are checked for null and freed in `Drop` or on error.
                 unsafe { EVP_HPKE_KEY_free(self.key) }
             }
         }
@@ -2359,6 +2392,7 @@ mod tests {
             let mut ctx = SslContextBuilder::new(SslMethod::tls()).unwrap();
             ctx.set_certificate(&cert).unwrap();
             ctx.set_private_key(&key).unwrap();
+            // SAFETY: BoringSSL HPKE/ECH key handles are checked for null and freed in `Drop` or on error.
             unsafe {
                 let keys = SSL_ECH_KEYS_new();
                 assert_eq!(
@@ -3242,9 +3276,11 @@ mod tests {
         input_len: usize,
         compress: fn(&[u8]) -> Vec<u8>,
     ) -> c_int {
+        // SAFETY: BoringSSL guarantees pointer and length cover a valid readable byte slice for this call.
         let input = unsafe { std::slice::from_raw_parts(input, input_len) };
         let bytes = compress(input);
         COMPRESSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: `out` is a valid BoringSSL `CBB` passed to the test callback and `bytes` is a live slice.
         unsafe { CBB_add_bytes(out, bytes.as_ptr(), bytes.len()) }
     }
 
@@ -3343,6 +3379,7 @@ mod tests {
         builder
             .set_private_key(&PKey::private_key_from_pem(&pair.key_pem).expect("a key"))
             .expect("the key");
+        // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
         let added = unsafe {
             SSL_CTX_add_cert_compression_alg(builder.as_ptr().cast(), id, Some(compress), None)
         };
@@ -3386,6 +3423,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, zlib_of) }
         }
         unsafe extern "C" fn brotli_server(
@@ -3394,6 +3432,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, brotli_of) }
         }
         unsafe extern "C" fn zstd_server(
@@ -3402,6 +3441,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, zstd_of) }
         }
         // A certificate one byte short of the length the server gives, and one byte over it.
@@ -3411,6 +3451,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, |input| zlib_of(&input[..input.len() - 1])) }
         }
         unsafe extern "C" fn long_brotli_server(
@@ -3419,6 +3460,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, |input| brotli_of(&[input, &[0]].concat())) }
         }
         unsafe extern "C" fn short_brotli_server(
@@ -3427,6 +3469,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe {
                 compressed(out, input, len, |input| {
                     brotli_of(&input[..input.len() - 1])
@@ -3439,6 +3482,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, |input| zstd_of(&[input, &[0]].concat())) }
         }
         // A frame that asks for the largest window the core takes, and one that asks for twice.
@@ -3448,6 +3492,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe {
                 compressed(out, input, len, |input| {
                     zstd_window_of(input, ZSTD_WINDOW_LOG_MAX)
@@ -3460,6 +3505,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe {
                 compressed(out, input, len, |input| {
                     zstd_window_of(input, ZSTD_WINDOW_LOG_MAX + 1)
@@ -3543,6 +3589,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.expect("a connection");
                 let ssl = Ssl::new(acceptor.context()).expect("a connection");
+                // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
                 unsafe {
                     SSL_set_alps_use_new_codepoint(ssl.as_ptr().cast(), c_int::from(new));
                     let settings = b"the server's settings";
@@ -3586,13 +3633,16 @@ mod tests {
                 "{codepoint}"
             );
             assert_eq!(
+                // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
                 unsafe { SSL_has_application_settings(ssl.as_ptr().cast()) },
                 1,
                 "{codepoint}"
             );
             let (mut data, mut len) = (ptr::null(), 0);
+            // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
             unsafe { SSL_get0_peer_application_settings(ssl.as_ptr().cast(), &mut data, &mut len) };
             assert_eq!(
+                // SAFETY: BoringSSL guarantees pointer and length cover a valid readable byte slice for this call.
                 unsafe { std::slice::from_raw_parts(data, len) },
                 b"the server's settings",
                 "{codepoint}"

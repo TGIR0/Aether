@@ -324,8 +324,10 @@ struct WinHighResTimer {
 }
 
 #[cfg(windows)]
+// SAFETY: Win32 waitable timer and event handles are thread-agnostic kernel handles closed only after joining the waiter thread in `Drop`.
 unsafe impl Send for WinHighResTimer {}
 #[cfg(windows)]
+// SAFETY: `WinHighResTimer` is only mutated via `&mut self` (`sleep`/`drop`) and uses atomics for cross-thread signaling.
 unsafe impl Sync for WinHighResTimer {}
 
 #[cfg(windows)]
@@ -363,6 +365,7 @@ impl WinHighResTimer {
             fn CloseHandle(handle: *mut c_void) -> i32;
         }
 
+        // SAFETY: Passing null security/name pointers to `CreateWaitableTimerExW` creates an unnamed timer; checked for null below.
         let timer = unsafe {
             CreateWaitableTimerExW(
                 null_mut(),
@@ -374,8 +377,10 @@ impl WinHighResTimer {
         if timer.is_null() {
             return None;
         }
+        // SAFETY: Passing null security/name pointers to `CreateEventW` creates an unnamed manual-reset event; checked for null below.
         let stop_event = unsafe { CreateEventW(null_mut(), 1, 0, std::ptr::null()) };
         if stop_event.is_null() {
+            // SAFETY: `timer` is a live handle owned locally and never shared because creation failed.
             unsafe { CloseHandle(timer) };
             return None;
         }
@@ -391,6 +396,7 @@ impl WinHighResTimer {
             .spawn(move || {
                 let handles = [t_timer as *mut c_void, t_stop as *mut c_void];
                 loop {
+                    // SAFETY: `WinHighResTimer::drop` signals `stop_event` and joins this thread before closing either handle.
                     let rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                     if rc == WAIT_OBJECT_0 {
                         let current = t_seq.load(Ordering::Acquire);
@@ -404,6 +410,7 @@ impl WinHighResTimer {
             }) {
             Ok(h) => h,
             Err(_) => {
+                // SAFETY: Thread spawn failed, so both handles are uniquely owned here and closed once.
                 unsafe {
                     CloseHandle(timer);
                     CloseHandle(stop_event);
@@ -440,6 +447,7 @@ impl WinHighResTimer {
         let target = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
         let due_time = -ticks_100ns;
+        // SAFETY: `self.timer` is a live waitable timer owned by `self` and `&due_time` is valid for the call.
         let ok = unsafe {
             SetWaitableTimer(
                 self.timer,
@@ -469,12 +477,14 @@ impl Drop for WinHighResTimer {
             fn CloseHandle(handle: *mut c_void) -> i32;
         }
 
+        // SAFETY: `self.stop_event` is still open until closed below after joining the wait thread.
         unsafe {
             SetEvent(self.stop_event);
         }
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+        // SAFETY: The waiter thread has exited, so both handles are uniquely owned and closed once.
         unsafe {
             CloseHandle(self.timer);
             CloseHandle(self.stop_event);
@@ -495,6 +505,7 @@ impl WinTimerGuard {
             extern "system" {
                 fn timeBeginPeriod(u_period: u32) -> u32;
             }
+            // SAFETY: Paired with `timeEndPeriod(1)` in `WinTimerGuard::drop` for `LegacyPeriod`.
             unsafe {
                 timeBeginPeriod(1);
             }
@@ -537,6 +548,7 @@ impl Drop for WinTimerGuard {
                 extern "system" {
                     fn timeEndPeriod(u_period: u32) -> u32;
                 }
+                // SAFETY: Matches the `timeBeginPeriod(1)` call made when acquiring `LegacyPeriod`.
                 unsafe {
                     timeEndPeriod(1);
                 }
@@ -689,6 +701,7 @@ pub(crate) mod udp_offload {
         fn resolve_ext(sock: usize, guid: &Guid) -> Option<usize> {
             let mut ptr: usize = 0;
             let mut returned: u32 = 0;
+            // SAFETY: `sock` is a live Winsock handle; `guid`, `ptr`, and `returned` have exact byte sizes passed to `WSAIoctl`.
             let rc = unsafe {
                 WSAIoctl(
                     sock,
@@ -708,16 +721,19 @@ pub(crate) mod udp_offload {
         fn wsarecvmsg_fn(sock: usize) -> Option<WsaRecvMsgFn> {
             static FN: OnceLock<Option<usize>> = OnceLock::new();
             let addr = (*FN.get_or_init(|| resolve_ext(sock, &WSAID_WSARECVMSG)))?;
+            // SAFETY: `addr` was returned by `SIO_GET_EXTENSION_FUNCTION_POINTER` for `WSAID_WSARECVMSG`.
             Some(unsafe { std::mem::transmute::<usize, WsaRecvMsgFn>(addr) })
         }
 
         fn wsasendmsg_fn(sock: usize) -> Option<WsaSendMsgFn> {
             static FN: OnceLock<Option<usize>> = OnceLock::new();
             let addr = (*FN.get_or_init(|| resolve_ext(sock, &WSAID_WSASENDMSG)))?;
+            // SAFETY: `addr` was returned by `SIO_GET_EXTENSION_FUNCTION_POINTER` for `WSAID_WSASENDMSG`.
             Some(unsafe { std::mem::transmute::<usize, WsaSendMsgFn>(addr) })
         }
 
         fn last_wsa_err() -> io::Error {
+            // SAFETY: `WSAGetLastError` reads thread-local Winsock error state with no pointer preconditions.
             let code = unsafe { WSAGetLastError() };
             if code == 10035 {
                 io::Error::from(io::ErrorKind::WouldBlock)
@@ -732,6 +748,7 @@ pub(crate) mod udp_offload {
                 return false;
             }
             let max_coalesced: u32 = 65_535;
+            // SAFETY: `raw` is a live UDP Winsock handle and `max_coalesced` is a valid 4-byte `u32`.
             let rc = unsafe {
                 setsockopt(
                     raw,
@@ -760,6 +777,7 @@ pub(crate) mod udp_offload {
                     buf: buf.as_mut_ptr(),
                 };
                 let mut ctrl_storage = [0usize; 16];
+                // SAFETY: `recvmsg` writes into `storage`, `data_buf`, and `usize`-aligned `ctrl_storage` within their stated lengths.
                 let ((bytes_recvd, seg_size), saddr) =
                     unsafe {
                         socket2::SockAddr::try_init(|storage, len_ptr| {
@@ -858,6 +876,7 @@ pub(crate) mod udp_offload {
                 cmsg_level: IPPROTO_UDP,
                 cmsg_type: UDP_SEND_MSG_SIZE,
             };
+            // SAFETY: `ctrl_storage` is `usize`-aligned (`8 * size_of::<usize>() >= hdr_aligned + 4`), fitting `WsaCmsgHdr` and the 4-byte GSO size.
             unsafe {
                 let base = ctrl_storage.as_mut_ptr().cast::<u8>();
                 std::ptr::write(base.cast::<WsaCmsgHdr>(), hdr);
@@ -890,6 +909,7 @@ pub(crate) mod udp_offload {
                         dw_flags: 0,
                     };
                     let mut sent: u32 = 0;
+                    // SAFETY: `raw` is a live Winsock handle; `msg` buffers (`data_buf`, `ctrl_storage`, `saddr`) outlive `sendmsg`.
                     let rc = unsafe {
                         sendmsg(
                             raw,
@@ -930,6 +950,7 @@ pub(crate) mod udp_offload {
 
         pub fn enable_udp_gro(sock: &UdpSocket) -> bool {
             let enable: libc::c_int = 1;
+            // SAFETY: `sock` owns the live FD and `enable` is a valid `c_int` option value.
             let rc = unsafe {
                 libc::setsockopt(
                     sock.as_raw_fd(),
@@ -954,6 +975,7 @@ pub(crate) mod udp_offload {
                     iov_len: buf.len(),
                 };
                 let mut cbuf = [0usize; 8];
+                // SAFETY: `recvmsg` writes into `storage`, `iov`, and `usize`-aligned `cbuf`; cmsg pointers are bounds-checked before read.
                 let ((n, seg_size), saddr) =
                     unsafe {
                         socket2::SockAddr::try_init(|storage, len_ptr| {
@@ -1018,7 +1040,9 @@ pub(crate) mod udp_offload {
             let connected = sock.peer_addr().is_ok();
             let saddr = (!connected).then(|| socket2::SockAddr::from(to));
             let mut cbuf = [0usize; 8];
+            // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure size calculations on `size_of::<u16>()`.
             let cspace = unsafe { libc::CMSG_SPACE(size_of::<u16>() as u32) as usize };
+            // SAFETY: `CMSG_LEN` is a pure size calculation on `size_of::<u16>()`.
             let clen = unsafe { libc::CMSG_LEN(size_of::<u16>() as u32) as usize };
 
             loop {
@@ -1028,6 +1052,7 @@ pub(crate) mod udp_offload {
                         iov_base: buf.as_ptr() as *mut libc::c_void,
                         iov_len: buf.len(),
                     };
+                    // SAFETY: `libc::msghdr` is a plain C struct where all-zeroes is a valid initial state.
                     let mut msg: libc::msghdr = unsafe { zeroed() };
                     if let Some(sa) = saddr.as_ref() {
                         msg.msg_name = sa.as_ptr() as *mut libc::c_void;
@@ -1038,10 +1063,12 @@ pub(crate) mod udp_offload {
                     msg.msg_control = cbuf.as_mut_ptr().cast();
                     msg.msg_controllen = cspace as _;
 
+                    // SAFETY: `msg.msg_control` points to `usize`-aligned `cbuf` with `msg_controllen == cspace`.
                     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
                     if cmsg.is_null() {
                         return Err(io::Error::from(io::ErrorKind::Unsupported));
                     }
+                    // SAFETY: `cmsg` is non-null and within `cbuf`, which holds `CMSG_SPACE(2)` bytes for the `u16` GSO segment size.
                     unsafe {
                         (*cmsg).cmsg_level = LEVEL_UDP;
                         (*cmsg).cmsg_type = UDP_SEGMENT;
@@ -1051,6 +1078,7 @@ pub(crate) mod udp_offload {
                             seg_size.min(u16::MAX as usize) as u16,
                         );
                     }
+                    // SAFETY: `fd` is a live UDP socket and all buffers referenced by `msg` stay alive across `sendmsg`.
                     let rc = unsafe { libc::sendmsg(fd, &msg, 0) };
                     if rc < 0 {
                         Err(io::Error::last_os_error())

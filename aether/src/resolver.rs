@@ -1040,9 +1040,12 @@ fn cached_windows_roots() -> &'static [Vec<u8>] {
 
     fn allows_server_auth(ctx: *const CertContext) -> bool {
         let mut needed: u32 = 0;
-        unsafe { SetLastError(0) };
-        if unsafe { CertGetEnhancedKeyUsage(ctx, 0, std::ptr::null_mut(), &mut needed) } == 0 {
-            return unsafe { GetLastError() } == CRYPT_E_NOT_FOUND;
+        // SAFETY: `ctx` is a valid non-null CryptoAPI `CERT_CONTEXT` from `CertEnumCertificatesInStore`.
+        unsafe {
+            SetLastError(0);
+            if CertGetEnhancedKeyUsage(ctx, 0, std::ptr::null_mut(), &mut needed) == 0 {
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
         }
         if needed < std::mem::size_of::<CertEnhkeyUsage>() as u32 {
             return false;
@@ -1050,34 +1053,36 @@ fn cached_windows_roots() -> &'static [Vec<u8>] {
         let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
         let mut buf = vec![0usize; words];
         let usage_ptr = buf.as_mut_ptr().cast::<CertEnhkeyUsage>();
-        unsafe { SetLastError(0) };
-        if unsafe { CertGetEnhancedKeyUsage(ctx, 0, usage_ptr, &mut needed) } == 0 {
-            return unsafe { GetLastError() } == CRYPT_E_NOT_FOUND;
-        }
-        let usage = unsafe { &*usage_ptr };
-        if usage.c_usage_identifier == 0 {
-            return unsafe { GetLastError() } == CRYPT_E_NOT_FOUND;
-        }
-        if usage.rgpsz_usage_identifier.is_null() {
-            return false;
-        }
-        let oids = unsafe {
-            std::slice::from_raw_parts(
+        // SAFETY: `buf` is `usize`-aligned and sized to at least `needed` bytes reported by CryptoAPI.
+        unsafe {
+            SetLastError(0);
+            if CertGetEnhancedKeyUsage(ctx, 0, usage_ptr, &mut needed) == 0 {
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
+            let usage = &*usage_ptr;
+            if usage.c_usage_identifier == 0 {
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
+            if usage.rgpsz_usage_identifier.is_null() {
+                return false;
+            }
+            let oids = std::slice::from_raw_parts(
                 usage.rgpsz_usage_identifier,
                 usage.c_usage_identifier as usize,
-            )
-        };
-        oids.iter().any(|&p| {
-            !p.is_null()
-                && unsafe { CStr::from_ptr(p) }
-                    .to_str()
-                    .is_ok_and(|s| s == OID_SERVER_AUTH || s == OID_ANY_EKU)
-        })
+            );
+            oids.iter().any(|&p| {
+                !p.is_null()
+                    && CStr::from_ptr(p)
+                        .to_str()
+                        .is_ok_and(|s| s == OID_SERVER_AUTH || s == OID_ANY_EKU)
+            })
+        }
     }
 
     static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     ROOTS.get_or_init(|| {
         let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+        // SAFETY: `store_name` is NUL-terminated UTF-16; returned store handle is checked for null and closed below.
         let store = unsafe {
             CertOpenStore(
                 CERT_STORE_PROV_SYSTEM_W,
@@ -1095,16 +1100,19 @@ fn cached_windows_roots() -> &'static [Vec<u8>] {
         let mut ders = Vec::new();
         let mut prev: *const CertContext = std::ptr::null();
         loop {
+            // SAFETY: `store` is open and `prev` is null or the prior context from this enumeration.
             let ctx = unsafe { CertEnumCertificatesInStore(store, prev) };
             if ctx.is_null() {
                 break;
             }
+            // SAFETY: `ctx` is non-null and valid until the next iteration or `CertCloseStore`.
             let c = unsafe { &*ctx };
             if (c.dw_cert_encoding_type & X509_ASN_ENCODING) != 0
                 && !c.pb_cert_encoded.is_null()
                 && c.cb_cert_encoded > 0
                 && allows_server_auth(ctx)
             {
+                // SAFETY: CryptoAPI guarantees `pb_cert_encoded` holds `cb_cert_encoded` readable bytes while `ctx` lives.
                 let bytes = unsafe {
                     std::slice::from_raw_parts(c.pb_cert_encoded, c.cb_cert_encoded as usize)
                 };
@@ -1112,6 +1120,7 @@ fn cached_windows_roots() -> &'static [Vec<u8>] {
             }
             prev = ctx;
         }
+        // SAFETY: `store` was opened by `CertOpenStore` and is closed once here.
         unsafe {
             CertCloseStore(store, 0);
         }

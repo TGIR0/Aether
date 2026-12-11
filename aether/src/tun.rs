@@ -287,6 +287,7 @@ pub async fn shutdown_signal() {
                 }
                 0
             }
+            // SAFETY: `handler` is a valid `extern "system" fn` with static lifetime registered once.
             unsafe {
                 SetConsoleCtrlHandler(Some(handler), 1);
             }
@@ -758,6 +759,7 @@ fn pid_is_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
+        // SAFETY: Signal 0 probes PID liveness without sending a signal.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
@@ -774,12 +776,15 @@ fn pid_is_alive(pid: u32) -> bool {
             fn CloseHandle(handle: *mut c_void) -> i32;
         }
 
+        // SAFETY: Win32 `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION`; null is checked before use.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
             return false;
         }
         let mut code: u32 = 0;
+        // SAFETY: `handle` is non-null from `OpenProcess` and `code` is a valid writable `u32`.
         let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        // SAFETY: `handle` is uniquely owned locally and closed once here.
         unsafe { CloseHandle(handle) };
         ok != 0 && code == STILL_ACTIVE
     }
@@ -1501,6 +1506,7 @@ pub fn open_linux_tun(name: &str) -> Result<std::os::unix::io::OwnedFd> {
     }
 
     let dev = CString::new("/dev/net/tun").expect("static path");
+    // SAFETY: `/dev/net/tun` path is NUL-terminated; returned FD is validated `< 0` before wrapping.
     let fd = unsafe {
         libc::open(
             dev.as_ptr(),
@@ -1518,13 +1524,16 @@ pub fn open_linux_tun(name: &str) -> Result<std::os::unix::io::OwnedFd> {
     req.ifr_name[..bytes.len()].copy_from_slice(bytes);
     req.ifr_ifru.flags = IFF_TUN | IFF_NO_PI;
 
+    // SAFETY: `fd` is an open control/tun FD and the `ioctl` struct matches kernel ABI.
     let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, &mut req) };
     if rc < 0 {
         let err = io::Error::last_os_error();
+        // SAFETY: Raw FD is uniquely owned here (before `OwnedFd` wrapping or on cleanup) and closed once.
         unsafe { libc::close(fd) };
         return Err(AetherError::Io(err));
     }
 
+    // SAFETY: FD was freshly opened (`>= 0`) and ownership transfers exclusively to `OwnedFd`.
     Ok(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) })
 }
 
@@ -1589,15 +1598,19 @@ pub fn open_tun_from_fd(raw_fd: i32, cfg: &TunConfig) -> Result<(TunIo, Box<dyn 
             format!("invalid tun_fd {raw_fd}: expected non-negative file descriptor"),
         )));
     }
+    // SAFETY: FD is live and borrowed from `OwnedFd`/open descriptor for `F_GETFL`/`F_SETFL`/`F_GETFD`/`F_SETFD`.
     let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(AetherError::Io(io::Error::last_os_error()));
     }
+    // SAFETY: FD is live and borrowed from `OwnedFd`/open descriptor for `F_GETFL`/`F_SETFL`/`F_GETFD`/`F_SETFD`.
     if unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(AetherError::Io(io::Error::last_os_error()));
     }
+    // SAFETY: FD is live and borrowed from `OwnedFd`/open descriptor for `F_GETFL`/`F_SETFL`/`F_GETFD`/`F_SETFD`.
     let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
     if fd_flags >= 0 {
+        // SAFETY: FD is live and borrowed from `OwnedFd`/open descriptor for `F_GETFL`/`F_SETFL`/`F_GETFD`/`F_SETFD`.
         let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
     }
     // SAFETY: Caller transferred exclusive ownership of a valid open descriptor (verified by fcntl).
@@ -1626,6 +1639,7 @@ fn wrap_unix_tun_fd(fd: std::os::unix::io::OwnedFd, name: String, mtu: u16) -> R
                 break;
             };
             match guard.try_io(|inner| {
+                // SAFETY: FD is live and `buf` provides valid writable memory for `buf.len()` bytes.
                 let n = unsafe {
                     libc::read(
                         inner.get_ref().as_raw_fd(),
@@ -1662,6 +1676,7 @@ fn wrap_unix_tun_fd(fd: std::os::unix::io::OwnedFd, name: String, mtu: u16) -> R
                     return;
                 };
                 match guard.try_io(|inner| {
+                    // SAFETY: FD is live and the slice provides valid readable memory for its length.
                     let n = unsafe {
                         libc::write(
                             inner.get_ref().as_raw_fd(),
@@ -2014,10 +2029,12 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
         sc_reserved: [u32; 5],
     }
 
+    // SAFETY: POSIX socket creation with valid domain/type/protocol; result checked `< 0`.
     let raw_fd = unsafe { libc::socket(PF_SYSTEM, libc::SOCK_DGRAM, SYSPROTO_CONTROL) };
     if raw_fd < 0 {
         return Err(AetherError::Io(io::Error::last_os_error()));
     }
+    // SAFETY: FD was freshly opened (`>= 0`) and ownership transfers exclusively to `OwnedFd`.
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
     let mut info = CtlInfo {
@@ -2025,6 +2042,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
         ctl_name: [0u8; 96],
     };
     info.ctl_name[..UTUN_CONTROL_NAME.len()].copy_from_slice(UTUN_CONTROL_NAME);
+    // SAFETY: `fd` is an open control/tun FD and the `ioctl` struct matches kernel ABI.
     if unsafe { libc::ioctl(fd.as_raw_fd(), CTLIOCGINFO, &mut info) } < 0 {
         return Err(AetherError::Io(io::Error::last_os_error()));
     }
@@ -2037,6 +2055,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
         sc_unit: 0,
         sc_reserved: [0; 5],
     };
+    // SAFETY: Socket FD is live and pointer/length arguments match the referenced C struct.
     if unsafe {
         libc::connect(
             fd.as_raw_fd(),
@@ -2050,6 +2069,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
 
     let mut name_buf = [0u8; 64];
     let mut name_len = name_buf.len() as libc::socklen_t;
+    // SAFETY: Socket FD is live and pointer/length arguments match the referenced C struct.
     if unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),
@@ -2068,12 +2088,15 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
         .unwrap_or(name_len as usize);
     let actual_name = String::from_utf8_lossy(&name_buf[..nul]).into_owned();
 
+    // SAFETY: FD is live and borrowed from `OwnedFd`/open descriptor for `F_GETFL`/`F_SETFL`/`F_GETFD`/`F_SETFD`.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
+        // SAFETY: FD is live and borrowed from `OwnedFd`/open descriptor for `F_GETFL`/`F_SETFL`/`F_GETFD`/`F_SETFD`.
         || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
     {
         return Err(AetherError::Io(io::Error::last_os_error()));
     }
+    // SAFETY: FD is live and borrowed from `OwnedFd`/open descriptor for `F_GETFL`/`F_SETFL`/`F_GETFD`/`F_SETFD`.
     let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
 
     // SAFETY: `fd` is an `OwnedFd` exclusively owned by `AsyncFd` and never closed externally.
@@ -2091,6 +2114,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
                 break;
             };
             match guard.try_io(|inner| {
+                // SAFETY: FD is live and `buf` provides valid writable memory for `buf.len()` bytes.
                 let n = unsafe {
                     libc::read(
                         inner.get_ref().as_raw_fd(),
@@ -2137,6 +2161,7 @@ fn open_os_tun(cfg: &TunConfig) -> Result<(TunIo, Box<dyn RouteBackend>)> {
                     return;
                 };
                 match guard.try_io(|inner| {
+                    // SAFETY: FD is live and the slice provides valid readable memory for its length.
                     let n = unsafe {
                         libc::write(
                             inner.get_ref().as_raw_fd(),
@@ -2246,18 +2271,22 @@ pub mod wintun {
         pub(crate) send_packet: SendPacketFn,
     }
 
+    // SAFETY: Loaded `wintun.dll` HMODULE and function pointers are immutable process-wide handles freed in `Drop`.
     unsafe impl Send for WintunLib {}
+    // SAFETY: WinTun exported functions are thread-safe per WinTun API contract.
     unsafe impl Sync for WintunLib {}
 
     unsafe fn sym<T: Copy>(module: *mut c_void, name: &[u8]) -> std::io::Result<T> {
-        let ptr = GetProcAddress(module, name.as_ptr());
+        // SAFETY: `module` is a live HMODULE from LoadLibraryExW and `name` is NUL-terminated.
+        let ptr = unsafe { GetProcAddress(module, name.as_ptr()) };
         if ptr.is_null() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "wintun.dll is missing required WinTun API exports",
             ));
         }
-        Ok(std::mem::transmute_copy(&ptr))
+        // SAFETY: caller guarantees `T` matches the exact WinTun `extern "system" fn` signature.
+        Ok(unsafe { std::mem::transmute_copy(&ptr) })
     }
 
     impl WintunLib {
@@ -2295,6 +2324,7 @@ pub mod wintun {
                 .encode_wide()
                 .chain(Some(0))
                 .collect();
+            // SAFETY: `wide` is a NUL-terminated UTF-16 DLL path; returned HMODULE is checked for null and freed.
             let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
             if module.is_null() {
                 return Err(std::io::Error::new(
@@ -2306,6 +2336,7 @@ pub mod wintun {
                 ));
             }
 
+            // SAFETY: `module`/`power_module` is a live HMODULE and exported symbol names are NUL-terminated.
             let resolved = unsafe {
                 || -> std::io::Result<Self> {
                     Ok(Self {
@@ -2326,6 +2357,7 @@ pub mod wintun {
             match resolved {
                 Ok(lib) => Ok(lib),
                 Err(e) => {
+                    // SAFETY: HMODULE was returned by `LoadLibraryExW` and is freed once.
                     unsafe { FreeLibrary(module) };
                     Err(e)
                 }
@@ -2336,6 +2368,7 @@ pub mod wintun {
     impl Drop for WintunLib {
         fn drop(&mut self) {
             if !self.module.is_null() {
+                // SAFETY: HMODULE was returned by `LoadLibraryExW` and is freed once.
                 unsafe { FreeLibrary(self.module) };
                 self.module = std::ptr::null_mut();
             }
@@ -2354,13 +2387,16 @@ pub mod wintun {
         lib: Arc<WintunLib>,
     }
 
+    // SAFETY: WinTun adapter, session, and event handles are OS kernel objects synchronized across threads and closed in `Drop`.
     unsafe impl Send for WintunDriver {}
+    // SAFETY: Shared access only invokes thread-safe WinTun packet/event APIs; teardown occurs exclusively in `Drop`.
     unsafe impl Sync for WintunDriver {}
 
     impl Drop for WintunDriver {
         fn drop(&mut self) {
             // Stop and join I/O threads before ending the session or freeing wintun.dll.
             self.stop.store(true, Ordering::Release);
+            // SAFETY: Win32 event handles are owned by the WinTun runtime and closed only after worker threads join.
             unsafe {
                 SetEvent(self.shutdown_event);
             }
@@ -2372,6 +2408,7 @@ pub mod wintun {
             if let Some(h) = self.writer_thread.take() {
                 let _ = h.join();
             }
+            // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
             unsafe {
                 (self.lib.end_session)(self.session);
                 (self.lib.close_adapter)(self.adapter);
@@ -2399,6 +2436,7 @@ pub mod wintun {
         let lib = Arc::new(WintunLib::load(dll_path)?);
         let wide_name = encode_wide(name);
         let wide_type = encode_wide("Aether");
+        // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
         let adapter = unsafe {
             (lib.create_adapter)(wide_name.as_ptr(), wide_type.as_ptr(), std::ptr::null())
         };
@@ -2407,25 +2445,33 @@ pub mod wintun {
         }
 
         let mut luid: u64 = 0;
+        // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
         unsafe { (lib.get_adapter_luid)(adapter, &mut luid) };
         let mut if_index: u32 = 0;
+        // SAFETY: `luid` was populated by WinTun and `if_index` is a valid writable `u32`.
         let rc = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut if_index) };
         if rc != 0 {
+            // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
             unsafe { (lib.close_adapter)(adapter) };
             return Err(std::io::Error::from_raw_os_error(rc as i32));
         }
 
+        // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
         let session = unsafe { (lib.start_session)(adapter, WINTUN_RING_CAPACITY) };
         if session.is_null() {
             let err = std::io::Error::last_os_error();
+            // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
             unsafe { (lib.close_adapter)(adapter) };
             return Err(err);
         }
 
+        // SAFETY: Win32 event handles are owned by the WinTun runtime and closed only after worker threads join.
         let read_event = unsafe { (lib.get_read_wait_event)(session) };
+        // SAFETY: Passing null security/name pointers to `CreateEventW` creates an unnamed manual-reset event; checked for null below.
         let shutdown_event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
         if read_event.is_null() || shutdown_event.is_null() {
             let err = std::io::Error::last_os_error();
+            // SAFETY: Platform FFI call operates on validated handles and ABI-checked structs.
             unsafe {
                 if !shutdown_event.is_null() {
                     CloseHandle(shutdown_event);
@@ -2474,22 +2520,27 @@ pub mod wintun {
                     let handles = [r_read_ev as *mut c_void, r_shut_ev as *mut c_void];
                     while !r_stop.load(Ordering::Acquire) {
                         let mut size: u32 = 0;
+                        // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
                         let ptr = unsafe { (r_lib.receive_packet)(session, &mut size) };
                         if !ptr.is_null() {
                             let pkt = if size > 0 && (size as usize) <= super::MAX_IP_PACKET {
+                                // SAFETY: WinTun `ReceivePacket` guarantees `ptr` is readable for `size` bytes until `ReleaseReceivePacket`.
                                 let slice = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
                                 Some(slice.to_vec())
                             } else {
                                 None
                             };
+                            // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
                             unsafe { (r_lib.release_receive_packet)(session, ptr) };
                             if let Some(pkt) = pkt {
                                 let _ = from_os_tx.try_send(pkt);
                             }
                             continue;
                         }
+                        // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer preconditions.
                         let err = unsafe { GetLastError() };
                         if err == ERROR_NO_MORE_ITEMS {
+                            // SAFETY: Win32 event handles are owned by the WinTun runtime and closed only after worker threads join.
                             unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 250) };
                         } else {
                             break;
@@ -2512,10 +2563,12 @@ pub mod wintun {
                                 if pkt.is_empty() || pkt.len() > super::MAX_IP_PACKET {
                                     continue;
                                 }
+                                // SAFETY: WinTun function pointers and adapter/session handles are live and sequenced per WinTun lifecycle.
                                 let ptr = unsafe {
                                     (w_lib.allocate_send_packet)(session, pkt.len() as u32)
                                 };
                                 if !ptr.is_null() {
+                                    // SAFETY: WinTun `AllocateSendPacket` returned a non-null writable buffer of `pkt.len()` bytes.
                                     unsafe {
                                         std::ptr::copy_nonoverlapping(pkt.as_ptr(), ptr, pkt.len());
                                         (w_lib.send_packet)(session, ptr);
@@ -2597,6 +2650,7 @@ mod iphlpapi_native {
 
     impl SockaddrInet {
         fn zeroed() -> Self {
+            // SAFETY: C-ABI `#[repr(C)]` struct/union where all-zeroes is a valid initial representation.
             unsafe { std::mem::zeroed() }
         }
 
@@ -2623,6 +2677,7 @@ mod iphlpapi_native {
         }
 
         fn to_ip(self) -> Option<IpAddr> {
+            // SAFETY: `SockaddrInet` is a `#[repr(C)]` union whose active variant is discriminated by `si_family`.
             unsafe {
                 match self.si_family {
                     AF_INET => Some(IpAddr::V4(Ipv4Addr::from(self.ipv4.sin_addr))),
@@ -2797,7 +2852,9 @@ mod iphlpapi_native {
     }
 
     fn add_unicast_addr(luid: u64, ip: IpAddr, prefix_len: u8) -> Result<()> {
+        // SAFETY: C-ABI `#[repr(C)]` struct/union where all-zeroes is a valid initial representation.
         let mut row: MibUnicastIpaddressRow = unsafe { std::mem::zeroed() };
+        // SAFETY: `row` matches Windows SDK `MIB_UNICASTIPADDRESS_ROW` (const-asserted) and is exclusively borrowed.
         unsafe { InitializeUnicastIpAddressEntry(&mut row) };
         row.interface_luid = luid;
         row.address = SockaddrInet::from_ip(ip);
@@ -2807,6 +2864,7 @@ mod iphlpapi_native {
         // Newly created WinTun adapters can take a brief moment to bind to TCP/IP.
         let mut last_rc = 0u32;
         for attempt in 0..5 {
+            // SAFETY: `iphlpapi` MIB row layout is const-asserted against Windows SDK headers and exclusively borrowed.
             let rc = unsafe { CreateUnicastIpAddressEntry(&row) };
             if rc == 0 || rc == ERROR_OBJECT_ALREADY_EXISTS {
                 return Ok(());
@@ -2820,10 +2878,13 @@ mod iphlpapi_native {
     }
 
     fn set_interface_mtu_and_metric(luid: u64, family: u16, mtu: u16) -> Result<()> {
+        // SAFETY: C-ABI `#[repr(C)]` struct/union where all-zeroes is a valid initial representation.
         let mut row: MibIpinterfaceRow = unsafe { std::mem::zeroed() };
+        // SAFETY: `row` matches Windows SDK `MIB_IPINTERFACE_ROW` (const-asserted) and is exclusively borrowed.
         unsafe { InitializeIpInterfaceEntry(&mut row) };
         row.family = family;
         row.interface_luid = luid;
+        // SAFETY: `iphlpapi` MIB row layout is const-asserted against Windows SDK headers and exclusively borrowed.
         let rc = unsafe { GetIpInterfaceEntry(&mut row) };
         if rc != 0 {
             return Err(os_err("GetIpInterfaceEntry", rc));
@@ -2835,6 +2896,7 @@ mod iphlpapi_native {
         row.nl_mtu = mtu as u32;
         row.use_automatic_metric = 0;
         row.metric = TUN_INTERFACE_METRIC;
+        // SAFETY: `iphlpapi` MIB row layout is const-asserted against Windows SDK headers and exclusively borrowed.
         let rc = unsafe { SetIpInterfaceEntry(&mut row) };
         if rc != 0 {
             return Err(os_err("SetIpInterfaceEntry", rc));
@@ -2850,7 +2912,9 @@ mod iphlpapi_native {
         next_hop: IpAddr,
         metric: u32,
     ) -> MibIpforwardRow2 {
+        // SAFETY: C-ABI `#[repr(C)]` struct/union where all-zeroes is a valid initial representation.
         let mut row: MibIpforwardRow2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `row` matches Windows SDK `MIB_IPFORWARD_ROW2` (const-asserted) and is exclusively borrowed.
         unsafe { InitializeIpForwardEntry(&mut row) };
         if let Some(l) = luid {
             row.interface_luid = l;
@@ -2867,6 +2931,7 @@ mod iphlpapi_native {
     }
 
     fn add_route(row: &MibIpforwardRow2) -> Result<()> {
+        // SAFETY: `iphlpapi` MIB row layout is const-asserted against Windows SDK headers and exclusively borrowed.
         let rc = unsafe { CreateIpForwardEntry2(row) };
         if rc == 0 || rc == ERROR_OBJECT_ALREADY_EXISTS {
             Ok(())
@@ -2876,6 +2941,7 @@ mod iphlpapi_native {
     }
 
     fn del_route(row: &MibIpforwardRow2) {
+        // SAFETY: `iphlpapi` MIB row layout is const-asserted against Windows SDK headers and exclusively borrowed.
         let rc = unsafe { DeleteIpForwardEntry2(row) };
         if rc != 0 && rc != ERROR_NOT_FOUND {
             log::debug!("DeleteIpForwardEntry2 returned win32 error {rc}");
@@ -2994,8 +3060,10 @@ mod iphlpapi_native {
     #[cfg(test)]
     pub(super) fn best_route(peer: IpAddr) -> Result<(IpAddr, u32)> {
         let dst = SockaddrInet::from_ip(peer);
+        // SAFETY: C-ABI `#[repr(C)]` struct/union where all-zeroes is a valid initial representation.
         let mut best: MibIpforwardRow2 = unsafe { std::mem::zeroed() };
         let mut best_src = SockaddrInet::zeroed();
+        // SAFETY: `iphlpapi` MIB row layout is const-asserted against Windows SDK headers and exclusively borrowed.
         let rc = unsafe {
             GetBestRoute2(
                 std::ptr::null(),
@@ -3022,8 +3090,10 @@ mod iphlpapi_native {
         peer: IpAddr,
     ) -> Result<Option<PeerBypassEntry>> {
         let dst = SockaddrInet::from_ip(peer);
+        // SAFETY: C-ABI `#[repr(C)]` struct/union where all-zeroes is a valid initial representation.
         let mut best: MibIpforwardRow2 = unsafe { std::mem::zeroed() };
         let mut best_src = SockaddrInet::zeroed();
+        // SAFETY: `iphlpapi` MIB row layout is const-asserted against Windows SDK headers and exclusively borrowed.
         let rc = unsafe {
             GetBestRoute2(
                 std::ptr::null(),
@@ -3107,7 +3177,8 @@ mod iphlpapi_native {
         _notification_type: u32,
     ) {
         if !caller_context.is_null() {
-            let ctx = &*(caller_context as *const WinMonitorCtx);
+            // SAFETY: `WinNetEventGuard` keeps the boxed `WinMonitorCtx` alive until `CancelMibChangeNotify2` returns.
+            let ctx = unsafe { &*(caller_context as *const WinMonitorCtx) };
             ctx.notify.notify_one();
         }
     }
@@ -3138,7 +3209,8 @@ mod iphlpapi_native {
         _setting: *mut c_void,
     ) -> u32 {
         if !context.is_null() {
-            let ctx = &*(context as *const WinMonitorCtx);
+            // SAFETY: `WinNetEventGuard` keeps `WinMonitorCtx` alive until `PowerUnregisterSuspendResumeNotification` returns.
+            let ctx = unsafe { &*(context as *const WinMonitorCtx) };
             match event_type {
                 PBT_APMSUSPEND => {
                     ctx.power_event.store(POWER_SUSPEND, Ordering::Release);
@@ -3163,7 +3235,9 @@ mod iphlpapi_native {
         ctx_raw: *mut WinMonitorCtx,
     }
 
+    // SAFETY: Notification handles and boxed `WinMonitorCtx` are owned by `WinNetEventGuard` and cancelled before freeing in `Drop`.
     unsafe impl Send for WinNetEventGuard {}
+    // SAFETY: `WinNetEventGuard` exposes no interior mutability; handles are only touched in `Drop`.
     unsafe impl Sync for WinNetEventGuard {}
 
     impl WinNetEventGuard {
@@ -3182,6 +3256,7 @@ mod iphlpapi_native {
             let mut route_handle: *mut c_void = std::ptr::null_mut();
             let mut active = false;
 
+            // SAFETY: `WinNetEventGuard` keeps `WinMonitorCtx` alive until all notification handles are cancelled in `Drop`.
             unsafe {
                 if NotifyIpInterfaceChange(
                     AF_UNSPEC,
@@ -3215,8 +3290,10 @@ mod iphlpapi_native {
             let mut power_unregister: Option<PowerUnregisterFn> = None;
             let wide: Vec<u16> = "powrprof.dll".encode_utf16().chain(Some(0)).collect();
             let power_module =
+                // SAFETY: `wide` is a NUL-terminated UTF-16 DLL path; returned HMODULE is checked for null and freed.
                 unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
             if !power_module.is_null() {
+                // SAFETY: `module`/`power_module` is a live HMODULE and exported symbol names are NUL-terminated.
                 let reg_ptr = unsafe {
                     GetProcAddress(
                         power_module,
@@ -3225,6 +3302,7 @@ mod iphlpapi_native {
                             .cast::<u8>(),
                     )
                 };
+                // SAFETY: `module`/`power_module` is a live HMODULE and exported symbol names are NUL-terminated.
                 let unreg_ptr = unsafe {
                     GetProcAddress(
                         power_module,
@@ -3234,13 +3312,16 @@ mod iphlpapi_native {
                     )
                 };
                 if !reg_ptr.is_null() && !unreg_ptr.is_null() {
+                    // SAFETY: Non-null `GetProcAddress` pointer matches the exact `powrprof.dll` `extern "system" fn` signature.
                     let reg_fn: PowerRegisterFn = unsafe { std::mem::transmute_copy(&reg_ptr) };
                     let unreg_fn: PowerUnregisterFn =
+                        // SAFETY: Non-null `GetProcAddress` pointer matches the exact `powrprof.dll` `extern "system" fn` signature.
                         unsafe { std::mem::transmute_copy(&unreg_ptr) };
                     let params = DeviceNotifySubscribeParameters {
                         callback: power_change_cb,
                         context: ctx_raw.cast::<c_void>(),
                     };
+                    // SAFETY: `powrprof.dll` registration receives valid `DeviceNotifySubscribeParameters` kept alive by `WinNetEventGuard`.
                     let rc = unsafe {
                         reg_fn(
                             DEVICE_NOTIFY_CALLBACK,
@@ -3279,6 +3360,7 @@ mod iphlpapi_native {
 
             // Cancel all OS notification handles BEFORE freeing `ctx_raw` so no callback can run
             // concurrently with or after the Box deallocation.
+            // SAFETY: `WinNetEventGuard` keeps `WinMonitorCtx` alive until all notification handles are cancelled in `Drop`.
             unsafe {
                 if !self.iface_handle.is_null() {
                     let _ = CancelMibChangeNotify2(self.iface_handle);
@@ -3390,6 +3472,7 @@ pub fn tproxy_tcp_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListen
     } else {
         (libc::IPPROTO_IP, libc::IP_TRANSPARENT)
     };
+    // SAFETY: Socket FD is live and pointer/length arguments match the referenced C struct.
     let rc = unsafe {
         libc::setsockopt(
             sock.as_raw_fd(),
@@ -4386,11 +4469,13 @@ mod tests {
         assert!(open_tun_from_fd(-1, &cfg).is_err());
 
         let mut fds = [-1i32; 2];
+        // SAFETY: POSIX socket creation with valid domain/type/protocol; result checked `< 0`.
         let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
         assert_eq!(rc, 0, "socketpair should succeed");
 
         let (mut io, _backend) = open_tun_from_fd(fds[0], &cfg).expect("open_tun_from_fd");
         let payload = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2];
+        // SAFETY: FD is live and the slice provides valid readable memory for its length.
         let sent = unsafe {
             libc::write(fds[1], payload.as_ptr().cast::<libc::c_void>(), payload.len())
         };
@@ -4401,6 +4486,7 @@ mod tests {
             .expect("tun fd packet");
         assert_eq!(got, payload);
         drop(io);
+        // SAFETY: Raw FD is uniquely owned here (before `OwnedFd` wrapping or on cleanup) and closed once.
         unsafe { libc::close(fds[1]) };
     }
 
