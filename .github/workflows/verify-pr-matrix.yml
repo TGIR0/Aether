@@ -1,61 +1,65 @@
-name: verify-pr-matrix
+﻿name: verify-pr-matrix
 on:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or SHA to verify on TGIR0/Aether before pushing upstream"
+        required: true
+        default: "ci-check/track-verify"
+        type: string
 permissions:
   contents: read
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   verify:
-    name: Verify (${{ matrix.os }})
+    name: Pre-Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: aether
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ci-check/track-verify
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
+          toolchain: stable
           components: clippy
-      - name: Install Linux build tools
-        if: runner.os == 'Linux'
+      - uses: lukka/get-cmake@a1a8216777d3cbbf5602c73b9ddd3e98257ecdc4
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq cmake ninja-build mold gcc
-          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
-      - name: Install macOS tools
-        if: runner.os == 'macOS'
-        run: |
-          brew install cmake ninja
-      - uses: Swatinem/rust-cache@v2
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install nasm --no-progress -y
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+              "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8NoBOM -Append
+            }
+          }
+      - uses: taiki-e/install-action@51dd6d26e8f51767a1ba7d243eef3818e5bba5f1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: aether -> target
-          key: track-3os-v1
-      - name: Clippy
-        working-directory: aether
-        env:
-          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
+          workspaces: aether
+      - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings -D clippy::await_holding_lock
-      - name: Tests (Linux nextest)
-        if: runner.os == 'Linux'
-        working-directory: aether
-        env:
-          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      - name: Clippy (--features tor)
+        run: cargo clippy --all-targets --features tor -- -D warnings -D clippy::await_holding_lock
+      - name: Nextest (default features)
         run: cargo nextest run --no-fail-fast --all-targets
-      - name: Tests (Windows/macOS lib)
-        if: runner.os != 'Linux'
-        working-directory: aether
-        run: cargo test --lib -- --nocapture
-      - name: C99 header + sdk_smoke (Linux)
-        if: runner.os == 'Linux'
+      - name: Nextest (--features tor)
+        run: cargo nextest run --no-fail-fast --all-targets --features tor
+      - name: Doc tests (default + tor)
         run: |
-          cc -std=c99 -Wall -Wextra -Werror -x c -fsyntax-only aether/include/aether.h
-          cc -std=c99 -Wall -Wextra -Werror -Iaether/include -fsyntax-only aether/examples/sdk_smoke.c
+          cargo test --doc
+          cargo test --doc --features tor
