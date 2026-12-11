@@ -499,6 +499,7 @@ Advanced:
   --ephemeral              RAM-only zero-disk mode: never read or write state files on disk
   --api-listen <ip:port>   enable local HTTP control and Prometheus /metrics endpoint
   --api-token <secret>     require Authorization: Bearer <secret> on control API requests
+  --healthcheck <addr>     probe local control API /healthz (exit 0 on 200 OK; for Docker)
 
   -v, --version            show version and exit
   -h, --help, help         show this help and exit
@@ -986,6 +987,11 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             }
             "--api-listen" => set("AETHER_API_LISTEN", next_value!()),
             "--api-token" => set("AETHER_API_TOKEN", next_value!()),
+            "--healthcheck" => {
+                let target = next_value!();
+                run_healthcheck(target)?;
+                return Ok(Parsed::Done);
+            }
 
             "--team" | "--organization" => set("AETHER_TEAM", next_value!()),
             "--access-id" => set("AETHER_ACCESS_CLIENT_ID", next_value!()),
@@ -1055,6 +1061,46 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     }
 
     Ok(Parsed::Run)
+}
+
+fn run_healthcheck(raw: &str) -> crate::error::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let stripped = raw
+        .trim()
+        .strip_prefix("http://")
+        .unwrap_or(raw.trim());
+    let (host_port, path) = match stripped.split_once('/') {
+        Some((hp, rest)) => (hp, format!("/{rest}")),
+        None => (stripped, "/healthz".to_string()),
+    };
+    let addr: SocketAddr = host_port.parse().map_err(|_| {
+        crate::error::AetherError::Other(format!(
+            "invalid --healthcheck address '{raw}' (expected ip:port or http://ip:port/healthz)"
+        ))
+    })?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf)?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let ok = head
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("HTTP/1.") && l.contains(" 200"));
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::error::AetherError::Other(format!(
+            "healthcheck failed for {raw}: {}",
+            head.lines().next().unwrap_or("empty response")
+        )))
+    }
 }
 
 fn set(key: &str, value: &str) {

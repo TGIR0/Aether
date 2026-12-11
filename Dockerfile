@@ -31,7 +31,7 @@ RUN bash ../psiphon-build.sh linux "$(dpkg --print-architecture)" /usr/src/app/a
 
 RUN cargo build --release --locked --features tor --bin aether
 
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian12:nonroot
 
 WORKDIR /app
 
@@ -39,10 +39,15 @@ COPY --from=builder /usr/src/app/aether/target/release/aether /usr/local/bin/aet
 COPY --from=builder /usr/src/app/aether/pt /usr/local/bin/pt
 
 ENV AETHER_SOCKS=0.0.0.0:1819
+ENV AETHER_CONFIG_DIR=/data
 ENV AETHER_CONFIG=/data/aether.toml
+ENV AETHER_API_LISTEN=127.0.0.1:9090
 
 VOLUME ["/data"]
 
 EXPOSE 1819
 
-ENTRYPOINT ["aether"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/usr/local/bin/aether", "--healthcheck", "127.0.0.1:9090"]
+
+ENTRYPOINT ["/usr/local/bin/aether"]

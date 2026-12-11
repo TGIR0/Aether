@@ -355,6 +355,38 @@ pub fn mark_ready(ready: bool) {
     }
     let _ = PROCESS_START.get_or_init(Instant::now);
     READY.store(ready, Ordering::Release);
+    #[cfg(target_os = "linux")]
+    if ready {
+        notify_systemd_ready();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn notify_systemd_ready() {
+    use std::os::unix::net::UnixDatagram;
+
+    static SENT: AtomicBool = AtomicBool::new(false);
+    if SENT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(raw) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(sock) = UnixDatagram::unbound() {
+        let payload = b"READY=1\n";
+        if let Some(abstract_name) = trimmed.strip_prefix('@') {
+            use std::os::linux::net::SocketAddrExt;
+            if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name) {
+                let _ = sock.send_to_addr(payload, &addr);
+            }
+        } else {
+            let _ = sock.send_to(payload, trimmed);
+        }
+    }
 }
 
 pub fn is_ready() -> bool {

@@ -660,6 +660,60 @@ pub async fn wait_if_network_offline(peer: Option<IpAddr>) -> bool {
     true
 }
 
+/// Parses an HTTP response from a captive-portal connectivity probe (`/generate_204`).
+/// Returns `Some(reason)` when a captive portal redirect (`3xx`) or HTTP `511` is detected,
+/// or `None` on a clean `204 No Content` response.
+pub fn parse_captive_portal_response(raw: &str) -> Option<String> {
+    let first = raw.lines().next()?.trim();
+    let mut parts = first.split_whitespace();
+    let _proto = parts.next()?;
+    let code: u16 = parts.next()?.parse().ok()?;
+    if code == 204 {
+        return None;
+    }
+    if code == 511 {
+        return Some("HTTP 511 Network Authentication Required".to_string());
+    }
+    if matches!(code, 301 | 302 | 303 | 307 | 308) {
+        let loc = raw
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("location")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        return Some(format!("HTTP {code} redirect to {loc}"));
+    }
+    None
+}
+
+/// Probes `connectivitycheck.gstatic.com:80/generate_204` directly to detect Wi-Fi captive portals.
+pub async fn detect_captive_portal(timeout: Duration) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let probe = async {
+        let mut addrs = tokio::net::lookup_host("connectivitycheck.gstatic.com:80")
+            .await
+            .ok()?;
+        let target = addrs.find(|a| a.is_ipv4()).or_else(|| addrs.next())?;
+        let mut stream = crate::egress::tcp_connect(target).await.ok()?;
+        stream
+            .write_all(
+                b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .ok()?;
+        let mut buf = [0u8; 1024];
+        let n = stream.read(&mut buf).await.ok()?;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        parse_captive_portal_response(&text)
+    };
+    tokio::time::timeout(timeout, probe).await.ok().flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,5 +922,23 @@ mod tests {
         crate::settings::set("AETHER_OFFLINE_GUARD", "0");
         assert_eq!(classify_network_state(None).await, NetworkState::Online);
         crate::settings::remove("AETHER_OFFLINE_GUARD");
+    }
+
+    #[test]
+    fn captive_portal_parser_detects_redirects_and_511_but_clears_204() {
+        assert_eq!(
+            parse_captive_portal_response("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"),
+            None
+        );
+        let redir = parse_captive_portal_response(
+            "HTTP/1.1 302 Found\r\nLocation: http://portal.hotel.local/login\r\n\r\n",
+        )
+        .expect("302 portal");
+        assert!(redir.contains("302") && redir.contains("portal.hotel.local"));
+        let auth = parse_captive_portal_response(
+            "HTTP/1.1 511 Network Authentication Required\r\n\r\n",
+        )
+        .expect("511 portal");
+        assert!(auth.contains("511"));
     }
 }

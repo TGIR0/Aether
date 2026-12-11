@@ -1209,6 +1209,31 @@ impl Drop for TunAttachGuard {
     }
 }
 
+/// Returns true if `ip` is a well-known public DoH resolver IP (Google, Cloudflare, Quad9)
+/// used by Android 13+ Private DNS DoH probes on TCP/UDP 443.
+pub(crate) fn is_known_doh_resolver_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => matches!(
+            v4.octets(),
+            [8, 8, 8, 8]
+                | [8, 8, 4, 4]
+                | [1, 1, 1, 1]
+                | [1, 0, 0, 1]
+                | [9, 9, 9, 9]
+                | [149, 112, 112, 112]
+        ),
+        IpAddr::V6(v6) => matches!(
+            v6.segments(),
+            [0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888]
+                | [0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844]
+                | [0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111]
+                | [0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1001]
+                | [0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x00fe]
+                | [0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x0009]
+        ),
+    }
+}
+
 pub struct TunRuntime {
     hub: Arc<TunHub>,
     pub name: String,
@@ -1254,6 +1279,10 @@ impl TunRuntime {
             Ok(v) if !v.trim().is_empty() => crate::settings::is_truthy(&v),
             _ => cfg.tun_fd.is_some() && crate::settings::flag("AETHER_DNS_FAKEIP"),
         };
+        let block_doh_on_fakeip = match crate::settings::var("AETHER_TUN_BLOCK_DOH_ON_FAKEIP") {
+            Ok(v) if !v.trim().is_empty() => crate::settings::is_truthy(&v),
+            _ => block_dot_on_fakeip,
+        };
         let route_guard = RouteGuard::setup(&cfg, &name, backend)?;
         let active_os_tx: Arc<RwLock<Option<ActiveOsSlot>>> = Arc::new(RwLock::new(None));
         let active_clone = Arc::clone(&active_os_tx);
@@ -1278,6 +1307,16 @@ impl TunRuntime {
                 if block_dot_on_fakeip && info.protocol == 6 && info.dst_port == Some(853) {
                     // Drop DoT (TCP/853) inside TUN when Fake-IP is active so Android Private DNS
                     // cleanly falls back to the tunnel's Fake-IP DNS resolver.
+                    tx_stats.bypassed_packets.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if block_doh_on_fakeip
+                    && matches!(info.protocol, 6 | 17)
+                    && info.dst_port == Some(443)
+                    && is_known_doh_resolver_ip(info.dst)
+                {
+                    // Drop direct DoH (TCP/UDP 443) to well-known public resolvers under Fake-IP
+                    // so Android 13+ Private DNS DoH falls back to the Fake-IP DNS resolver.
                     tx_stats.bypassed_packets.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -4474,5 +4513,24 @@ mod tests {
         handle.abort();
         // Give abort a brief tick to run Drop on any OS notification guard.
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[test]
+    fn known_doh_resolver_ip_matches_v4_and_v6_public_resolvers_only() {
+        for ip in [
+            "8.8.8.8",
+            "8.8.4.4",
+            "1.1.1.1",
+            "1.0.0.1",
+            "9.9.9.9",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            "2620:fe::fe",
+        ] {
+            assert!(is_known_doh_resolver_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["104.16.132.229", "162.159.199.2", "198.18.0.5", "2606:4700::1"] {
+            assert!(!is_known_doh_resolver_ip(ip.parse().unwrap()), "{ip}");
+        }
     }
 }
