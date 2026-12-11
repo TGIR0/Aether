@@ -160,7 +160,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         cli::Parsed::Done => return Ok(()),
         cli::Parsed::Doctor { json } => {
             let _ = egress::init();
-            return doctor::run_cli(json).await;
+            return Box::pin(doctor::run_cli(json)).await;
         }
         cli::Parsed::Run => {}
     }

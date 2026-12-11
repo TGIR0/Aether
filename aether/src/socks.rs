@@ -282,11 +282,11 @@ pub async fn serve<L: Borrow<TcpListener>>(listener: L, stack: StackHandle) -> R
         let stack = stack.clone();
         let dns_mux = dns_mux.clone();
         async move {
-            let fut = async {
+            let fut = Box::pin(async move {
                 if let Err(e) = handle_client(sock, stack, bind_ip).await {
                     log::debug!("socks client {peer} ended: {e}");
                 }
-            };
+            });
             match dns_mux {
                 Some(mux) => crate::resolver::with_mux(mux, fut).await,
                 None => fut.await,
@@ -423,7 +423,7 @@ where
                 }
                 crate::control::inc_active_conns();
                 let conn_guard = ConnGuard;
-                let client = serve_one(sock, peer);
+                let client = Box::pin(serve_one(sock, peer));
                 clients.spawn(crate::context::inherit(async move {
                     let _conn_guard = conn_guard;
                     client.await;
@@ -3540,11 +3540,11 @@ pub async fn serve_http<L: Borrow<TcpListener>>(listener: L, stack: StackHandle)
         let stack = stack.clone();
         let dns_mux = dns_mux.clone();
         async move {
-            let fut = async {
+            let fut = Box::pin(async move {
                 if let Err(e) = handle_http_client(sock, stack).await {
                     log::debug!("http proxy client {peer} ended: {e}");
                 }
-            };
+            });
             match dns_mux {
                 Some(mux) => crate::resolver::with_mux(mux, fut).await,
                 None => fut.await,

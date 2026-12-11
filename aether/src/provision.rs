@@ -246,7 +246,11 @@ pub(crate) async fn load_or_provision_warp(config_path: &str) -> Result<account:
     let identity = adopt_team_profile(identity, WG_TEAM_PORT).await;
     enable_warp_on(&identity).await?;
     config::save(config_path, &identity)?;
-    log::info!("[+] provisioned and saved new warp identity to {config_path}");
+    if crate::config::ephemeral_enabled() {
+        log::info!("[+] provisioned new warp identity in memory (--ephemeral)");
+    } else {
+        log::info!("[+] provisioned and saved new warp identity to {config_path}");
+    }
     Ok(identity)
 }
 
@@ -300,7 +304,11 @@ pub(crate) async fn load_or_provision_masque(config_path: &str) -> Result<accoun
     let identity = adopt_team_profile(identity, MASQUE_TEAM_PORT).await;
     enable_warp_on(&identity).await?;
     config::save(config_path, &identity)?;
-    log::info!("[+] provisioned and saved new masque identity to {config_path}");
+    if crate::config::ephemeral_enabled() {
+        log::info!("[+] provisioned new masque identity in memory (--ephemeral)");
+    } else {
+        log::info!("[+] provisioned and saved new masque identity to {config_path}");
+    }
     Ok(identity)
 }
 

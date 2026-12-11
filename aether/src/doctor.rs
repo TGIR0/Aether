@@ -132,11 +132,11 @@ async fn probe_cloudflare_trace() -> CloudflareTraceCheck {
         let mut stream = crate::egress::tcp_connect(target).await.ok()?;
         stream
             .write_all(
-                b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n",
+                b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n",
             )
             .await
             .ok()?;
-        let mut buf = vec![0u8; 2048];
+        let mut buf = vec![0u8; 4096];
         let mut total = 0usize;
         while total < buf.len() {
             match stream.read(&mut buf[total..]).await {
@@ -176,12 +176,24 @@ async fn probe_cloudflare_trace() -> CloudflareTraceCheck {
             None
         }
     });
+    let cf_ray_colo = headers.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("cf-ray") {
+            let (_, colo) = v.trim().rsplit_once('-')?;
+            let c = colo.trim().to_ascii_uppercase();
+            if c.len() == 3 && c.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Some(c);
+            }
+        }
+        None
+    });
     let now_unix = Utc::now().timestamp();
     let clock_skew_secs = date_hdr.and_then(|d| parse_http_date_skew(d, now_unix));
     let clock_skew_warning = clock_skew_secs
         .map(|s| s.abs() > CLOCK_SKEW_WARN_SECS)
         .unwrap_or(false);
-    let (colo, loc) = parse_trace_colo_loc(body);
+    let (body_colo, loc) = parse_trace_colo_loc(body);
+    let colo = body_colo.or(cf_ray_colo);
     let suggested_oob_region = colo
         .as_deref()
         .map(|c| crate::oob_quic::region_for_colo(c).to_string());

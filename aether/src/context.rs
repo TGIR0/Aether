@@ -258,11 +258,14 @@ pub async fn scope<F: Future>(ctx: Arc<InstanceContext>, future: F) -> F::Output
 }
 
 /// Wraps a future so it inherits the caller's `InstanceContext` when polled inside a `JoinSet`.
+/// Boxes `future` so the two `if let Some(ctx)` branches never duplicate large async state
+/// machines on Windows' 1 MiB main thread stack.
 pub fn inherit<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
     let ctx = current();
+    let future = Box::pin(future);
     async move {
         if let Some(ctx) = ctx {
             scope(ctx, future).await
@@ -467,5 +470,19 @@ mod tests {
         assert_eq!(rt.exit_colo.as_deref(), Some("FRA"));
         assert_eq!(rt.rtt_ms, Some(95));
         assert_eq!(rt.network_state, "online");
+    }
+
+    #[test]
+    fn inherit_boxes_large_futures_to_prevent_stack_bloat() {
+        let wrapped = inherit(async {
+            let big = [0u8; 8192];
+            tokio::task::yield_now().await;
+            big[0]
+        });
+        assert!(
+            std::mem::size_of_val(&wrapped) < 512,
+            "context::inherit must stay small on the stack (got {} bytes)",
+            std::mem::size_of_val(&wrapped)
+        );
     }
 }
