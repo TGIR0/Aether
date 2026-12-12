@@ -500,6 +500,7 @@ async fn query_https(
 /// `msg` as it goes over TCP: behind its length, in two bytes in network order (RFC
 /// 1035, 4.2.2).
 fn tcp_message(msg: &[u8]) -> Vec<u8> {
+    let msg = &msg[..msg.len().min(u16::MAX as usize)];
     let mut framed = Vec::with_capacity(msg.len() + 2);
     framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());
     framed.extend_from_slice(msg);
@@ -604,8 +605,10 @@ pub(crate) fn build_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
         if label.is_empty() {
             continue;
         }
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
+        // RFC 1035 §2.3.4 caps DNS labels at 63 octets; clamp instead of wrapping `as u8`.
+        let bytes = &label.as_bytes()[..label.len().min(63)];
+        q.push(bytes.len() as u8);
+        q.extend_from_slice(bytes);
     }
     q.push(0x00);
     q.extend_from_slice(&qtype.to_be_bytes());
@@ -622,7 +625,7 @@ pub(crate) fn build_padded_query(name: &str, qtype: u16, target_len: usize) -> (
     if target_len < q.len() + MIN_OPT_PADDING_OVERHEAD {
         return (q, id);
     }
-    let pad_bytes = target_len - q.len() - MIN_OPT_PADDING_OVERHEAD;
+    let pad_bytes = (target_len - q.len() - MIN_OPT_PADDING_OVERHEAD).min((u16::MAX as usize) - 4);
     let rdlen = (4 + pad_bytes) as u16;
     // Set ARCOUNT = 1 for the EDNS0 OPT pseudo-RR.
     q[10] = 0x00;
@@ -1318,5 +1321,21 @@ mod tests {
         // Short target falls back cleanly to unpadded query without panicking.
         let (small, _) = build_padded_query("cloudflare.com", 1, 20);
         assert_eq!(small.len(), 32);
+    }
+
+    #[test]
+    fn dns_builders_clamp_oversized_labels_and_padding_without_wrap() {
+        let long_label = "a".repeat(260);
+        let (q, _) = build_query(&format!("{long_label}.com"), 1);
+        // First label length byte must be clamped to RFC 1035 max 63 (not wrapped to 4).
+        assert_eq!(q[12], 63);
+
+        let huge_msg = vec![0u8; 70_000];
+        let framed = tcp_message(&huge_msg);
+        assert_eq!(u16::from_be_bytes([framed[0], framed[1]]), u16::MAX);
+        assert_eq!(framed.len(), 2 + u16::MAX as usize);
+
+        let (padded, _) = build_padded_query("cloudflare.com", 1, 80_000);
+        assert!(padded.len() <= 32 + 15 + (u16::MAX as usize));
     }
 }

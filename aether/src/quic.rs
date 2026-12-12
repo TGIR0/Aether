@@ -1831,15 +1831,29 @@ pub(crate) struct OutboundFairQueue {
     flows: HashMap<u64, VecDeque<Vec<u8>>>,
     active: VecDeque<u64>,
     bulk_len: usize,
+    max_hi: usize,
+    max_bulk: usize,
 }
 
 impl OutboundFairQueue {
     pub(crate) fn new() -> Self {
+        Self::for_tier(crate::sysprofile::tuning().tier)
+    }
+
+    pub(crate) fn for_tier(tier: crate::sysprofile::Tier) -> Self {
+        let (max_hi, max_bulk) = match tier {
+            crate::sysprofile::Tier::UltraLow => (128, 256),
+            crate::sysprofile::Tier::Low => (256, 1024),
+            crate::sysprofile::Tier::Medium => (512, 4096),
+            crate::sysprofile::Tier::High => (MAX_PENDING_INBOUND, MAX_PENDING_OUTBOUND),
+        };
         Self {
             hi: VecDeque::new(),
             flows: HashMap::new(),
             active: VecDeque::new(),
             bulk_len: 0,
+            max_hi,
+            max_bulk,
         }
     }
 
@@ -1857,13 +1871,13 @@ impl OutboundFairQueue {
 
     pub(crate) fn push(&mut self, pkt: Vec<u8>) -> bool {
         if is_priority_ip_packet(&pkt) {
-            if self.hi.len() < MAX_PENDING_INBOUND {
+            if self.hi.len() < self.max_hi {
                 self.hi.push_back(pkt);
                 return true;
             }
             return false;
         }
-        if self.bulk_len >= MAX_PENDING_OUTBOUND {
+        if self.bulk_len >= self.max_bulk {
             return false;
         }
         let key = ip_flow_key(&pkt);
@@ -5779,5 +5793,33 @@ mod quic_datapath_tests {
         };
         assert_eq!(normal.datagram_budget(), 1380);
         assert_eq!(normal.quic_send_mtu(), 1380);
+    }
+
+    #[test]
+    fn outbound_fair_queue_respects_tier_caps() {
+        let mut ultra = OutboundFairQueue::for_tier(crate::sysprofile::Tier::UltraLow);
+        // Priority packets (small TCP ACK <= 160B) cap at 128 on UltraLow.
+        let mut prio = vec![0u8; 40];
+        prio[0] = 0x45;
+        prio[9] = 6;
+        let mut pushed_hi = 0usize;
+        for _ in 0..200 {
+            if ultra.push(prio.clone()) {
+                pushed_hi += 1;
+            }
+        }
+        assert_eq!(pushed_hi, 128);
+
+        // Bulk packets (>160B) cap at 256 on UltraLow (vs 8192 on High).
+        let mut bulk = vec![0u8; 1200];
+        bulk[0] = 0x45;
+        bulk[9] = 6;
+        let mut pushed_bulk = 0usize;
+        for _ in 0..400 {
+            if ultra.push(bulk.clone()) {
+                pushed_bulk += 1;
+            }
+        }
+        assert_eq!(pushed_bulk, 256);
     }
 }

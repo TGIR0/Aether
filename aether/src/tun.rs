@@ -2567,7 +2567,7 @@ pub mod wintun {
         stop: Arc<AtomicBool>,
         shutdown_event: *mut c_void,
         writer_bridge: tokio::task::AbortHandle,
-        writer_tx: std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
+        writer_tx: Option<std::sync::mpsc::SyncSender<Option<Vec<u8>>>>,
         reader_thread: Option<std::thread::JoinHandle<()>>,
         writer_thread: Option<std::thread::JoinHandle<()>>,
         session: *mut c_void,
@@ -2589,7 +2589,10 @@ pub mod wintun {
                 SetEvent(self.shutdown_event);
             }
             self.writer_bridge.abort();
-            let _ = self.writer_tx.try_send(None);
+            if let Some(tx) = self.writer_tx.take() {
+                let _ = tx.try_send(None);
+                drop(tx);
+            }
             if let Some(h) = self.reader_thread.take() {
                 let _ = h.join();
             }
@@ -2687,7 +2690,7 @@ pub mod wintun {
             stop: Arc::clone(&stop),
             shutdown_event,
             writer_bridge,
-            writer_tx,
+            writer_tx: Some(writer_tx),
             reader_thread: None,
             writer_thread: None,
             session,
@@ -2746,7 +2749,7 @@ pub mod wintun {
                 .spawn(move || {
                     let session = w_session as *mut c_void;
                     while !w_stop.load(Ordering::Acquire) {
-                        match writer_rx.recv_timeout(Duration::from_millis(25)) {
+                        match writer_rx.recv() {
                             Ok(Some(pkt)) => {
                                 if pkt.is_empty() || pkt.len() > super::MAX_IP_PACKET {
                                     continue;
@@ -2763,10 +2766,7 @@ pub mod wintun {
                                     }
                                 }
                             }
-                            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                break
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Ok(None) | Err(_) => break,
                         }
                     }
                 })?,

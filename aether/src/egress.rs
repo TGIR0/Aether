@@ -658,21 +658,37 @@ pub(crate) async fn spawn_protected_http_proxy(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let local = listener.local_addr()?;
     let handle = crate::context::spawn(async move {
-        while let Ok((mut client, _)) = listener.accept().await {
-            crate::context::spawn(async move {
+        let mut relays = tokio::task::JoinSet::new();
+        loop {
+            let mut client = tokio::select! {
+                _ = relays.join_next(), if !relays.is_empty() => continue,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(_) => break,
+                },
+            };
+            let fut = crate::context::inherit(async move {
                 let mut head = Vec::with_capacity(512);
                 let mut buf = [0u8; 512];
-                loop {
-                    let Ok(n) = client.read(&mut buf).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
+                let handshake_timeout = std::time::Duration::from_secs(15);
+                let read_ok = tokio::time::timeout(handshake_timeout, async {
+                    loop {
+                        let Ok(n) = client.read(&mut buf).await else {
+                            return false;
+                        };
+                        if n == 0 {
+                            return false;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 8192 {
+                            return true;
+                        }
                     }
-                    head.extend_from_slice(&buf[..n]);
-                    if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 8192 {
-                        break;
-                    }
+                })
+                .await
+                .unwrap_or(false);
+                if !read_ok {
+                    return;
                 }
                 let text = String::from_utf8_lossy(&head);
                 let mut parts = text.lines().next().unwrap_or("").split_whitespace();
@@ -686,13 +702,18 @@ pub(crate) async fn spawn_protected_http_proxy(
                         .await;
                     return;
                 }
-                let Ok(mut addrs) = tokio::net::lookup_host(authority).await else {
+                let Ok(Ok(mut addrs)) =
+                    tokio::time::timeout(handshake_timeout, tokio::net::lookup_host(authority))
+                        .await
+                else {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
                     return;
                 };
                 let mut upstream = None;
                 for addr in addrs.by_ref() {
-                    if let Ok(stream) = tcp_connect(addr).await {
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(handshake_timeout, tcp_connect(addr)).await
+                    {
                         upstream = Some(stream);
                         break;
                     }
@@ -710,6 +731,7 @@ pub(crate) async fn spawn_protected_http_proxy(
                 }
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             });
+            relays.spawn(fut);
         }
     })
     .abort_handle();

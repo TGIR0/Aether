@@ -265,13 +265,17 @@ where
     F: Future,
 {
     let ctx = current();
+    let force_verify = crate::tls::force_verify_active();
     let future = Box::pin(future);
     async move {
-        if let Some(ctx) = ctx {
-            scope(ctx, future).await
-        } else {
-            future.await
-        }
+        let run = async move {
+            if let Some(ctx) = ctx {
+                scope(ctx, future).await
+            } else {
+                future.await
+            }
+        };
+        crate::tls::with_force_verify(force_verify, run).await
     }
 }
 

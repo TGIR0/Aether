@@ -224,6 +224,7 @@ pub(crate) fn build_ipv4_udp(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    let payload = &payload[..payload.len().min((u16::MAX as usize) - 28)];
     let udp_len = (8 + payload.len()) as u16;
     let total_len = 20 + udp_len;
     let mut pkt = vec![0u8; total_len as usize];
@@ -291,6 +292,7 @@ pub(crate) fn build_ipv6_udp(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    let payload = &payload[..payload.len().min((u16::MAX as usize) - 8)];
     let udp_len = (8 + payload.len()) as u16;
     let total_len = 40 + udp_len as usize;
     let mut pkt = vec![0u8; total_len];
@@ -530,7 +532,7 @@ async fn open_ephemeral_region_proxy(
             resolved_region = "DE".to_string();
             log::info!("[*] [oob-region=auto] upstream configured; defaulting shared-PoP region to DE");
         }
-        Some(existing.url())
+        Some(existing.psiphon_url())
     } else {
         // Open a brief outer MASQUE H3 tunnel so Psiphon can reach its foreign region past ISP DPI.
         let (chans, internals) = quic::channels();
@@ -2345,5 +2347,29 @@ mod tests {
                 .iter()
                 .all(SocketAddr::is_ipv4)
         );
+    }
+
+    #[test]
+    fn build_ipv4_and_ipv6_udp_clamp_oversized_payload_without_panic() {
+        let huge = vec![0xabu8; 70_000];
+        let v4 = build_ipv4_udp(
+            Ipv4Addr::new(172, 16, 0, 2),
+            1234,
+            Ipv4Addr::new(162, 159, 199, 1),
+            4443,
+            &huge,
+        );
+        assert_eq!(v4.len(), u16::MAX as usize);
+        assert_eq!(u16::from_be_bytes([v4[2], v4[3]]), u16::MAX);
+
+        let v6 = build_ipv6_udp(
+            "2606:4700:110::2".parse().unwrap(),
+            1234,
+            "2606:4700:103::1".parse().unwrap(),
+            4443,
+            &huge,
+        );
+        assert_eq!(v6.len(), 40 + u16::MAX as usize);
+        assert_eq!(u16::from_be_bytes([v6[4], v6[5]]), u16::MAX);
     }
 }

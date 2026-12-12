@@ -691,12 +691,11 @@ impl RuleSet {
                 return Action::Direct;
             }
             if self.direct.matches_query(sniff_q) {
-                // Never let a spoofed SNI/Host escalate loopback, link-local, or cloud metadata IPs to Direct.
+                // Never let a spoofed SNI/Host escalate private, loopback, link-local, or cloud metadata IPs to Direct.
                 let sensitive_ip = matches!(
                     target,
                     Host::Ip(ip)
-                        if ip.is_loopback()
-                            || ip.is_unspecified()
+                        if is_private(ip)
                             || ip.is_multicast()
                             || crate::proxy_guard::is_link_local_or_metadata(ip)
                 );
@@ -755,7 +754,9 @@ fn parse_list(raw: &str) -> Vec<Matcher> {
 fn is_regexp_entry(entry: &str) -> bool {
     entry.split_once(':').is_some_and(|(kind, _)| {
         let kind = kind.trim();
-        kind.eq_ignore_ascii_case("regexp") || kind.eq_ignore_ascii_case("regex")
+        kind.eq_ignore_ascii_case("regexp")
+            || kind.eq_ignore_ascii_case("regex")
+            || kind.eq_ignore_ascii_case("domain-regex")
     })
 }
 
@@ -1215,6 +1216,8 @@ mod tests {
         for sensitive in [
             "127.0.0.1",
             "::1",
+            "192.168.1.10",
+            "172.16.0.5",
             "169.254.169.254",
             "100.100.100.200",
             "0.0.0.1",
@@ -1249,7 +1252,7 @@ mod tests {
     #[test]
     fn regexp_rules_preserve_commas_on_line_and_semicolon_segments() {
         let rules = RuleSet::parse(
-            "ads.example,regexp:^ad[0-9]{2,4}\\.example$;regexp:^tracker,inc\\.example$",
+            "ads.example,regexp:^ad[0-9]{2,4}\\.example$;domain-regex:^tracker,inc\\.example$",
             "regexp:^(bank|shop)[0-9]{1,2}\\.example$",
         );
         assert_eq!(

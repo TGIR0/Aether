@@ -1448,6 +1448,10 @@ tokio::task_local! {
     static TASK_FORCE_VERIFY: bool;
 }
 
+pub(crate) fn force_verify_active() -> bool {
+    TASK_FORCE_VERIFY.try_with(|v| *v).unwrap_or(false)
+}
+
 pub async fn with_force_verify<F: std::future::Future>(force: bool, fut: F) -> F::Output {
     let fut = Box::pin(fut);
     if force {

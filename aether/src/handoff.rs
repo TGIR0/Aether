@@ -61,7 +61,7 @@ fn spawn_direct_reader(
     actual_local: SocketAddr,
     net_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::context::spawn(async move {
         let mut buf = vec![0u8; 65535];
         let mut transient_errors = 0u32;
         loop {
@@ -334,6 +334,7 @@ fn build_ipv4_udp(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    let payload = &payload[..payload.len().min((u16::MAX as usize) - 28)];
     let udp_len = (8 + payload.len()) as u16;
     let total_len = 20 + udp_len;
     let mut pkt = vec![0u8; total_len as usize];
@@ -495,20 +496,19 @@ async fn open_carrier(cfg: &TunnelConfig) -> Result<Carrier> {
     )?;
     let (addr_tx, mut addr_rx) = mpsc::channel::<AssignedAddr>(8);
     let bridge_stack = stack.clone();
-    let addr_task = tokio::spawn(async move {
+    let addr_task = crate::context::spawn(async move {
         while let Some(a) = addr_rx.recv().await {
-            match a.ip {
-                IpAddr::V4(v4) => {
-                    let _ = bridge_stack.set_addrs(Some((v4, a.prefix)), None).await;
-                }
-                IpAddr::V6(v6) => {
-                    let _ = bridge_stack.set_addrs(None, Some((v6, a.prefix))).await;
-                }
+            let res = match a.ip {
+                IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None).await,
+                IpAddr::V6(v6) => bridge_stack.set_addrs(None, Some((v6, a.prefix))).await,
+            };
+            if let Err(e) = res {
+                log::warn!("[-] handoff: failed to assign carrier netstack address {}: {e}", a.ip);
             }
         }
     });
     tasks.push(addr_task.abort_handle());
-    let outer_task = tokio::spawn(quic::run(
+    let outer_task = crate::context::spawn(quic::run(
         outer_cfg,
         internals,
         Some(addr_tx),
@@ -537,8 +537,10 @@ async fn open_carrier(cfg: &TunnelConfig) -> Result<Carrier> {
     )
     .await?;
     let outer_addr = listener.local_addr()?;
-    let socks_task = tokio::spawn(async move {
-        let _ = crate::socks::serve_own(listener, stack).await;
+    let socks_task = crate::context::spawn(async move {
+        if let Err(e) = crate::socks::serve_own(listener, stack).await {
+            log::warn!("[-] handoff: carrier socks5 listener ended: {e}");
+        }
     });
     tasks.push(socks_task.abort_handle());
     Ok(Carrier {
@@ -626,7 +628,7 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
             ech_config_list: cfg.ech_config_list.clone(),
             fragment: true,
         };
-        let task = tokio::spawn(crate::upstream::through(
+        let task = crate::context::spawn(crate::upstream::through(
             upstream.clone(),
             masque_h2::run(h2_cfg, internals, None, Some(ready_tx)),
         ));
