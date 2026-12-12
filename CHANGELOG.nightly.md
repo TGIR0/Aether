@@ -3,6 +3,16 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.12-9c45cdd (2026-12-12 19:31:30 UTC)
+_Changes since `nightly-2026.12.12-16e95f1` (sanitized automatic changelog):_
+
+### CI, Docs & Maintenance
+- `9c45cdd` fix(routing),ci: preserve commas in regexp rules and add armv7-musl nightly target
+
+### خلاصه فارسی (`nightly-2026.12.12-9c45cdd`)
+- مجموع تغییرات سانسورشده در این نسخه: **1** کامیت (قابلیت جدید: 0 · رفع باگ: 0 · بهینه‌سازی: 0 · مستندات/CI: 1).
+- `9c45cdd`: fix(routing),ci: preserve commas in regexp rules and add armv7-musl nightly target
+
 ## nightly-2026.12.12-16e95f1 (2026-12-12 19:12:58 UTC)
 _Sanitized automatic nightly snapshot:_
 
