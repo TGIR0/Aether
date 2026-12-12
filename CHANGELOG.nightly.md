@@ -3,6 +3,20 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.12-9a67ed9 (2026-12-12 20:17:39 UTC)
+_Changes since `nightly-2026.12.12-9c45cdd` (sanitized automatic changelog):_
+
+### Fixes
+- `9a67ed9` fix(routing): preserve RFC 1918 intranet SNI-direct while keeping loopback/metadata guards
+
+### CI, Docs & Maintenance
+- `209a46c` fix,perf(core,ffi,security): resolve 15 lens-RL findings across hot-path, FFI, routing, and ephemeral hygiene
+
+### خلاصه فارسی (`nightly-2026.12.12-9a67ed9`)
+- مجموع تغییرات سانسورشده در این نسخه: **2** کامیت (قابلیت جدید: 0 · رفع باگ: 1 · بهینه‌سازی: 0 · مستندات/CI: 1).
+- `9a67ed9`: fix(routing): preserve RFC 1918 intranet SNI-direct while keeping loopback/metadata guards
+- `209a46c`: fix,perf(core,ffi,security): resolve 15 lens-RL findings across hot-path, FFI, routing, and ephemeral hygiene
+
 ## nightly-2026.12.12-9c45cdd (2026-12-12 19:31:30 UTC)
 _Changes since `nightly-2026.12.12-16e95f1` (sanitized automatic changelog):_
 
