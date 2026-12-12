@@ -70,7 +70,9 @@ impl log::Log for CallbackLogger {
         let Ok(target) = CString::new(record.target().replace('\0', " ")) else {
             return;
         };
-        let Ok(msg) = CString::new(record.args().to_string().replace('\0', " ")) else {
+        let cleaned =
+            crate::logging::format_for_callback(record.target(), &record.args().to_string());
+        let Ok(msg) = CString::new(cleaned.replace('\0', " ")) else {
             return;
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {

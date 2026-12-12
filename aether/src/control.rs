@@ -77,6 +77,11 @@ pub struct AetherProfile {
     pub stats: Option<bool>,
     pub stats_secs: Option<u64>,
     pub log_level: Option<String>,
+    pub log_format: Option<String>,
+    pub log_file: Option<String>,
+    pub log_max_mb: Option<u64>,
+    pub log_max_files: Option<u64>,
+    pub log_redact: Option<String>,
     pub api_listen: Option<String>,
     pub api_token: Option<String>,
     pub routes_file: Option<String>,
@@ -88,6 +93,7 @@ pub struct AetherProfile {
 }
 
 const ALLOWED_EXTRA_KEYS: &[&str] = &[
+    "AETHER_API_CA_FILE",
     "AETHER_AUTO",
     "AETHER_DNS_FAKEIP",
     "AETHER_DNS_STRATEGY",
@@ -101,6 +107,11 @@ const ALLOWED_EXTRA_KEYS: &[&str] = &[
     "AETHER_HEALTH_PROBE_DNS",
     "AETHER_HEALTH_PROBE_FAILS",
     "AETHER_HEALTH_PROBE_SECS",
+    "AETHER_LOG_FILE",
+    "AETHER_LOG_FORMAT",
+    "AETHER_LOG_MAX_FILES",
+    "AETHER_LOG_MAX_MB",
+    "AETHER_LOG_REDACT",
     "AETHER_MASQUE_H2_FRAGMENT",
     "AETHER_MASQUE_H2_FRAGMENT_DELAY",
     "AETHER_MASQUE_H2_FRAGMENT_MODE",
@@ -127,14 +138,17 @@ const ALLOWED_EXTRA_KEYS: &[&str] = &[
     "AETHER_QUIC_OOB_H2",
     "AETHER_QUIC_OOO_INIT",
     "AETHER_QUIC_PRIMER",
+    "AETHER_QUIC_RECV_MTU",
     "AETHER_QUIC_V2",
     "AETHER_ROUTE_PROXY",
     "AETHER_SCAN_MAX_BYTES",
     "AETHER_SNIFF",
     "AETHER_TCP_CONNECT_SECS",
     "AETHER_TCP_KEEPALIVE_SECS",
+    "AETHER_TCP_OOB",
     "AETHER_TLS_CHROME_PQ",
     "AETHER_TLS_PROFILE",
+    "AETHER_TUN_BLOCK_IPV6",
     "AETHER_UDP_IDLE_SECS",
     "AETHER_WG_ENDPOINT_COOLDOWN_SECS",
     "AETHER_WG_MTU",
@@ -145,10 +159,12 @@ const ALLOWED_EXTRA_KEYS: &[&str] = &[
 // Never let a profile reload overwrite startup-bound security or listener flags.
 pub(crate) const RELOAD_PROTECTED_KEYS: &[&str] = &[
     "AETHER_ALLOW_FROM",
+    "AETHER_API_CA_FILE",
     "AETHER_API_LISTEN",
     "AETHER_API_TOKEN",
     "AETHER_HTTP_PROXY",
     "AETHER_INSECURE",
+    "AETHER_LOG_FILE",
     "AETHER_PROXY_AUTH",
     "AETHER_SOCKS",
     "AETHER_TLS_VERIFY",
@@ -213,6 +229,15 @@ impl AetherProfile {
             pairs.push(("AETHER_STATS_SECS".to_string(), secs.to_string()));
         }
         push_opt(&mut pairs, "AETHER_LOG_LEVEL", &self.log_level);
+        push_opt(&mut pairs, "AETHER_LOG_FORMAT", &self.log_format);
+        push_opt(&mut pairs, "AETHER_LOG_FILE", &self.log_file);
+        if let Some(mb) = self.log_max_mb {
+            pairs.push(("AETHER_LOG_MAX_MB".to_string(), mb.to_string()));
+        }
+        if let Some(files) = self.log_max_files {
+            pairs.push(("AETHER_LOG_MAX_FILES".to_string(), files.to_string()));
+        }
+        push_opt(&mut pairs, "AETHER_LOG_REDACT", &self.log_redact);
         push_opt(&mut pairs, "AETHER_API_LISTEN", &self.api_listen);
         push_opt(&mut pairs, "AETHER_API_TOKEN", &self.api_token);
         push_opt(&mut pairs, "AETHER_ROUTES_FILE", &self.routes_file);
@@ -1229,5 +1254,44 @@ dns = "1.0.0.1"
 
         dec_active_conns();
         task.abort();
+    }
+
+    #[test]
+    fn profile_accepts_new_logging_and_transport_keys_and_protects_file_paths_on_reload() {
+        let _guard = crate::settings::fresh();
+        let raw = r#"
+            log_format = "json"
+            log_file = "aether.log"
+            log_max_mb = 16
+            log_max_files = 4
+            log_redact = "safe"
+            [extra]
+            AETHER_QUIC_RECV_MTU = "1452"
+            AETHER_TCP_OOB = "1"
+            AETHER_TUN_BLOCK_IPV6 = "1"
+            AETHER_API_CA_FILE = "/etc/ssl/custom-ca.pem"
+        "#;
+        let profile = AetherProfile::parse(raw).expect("parse profile");
+        let pairs = profile.to_env_pairs();
+        assert!(pairs.contains(&("AETHER_LOG_FORMAT".into(), "json".into())));
+        assert!(pairs.contains(&("AETHER_LOG_FILE".into(), "aether.log".into())));
+        assert!(pairs.contains(&("AETHER_LOG_REDACT".into(), "safe".into())));
+        assert!(pairs.contains(&("AETHER_QUIC_RECV_MTU".into(), "1452".into())));
+        assert!(pairs.contains(&("AETHER_TCP_OOB".into(), "1".into())));
+        assert!(pairs.contains(&("AETHER_TUN_BLOCK_IPV6".into(), "1".into())));
+        assert!(pairs.contains(&("AETHER_API_CA_FILE".into(), "/etc/ssl/custom-ca.pem".into())));
+
+        // Remote reload must NOT overwrite startup-bound file paths.
+        crate::settings::set("AETHER_LOG_FILE", "/var/log/aether.log");
+        crate::settings::set("AETHER_API_CA_FILE", "/etc/ssl/orig.pem");
+        let _ = profile.apply_inner(true, true);
+        assert_eq!(
+            crate::settings::var("AETHER_LOG_FILE").unwrap(),
+            "/var/log/aether.log"
+        );
+        assert_eq!(
+            crate::settings::var("AETHER_API_CA_FILE").unwrap(),
+            "/etc/ssl/orig.pem"
+        );
     }
 }

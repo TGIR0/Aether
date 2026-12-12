@@ -232,11 +232,9 @@ impl Listeners {
             }
         };
         let dns = async {
-            match (&self.dns, pool.first_alive()) {
-                (Some(listener), Some((_, stack))) => {
-                    crate::local_dns::serve(listener, stack).await
-                }
-                _ => std::future::pending().await,
+            match &self.dns {
+                Some(listener) => crate::local_dns::serve_pool(listener, pool.clone()).await,
+                None => std::future::pending().await,
             }
         };
         let (what, stopped) = tokio::select! {

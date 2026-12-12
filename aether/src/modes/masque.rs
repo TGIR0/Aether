@@ -782,7 +782,13 @@ pub(crate) async fn run_masque_tunnel_with_peers(
         );
     }
 
-    if h2 && crate::h2_pool::configured_pool_size() > 1 {
+    let pool_size = crate::h2_pool::configured_pool_size();
+    if h2 && pool_size > 1 && listeners.tun_enabled() {
+        log::warn!(
+            "[-] --h2-pool {pool_size} is disabled while --tun is active; using a single HTTP/2 tunnel for L3 TUN"
+        );
+    }
+    if should_use_h2_pool(h2, pool_size, listeners.tun_enabled()) {
         return run_masque_h2_pool(identity, dial, extra_peers, ech, noize, listeners).await;
     }
 
@@ -854,6 +860,10 @@ pub(crate) async fn run_masque_tunnel_with_peers(
         Ok(Err(e)) => Err(AetherError::from(TunnelError::Exited(e.to_string()))),
         Err(e) => Err(AetherError::from(TunnelError::Join(e.to_string()))),
     }
+}
+
+fn should_use_h2_pool(h2: bool, pool_size: usize, tun_enabled: bool) -> bool {
+    h2 && pool_size > 1 && !tun_enabled
 }
 
 const H2_POOL_SLOT_RESPAWN_MAX_FAILS: u32 = 4;
@@ -1188,6 +1198,14 @@ mod tests {
     use crate::upstream;
 
     const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[test]
+    fn h2_pool_is_disabled_when_tun_is_enabled() {
+        assert!(should_use_h2_pool(true, 4, false));
+        assert!(!should_use_h2_pool(true, 4, true));
+        assert!(!should_use_h2_pool(false, 4, false));
+        assert!(!should_use_h2_pool(true, 1, false));
+    }
 
     #[test]
     fn h2_pool_respawn_backoff_grows_and_caps() {

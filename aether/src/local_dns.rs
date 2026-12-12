@@ -575,6 +575,25 @@ fn dns_client_allowed(peer: IpAddr) -> bool {
 }
 
 pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()> {
+    serve_with(listener, move || Some((stack.clone(), None))).await
+}
+
+/// Serves local DNS across an H2 `StackPool`, picking a live tunnel per query so slot-0
+/// disconnects/respawns never leave local DNS pinned to a dead stack.
+pub(crate) async fn serve_pool(
+    listener: &BoundDnsListener,
+    pool: crate::h2_pool::StackPool,
+) -> Result<()> {
+    serve_with(listener, move || {
+        pool.pick().map(|(s, guard)| (s, Some(guard)))
+    })
+    .await
+}
+
+async fn serve_with<F>(listener: &BoundDnsListener, pick_stack: F) -> Result<()>
+where
+    F: Fn() -> Option<(StackHandle, Option<crate::h2_pool::SlotGuard>)>,
+{
     let use_fakeip = fakeip_enabled();
     crate::socks::warn_if_world_reachable("local dns", listener.addr);
     log::info!(
@@ -613,10 +632,17 @@ pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()
                 };
                 let packet = udp_buf[..n].to_vec();
                 let udp = Arc::clone(&listener.udp);
-                let st = stack.clone();
+                let Some((st, pool_guard)) = pick_stack() else {
+                    if let Some(q) = parse_question(&packet) {
+                        let resp = build_response(&packet, &q, RCODE_SERVFAIL, &[]);
+                        let _ = udp.send_to(&resp, peer).await;
+                    }
+                    continue;
+                };
                 let rl = Arc::clone(&rules);
                 crate::context::spawn(async move {
                     let _permit = permit;
+                    let _pool_guard = pool_guard;
                     let fakeip = use_fakeip.then_some(fakeip_pool());
                     let resp = answer_query(&packet, &st, &rl, fakeip).await;
                     let _ = udp.send_to(&resp, peer).await;
@@ -638,10 +664,14 @@ pub async fn serve(listener: &BoundDnsListener, stack: StackHandle) -> Result<()
                 let Ok(permit) = Arc::clone(&tcp_limit).try_acquire_owned() else {
                     continue;
                 };
-                let st = stack.clone();
+                let Some((st, pool_guard)) = pick_stack() else {
+                    drop(stream);
+                    continue;
+                };
                 let rl = Arc::clone(&rules);
                 crate::context::spawn(async move {
                     let _permit = permit;
+                    let _pool_guard = pool_guard;
                     handle_tcp_dns_client(stream, st, rl, use_fakeip).await;
                 });
             }
