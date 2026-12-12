@@ -1106,7 +1106,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             }
             "--log-redact" => {
                 let raw = next_value!();
-                let Some(mode) = crate::logging::RedactMode::parse(&raw) else {
+                let Some(mode) = crate::logging::RedactMode::parse(raw) else {
                     return Err(CliError::UnknownLogRedact(raw.clone()).into());
                 };
                 set("AETHER_LOG_REDACT", mode.as_str());
