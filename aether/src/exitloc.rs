@@ -20,7 +20,7 @@ use crate::netstack::StackHandle;
 
 const TRACE_HOST: &str = "www.cloudflare.com";
 const TRACE_PATH: &str = "/cdn-cgi/trace";
-const TRACE_PORT: u16 = 80;
+const TRACE_PORT: u16 = 443;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_INTERVAL_SECS: u64 = 60;
 
@@ -167,6 +167,7 @@ pub async fn report(stack: &StackHandle, what: &str) -> Option<Exit> {
     match trace_through(stack).await {
         Ok((body, rtt)) => {
             let exit = parse_exit(&body, rtt);
+            crate::context::set_exit_colo(exit.colo.clone());
             log::info!("[+] {what} exit: {}", exit.describe());
             Some(exit)
         }
@@ -178,48 +179,337 @@ pub async fn report(stack: &StackHandle, what: &str) -> Option<Exit> {
 }
 
 pub async fn report_through_socks(proxy: SocketAddr, what: &str) -> Option<Exit> {
-    let client = reqwest::Client::builder()
+    let client = crate::reqwest_client_builder()
         .timeout(LOOKUP_TIMEOUT)
         .proxy(reqwest::Proxy::all(format!("socks5h://{proxy}")).ok()?)
         .build()
         .ok()?;
 
     let started = std::time::Instant::now();
-    let body = client
-        .get(format!("http://{TRACE_HOST}{TRACE_PATH}"))
+    let resp = client
+        .get(format!("https://{TRACE_HOST}{TRACE_PATH}"))
         .send()
         .await
-        .ok()?
-        .text()
-        .await
         .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
 
     let exit = parse_exit(&body, started.elapsed());
+    crate::context::set_exit_colo(exit.colo.clone());
     log::info!("[+] {what} exit: {}", exit.describe());
     Some(exit)
 }
 
+#[cfg(windows)]
+fn load_windows_roots(builder: &mut boring::ssl::SslContextBuilder) -> usize {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::sync::OnceLock;
+
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
+    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1 << 16;
+    const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000;
+    const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000;
+    const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
+    const OID_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+    const OID_ANY_EKU: &str = "2.5.29.37.0";
+
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        p_cert_info: *const c_void,
+        h_cert_store: *const c_void,
+    }
+
+    #[repr(C)]
+    struct CertEnhkeyUsage {
+        c_usage_identifier: u32,
+        rgpsz_usage_identifier: *const *const c_char,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenStore(
+            provider: *const c_void,
+            encoding: u32,
+            prov: usize,
+            flags: u32,
+            para: *const c_void,
+        ) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            store: *mut c_void,
+            prev: *const CertContext,
+        ) -> *const CertContext;
+        fn CertGetEnhancedKeyUsage(
+            ctx: *const CertContext,
+            flags: u32,
+            usage: *mut CertEnhkeyUsage,
+            pcb_usage: *mut u32,
+        ) -> i32;
+        fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn SetLastError(code: u32);
+    }
+
+    unsafe fn allows_server_auth(ctx: *const CertContext) -> bool {
+        let mut needed: u32 = 0;
+        // SAFETY: `ctx` is a valid CryptoAPI `CERT_CONTEXT` pointer guaranteed by caller.
+        unsafe {
+            SetLastError(0);
+            if CertGetEnhancedKeyUsage(ctx, 0, std::ptr::null_mut(), &mut needed) == 0 {
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
+        }
+        if needed < std::mem::size_of::<CertEnhkeyUsage>() as u32 {
+            return false;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let usage_ptr = buf.as_mut_ptr().cast::<CertEnhkeyUsage>();
+        // SAFETY: `buf` is usize-aligned and sized to at least `needed` bytes returned by CryptoAPI.
+        unsafe {
+            SetLastError(0);
+            if CertGetEnhancedKeyUsage(ctx, 0, usage_ptr, &mut needed) == 0 {
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
+            let usage = &*usage_ptr;
+            if usage.c_usage_identifier == 0 {
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
+            if usage.rgpsz_usage_identifier.is_null() {
+                return false;
+            }
+            let oids = std::slice::from_raw_parts(
+                usage.rgpsz_usage_identifier,
+                usage.c_usage_identifier as usize,
+            );
+            oids.iter().any(|&p| {
+                !p.is_null()
+                    && CStr::from_ptr(p)
+                        .to_str()
+                        .is_ok_and(|oid| oid == OID_SERVER_AUTH || oid == OID_ANY_EKU)
+            })
+        }
+    }
+
+    static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    let ders = ROOTS.get_or_init(|| {
+        let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+        // SAFETY: `store_name` is a NUL-terminated UTF-16 string; returned handle is checked for null and closed below.
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                CERT_SYSTEM_STORE_CURRENT_USER
+                    | CERT_STORE_READONLY_FLAG
+                    | CERT_STORE_OPEN_EXISTING_FLAG,
+                store_name.as_ptr().cast(),
+            )
+        };
+        if store.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut prev: *const CertContext = std::ptr::null();
+        loop {
+            // SAFETY: `store` is a valid HCERTSTORE handle and `prev` is null or the prior context from this loop.
+            let ctx = unsafe { CertEnumCertificatesInStore(store, prev) };
+            if ctx.is_null() {
+                break;
+            }
+            // SAFETY: `ctx` is non-null and valid until the next `CertEnumCertificatesInStore` or `CertCloseStore`.
+            let c = unsafe { &*ctx };
+            if (c.dw_cert_encoding_type & X509_ASN_ENCODING) != 0
+                && !c.pb_cert_encoded.is_null()
+                && c.cb_cert_encoded > 0
+                // SAFETY: `ctx` is a valid non-null CryptoAPI `CERT_CONTEXT`.
+                && unsafe { allows_server_auth(ctx) }
+            {
+                // SAFETY: CryptoAPI guarantees `pb_cert_encoded` is valid for `cb_cert_encoded` bytes while `ctx` lives.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(c.pb_cert_encoded, c.cb_cert_encoded as usize)
+                };
+                out.push(bytes.to_vec());
+            }
+            prev = ctx;
+        }
+        // SAFETY: `store` was opened by `CertOpenStore` and is closed exactly once here.
+        unsafe {
+            CertCloseStore(store, 0);
+        }
+        out
+    });
+
+    let mut added = 0usize;
+    let store = builder.cert_store_mut();
+    for der in ders {
+        if let Ok(cert) = boring::x509::X509::from_der(der) {
+            if store.add_cert(cert).is_ok() {
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
+fn load_os_roots(builder: &mut boring::ssl::SslContextBuilder) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if load_windows_roots(builder) == 0 {
+            return Err(AetherError::Tls(
+                "failed to load root CA certificates from Windows ROOT store".into(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(path) = std::env::var("SSL_CERT_FILE") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() && builder.set_ca_file(trimmed).is_ok() {
+                return Ok(());
+            }
+        }
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-bundle.crt",
+        ] {
+            if std::path::Path::new(path).is_file() && builder.set_ca_file(path).is_ok() {
+                return Ok(());
+            }
+        }
+        for dir in [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ] {
+            let p = std::path::Path::new(dir);
+            if p.is_dir() && builder.load_verify_locations(None, Some(p)).is_ok() {
+                return Ok(());
+            }
+        }
+        builder
+            .set_default_verify_paths()
+            .map_err(|e| AetherError::Tls(format!("load OS root CAs: {e}")))
+    }
+}
+
+fn extract_trace_body(raw: &[u8]) -> Option<String> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..split]).ok()?;
+    let status_line = head.split("\r\n").next()?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next()?;
+    let code = parts.next()?;
+    if !(version == "HTTP/1.0" || version == "HTTP/1.1") || code != "200" {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&raw[split + 4..]).to_string())
+}
+
+fn trace_complete(buf: &[u8]) -> bool {
+    if buf.len() > 8192 {
+        return true;
+    }
+    let Some(body) = extract_trace_body(buf) else {
+        return false;
+    };
+    // Only inspect newline-terminated lines so a TCP split mid-field cannot break early.
+    let done = body.rsplit_once('\n').map_or("", |(head, _)| head);
+    parse_trace(done).is_some() && field(done, "warp").is_some()
+}
+
+async fn fetch_trace_over_tls<S>(io: S) -> Result<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use boring::ssl::{SslConnector, SslMethod, SslVerifyMode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut builder =
+        SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
+    let verify = !crate::settings::flag("AETHER_INSECURE");
+    if verify {
+        load_os_roots(&mut builder)?;
+        builder.set_verify(SslVerifyMode::PEER);
+    } else {
+        builder.set_verify(SslVerifyMode::NONE);
+    }
+    let mut cfg = builder
+        .build()
+        .configure()
+        .map_err(|e| AetherError::Tls(e.to_string()))?;
+    if verify {
+        cfg.set_verify_hostname(true);
+    }
+
+    let mut tls = tokio_boring::connect(cfg, TRACE_HOST, io)
+        .await
+        .map_err(|e| AetherError::Tls(format!("exit trace tls: {e}")))?;
+
+    // HTTP/1.0 avoids Transfer-Encoding: chunked framing on plain key=value trace output.
+    let request = format!(
+        "GET {TRACE_PATH} HTTP/1.0\r\nHost: {TRACE_HOST}\r\nConnection: close\r\nUser-Agent: aether\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes()).await?;
+    tls.flush().await?;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = tls.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if trace_complete(&buf) {
+            break;
+        }
+    }
+
+    extract_trace_body(&buf).ok_or_else(|| AetherError::from(ExitLocationError::Unreadable))
+}
+
 async fn read_trace(stack: &StackHandle) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let attempt = async {
         let ip = crate::socks::dns_resolve(stack, TRACE_HOST).await?;
         let conn = stack.open_tcp(SocketAddr::new(ip, TRACE_PORT)).await?;
         let (sender, mut from_stack) = conn.into_split();
+        let (client_io, bridge_io) = tokio::io::duplex(16 * 1024);
+        let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_io);
 
-        let request = format!(
-            "GET {TRACE_PATH} HTTP/1.1\r\nHost: {TRACE_HOST}\r\nConnection: close\r\nUser-Agent: aether\r\n\r\n"
-        );
-        sender.send(request.into_bytes()).await?;
-
-        let mut buf = Vec::new();
-        while let Some(chunk) = from_stack.recv().await {
-            buf.extend_from_slice(&chunk);
-            if buf.len() > 8192 || parse_trace(&String::from_utf8_lossy(&buf)).is_some() {
-                break;
+        let up = crate::context::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok(n) = bridge_rd.read(&mut buf).await {
+                if n == 0 || sender.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
             }
-        }
-        sender.close().await;
+            sender.close().await;
+        });
+        let down = crate::context::spawn(async move {
+            while let Some(chunk) = from_stack.recv().await {
+                if bridge_wr.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = bridge_wr.shutdown().await;
+        });
+        let _guard = crate::relay::TaskGuard(vec![up.abort_handle(), down.abort_handle()]);
 
-        Ok(String::from_utf8_lossy(&buf).to_string())
+        fetch_trace_over_tls(client_io).await
     };
 
     match tokio::time::timeout(LOOKUP_TIMEOUT, attempt).await {
@@ -237,7 +527,7 @@ pub async fn settle(stack: &StackHandle, policy: &Option<Policy>, what: &str) ->
     let Some(policy) = policy else {
         let stack = stack.clone();
         let what = what.to_string();
-        tokio::spawn(async move {
+        crate::context::spawn(async move {
             report(&stack, &what).await;
         });
         return Ok(());
@@ -262,17 +552,47 @@ fn verdict(policy: &Policy, country: Option<String>) -> Result<()> {
     Err(AetherError::from(ExitLocationError::Unsatisfied(loc)))
 }
 
+const MAX_CONSECUTIVE_WATCH_FAILS: u32 = 3;
+
+fn watch_step(
+    policy: &Policy,
+    outcome: Result<String>,
+    consecutive_fails: &mut u32,
+) -> Option<AetherError> {
+    match outcome {
+        Ok(loc) if policy.accepts(&loc) => {
+            *consecutive_fails = 0;
+            log::debug!("exit location is still {loc}");
+            None
+        }
+        Ok(loc) => {
+            log::warn!("[-] exit location changed to {loc}; reconnecting");
+            Some(AetherError::from(ExitLocationError::Changed(loc)))
+        }
+        Err(e) => {
+            *consecutive_fails = consecutive_fails.saturating_add(1);
+            log::debug!(
+                "exit location check did not answer ({consecutive_fails}/{MAX_CONSECUTIVE_WATCH_FAILS}): {e}"
+            );
+            if *consecutive_fails >= MAX_CONSECUTIVE_WATCH_FAILS {
+                log::warn!(
+                    "[-] exit location unreadable {consecutive_fails} times in a row; reconnecting"
+                );
+                Some(AetherError::from(ExitLocationError::Unreadable))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub async fn watch(stack: &StackHandle, policy: &Policy) -> AetherError {
+    let mut consecutive_fails: u32 = 0;
     loop {
         tokio::time::sleep(policy.interval()).await;
 
-        match lookup(stack).await {
-            Ok(loc) if policy.accepts(&loc) => log::debug!("exit location is still {loc}"),
-            Ok(loc) => {
-                log::warn!("[-] exit location changed to {loc}; reconnecting");
-                return AetherError::from(ExitLocationError::Changed(loc.to_string()));
-            }
-            Err(e) => log::debug!("exit location check did not answer: {e}"),
+        if let Some(err) = watch_step(policy, lookup(stack).await, &mut consecutive_fails) {
+            return err;
         }
     }
 }
@@ -355,6 +675,116 @@ mod tests {
         let body = "fl=117f35\nh=www.cloudflare.com\nip=1.2.3.4\ncolo=FRA\nloc=DE\nwarp=off\n";
         assert_eq!(parse_trace(body).as_deref(), Some("DE"));
         assert!(parse_trace("colo=FRA\nwarp=off\n").is_none());
+    }
+
+    #[test]
+    fn trace_complete_requires_http_200_and_body_newline_terminated_fields() {
+        assert!(!trace_complete(b"loc=DE\nwarp=on\n"));
+        assert!(!trace_complete(
+            b"HTTP/1.1 302 Found\r\nLocation: https://example.com\r\n\r\nloc=US\nwarp=on\n"
+        ));
+        assert!(!trace_complete(
+            b"HTTP/1.1 200 OK\r\nX-Injected: \nloc=US\nwarp=on\r\n\r\n"
+        ));
+        assert!(!trace_complete(b"HTTP/1.1 200 OK\r\n\r\nloc=DE\nwarp=o"));
+        assert!(!trace_complete(b"HTTP/1.1 200 OK\r\n\r\nloc=DE\nwarp=on"));
+        assert!(trace_complete(b"HTTP/1.1 200 OK\r\n\r\nloc=DE\nwarp=on\n"));
+        assert!(trace_complete(b"HTTP/1.0 200 OK\r\n\r\nloc=DE\r\nwarp=on\r\n"));
+        assert!(trace_complete(&vec![b'x'; 8193]));
+
+        assert!(extract_trace_body(
+            b"HTTP/1.1 403 Forbidden\r\n\r\nloc=US\nwarp=on\n"
+        )
+        .is_none());
+        let body = extract_trace_body(
+            b"HTTP/1.1 200 OK\r\nX-Spoof: \nloc=US\r\n\r\nloc=IR\nwarp=on\n",
+        )
+        .expect("200 body");
+        assert_eq!(parse_trace(&body).as_deref(), Some("IR"));
+    }
+
+    #[tokio::test]
+    async fn fetch_trace_over_tls_rejects_untrusted_mitm_certificate() {
+        use tokio::io::AsyncWriteExt;
+
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_INSECURE");
+
+        let id = crate::account::handshake_identity();
+        let cert = boring::x509::X509::from_pem(&id.cert_pem).unwrap();
+        let key = boring::pkey::PKey::private_key_from_pem(&id.key_pem).unwrap();
+        let mut ab =
+            boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls())
+                .unwrap();
+        ab.set_certificate(&cert).unwrap();
+        ab.set_private_key(&key).unwrap();
+        let acceptor = ab.build();
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            if let Ok(mut tls) = tokio_boring::accept(&acceptor, server_io).await {
+                let _ = tls
+                    .write_all(b"HTTP/1.0 200 OK\r\n\r\nloc=US\nwarp=on\n")
+                    .await;
+            }
+        });
+
+        let err = fetch_trace_over_tls(client_io)
+            .await
+            .expect_err("self-signed MITM cert must be rejected by exitloc TLS check");
+        assert!(err.to_string().contains("tls"), "{err}");
+        let _ = server.await;
+    }
+
+    #[test]
+    fn watch_reconnects_after_three_consecutive_failures_and_resets_on_success() {
+        let policy = Policy::parse("!IR").expect("a policy");
+        let mut fails = 0;
+
+        assert!(watch_step(
+            &policy,
+            Err(AetherError::from(ExitLocationError::Timeout)),
+            &mut fails
+        )
+        .is_none());
+        assert_eq!(fails, 1);
+
+        assert!(watch_step(
+            &policy,
+            Err(AetherError::from(ExitLocationError::Timeout)),
+            &mut fails
+        )
+        .is_none());
+        assert_eq!(fails, 2);
+
+        assert!(watch_step(&policy, Ok("DE".into()), &mut fails).is_none());
+        assert_eq!(fails, 0);
+
+        for expected in 1..MAX_CONSECUTIVE_WATCH_FAILS {
+            assert!(watch_step(
+                &policy,
+                Err(AetherError::from(ExitLocationError::Timeout)),
+                &mut fails
+            )
+            .is_none());
+            assert_eq!(fails, expected);
+        }
+
+        let err = watch_step(
+            &policy,
+            Err(AetherError::from(ExitLocationError::Timeout)),
+            &mut fails
+        );
+        assert!(matches!(
+            err,
+            Some(AetherError::ExitLocation(ExitLocationError::Unreadable))
+        ));
+
+        let changed = watch_step(&policy, Ok("IR".into()), &mut fails);
+        assert!(matches!(
+            changed,
+            Some(AetherError::ExitLocation(ExitLocationError::Changed(loc))) if loc == "IR"
+        ));
     }
 }
 

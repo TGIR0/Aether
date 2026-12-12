@@ -3,13 +3,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use super::{
-    count_tunnel_end, env_value, exit_policy_guard, masque_tunnel_mtu, noize_config, spread_hops,
-    verified_scan_selected, Listeners, TunnelError, INNER_MTU, TUNNEL_MTU,
+    count_tunnel_end, env_value, exit_policy_guard, gool_inner_mtu, masque_tunnel_mtu,
+    noize_config, spread_hops, verified_scan_selected, wg_tunnel_mtu, Listeners, TunnelError,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::{parse_endpoint, wiw_endpoints_with_fallback, WG_EXAMPLE_PORT};
 use crate::modes::masque::{establish_masque, masque_startup_timeout, Hop};
-use crate::modes::wireguard::{establish_wg, select_wg_peers, wg_reconnect_delay};
+use crate::modes::wireguard::{
+    establish_wg, select_wg_peers, wg_keepalive_secs, wg_reconnect_delay,
+};
 use crate::prompt::{select_ip_version, select_scan_mode_str, WIW_MANUAL_TIP};
 use crate::provision::provision_gool;
 use crate::relay::{join_outcome, spawn_udp_forwarder, TaskGuard};
@@ -42,6 +44,8 @@ pub(crate) async fn run_gool(
     let mut consecutive_fails: u32 = 0;
     const MAX_CONSECUTIVE_FAILS: u32 = 2;
     let mut scan_settings: Option<(String, prober::IpScan)> = None;
+    let mut cooldown = crate::watchdog::PeerCooldown::from_env();
+    let mut backoff = crate::watchdog::ReconnectBackoff::new(wg_reconnect_delay());
 
     loop {
         if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
@@ -49,6 +53,7 @@ pub(crate) async fn run_gool(
 
             if pinned.outer.is_none() {
                 if let Some(peer) = outer_peer.take() {
+                    cooldown.ban(peer.ip());
                     log::warn!(
                         "[-] outer endpoint {peer} failed {consecutive_fails} times in a row; blacklisting and rescanning"
                     );
@@ -58,6 +63,7 @@ pub(crate) async fn run_gool(
 
             if pinned.inner.is_none() {
                 if let Some(peer) = inner_peer.take() {
+                    cooldown.ban(peer.ip());
                     log::warn!(
                         "[-] inner endpoint {peer} failed {consecutive_fails} times in a row; blacklisting and rescanning"
                     );
@@ -79,11 +85,13 @@ pub(crate) async fn run_gool(
             (known_outer, known_inner) => {
                 let wanted =
                     usize::from(known_outer.is_none()) + usize::from(known_inner.is_none());
-                let avoid: HashSet<IpAddr> = known_outer
-                    .into_iter()
-                    .chain(known_inner)
-                    .map(|peer| peer.ip())
-                    .collect();
+                let mut avoid: HashSet<IpAddr> = cooldown.active_set();
+                avoid.extend(
+                    known_outer
+                        .into_iter()
+                        .chain(known_inner)
+                        .map(|peer| peer.ip()),
+                );
 
                 let (mode_str, ip) = match &scan_settings {
                     Some(settings) => settings.clone(),
@@ -98,7 +106,7 @@ pub(crate) async fn run_gool(
                     Ok(found) => found,
                     Err(e) => {
                         log::warn!("[-] no usable WARP endpoint found: {e}; rescanning shortly");
-                        tokio::time::sleep(wg_reconnect_delay()).await;
+                        tokio::time::sleep(backoff.next_delay()).await;
                         continue;
                     }
                 };
@@ -120,7 +128,7 @@ pub(crate) async fn run_gool(
                         );
                         outer_peer = pinned.outer;
                         inner_peer = pinned.inner;
-                        tokio::time::sleep(wg_reconnect_delay()).await;
+                        tokio::time::sleep(backoff.next_delay()).await;
                         continue;
                     }
                 }
@@ -145,8 +153,12 @@ pub(crate) async fn run_gool(
             Err(e) => log::warn!("[-] gool tunnel ended: {e}; reconnecting"),
         }
         consecutive_fails = count_tunnel_end(consecutive_fails, started.elapsed());
+        crate::control::inc_reconnects();
+        if consecutive_fails == 0 {
+            backoff.reset();
+        }
 
-        tokio::time::sleep(wg_reconnect_delay()).await;
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 
@@ -163,21 +175,37 @@ async fn run_warp_in_warp(
 
     let mut tasks = TaskGuard::new();
 
+    let outer_mtu = wg_tunnel_mtu();
+    let inner_mtu = gool_inner_mtu(outer_mtu);
+    let keepalive = wg_keepalive_secs();
+
     log::info!("[*] establishing outer WARP tunnel to {peer}...");
-    let (outer_stack, mut outer_exit) =
-        establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer").await?;
+    let (outer_stack, mut outer_exit, _) =
+        establish_wg(&primary, peer, outer_mtu, true, keepalive, "outer", None).await?;
     tasks.push(outer_exit.abort_handle());
 
     let (forwarder, _forwarder_guard) = spawn_udp_forwarder(&outer_stack, inner_peer).await?;
     log::info!("[+] inner endpoint {inner_peer} tunneled through outer warp via {forwarder}");
 
     log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
-    let (inner_stack, mut inner_exit) =
-        establish_wg(&secondary, forwarder, INNER_MTU, false, 20, "inner").await?;
+    let (inner_stack, mut inner_exit, _tun_guard) = establish_wg(
+        &secondary,
+        forwarder,
+        inner_mtu,
+        false,
+        keepalive,
+        "inner",
+        listeners.tun(),
+    )
+    .await?;
     tasks.push(inner_exit.abort_handle());
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&inner_stack, &policy, "warp-in-warp").await?;
+
+    if let Some(ref tun_guard) = _tun_guard {
+        tun_guard.activate_routes(peer.ip())?;
+    }
 
     #[derive(PartialEq)]
     enum Winner {
@@ -247,10 +275,14 @@ async fn gool_inner_identity(
         return Ok(identity);
     }
 
-    let listener = socks::bind_listener("socks5", "127.0.0.1:0".parse().unwrap(), "--bind").await?;
+    let loopback = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    ));
+    let listener = socks::bind_listener("socks5", loopback, "--bind").await?;
     let through = listener.local_addr()?;
     let stack = outer.clone();
-    let socks_task = tokio::spawn(async move { socks::serve(listener, stack).await });
+    let socks_task = crate::context::spawn(async move { socks::serve(listener, stack).await });
     let _socks_guard = TaskGuard(vec![socks_task.abort_handle()]);
 
     log::info!("[*] registering the gool wireguard identity through the masque tunnel");
@@ -276,6 +308,10 @@ pub(crate) async fn run_gool_tunnel(
     let h2 = masque_h2::enabled();
     let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
 
+    let outer_mtu = masque_tunnel_mtu();
+    let inner_mtu = gool_inner_mtu(outer_mtu);
+    let inner_keepalive = wg_keepalive_secs();
+
     let mut outer = establish_masque(
         identity,
         Hop {
@@ -283,11 +319,13 @@ pub(crate) async fn run_gool_tunnel(
             ech,
             noize: noize_config(),
             h2,
-            mtu: masque_tunnel_mtu(),
+            mtu: outer_mtu,
             datagram: quic::MAX_DATAGRAM_SIZE,
             version_bait: true,
+            fragment: true,
             startup: masque_startup_timeout(),
             label: "outer",
+            tun: None,
         },
     )
     .await?;
@@ -297,14 +335,28 @@ pub(crate) async fn run_gool_tunnel(
 
     let mut established = None;
     let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
-    'peers: for inner_peer in candidates {
-        let (forwarder, forwarder_guard) = spawn_udp_forwarder(&outer.stack, inner_peer).await?;
-        log::info!("[*] wireguard to {inner_peer} rides inside the masque tunnel via {forwarder}");
-        for attempt in 1..=GOOL_INNER_ATTEMPTS {
-            match establish_wg(&inner_identity, forwarder, INNER_MTU, false, 25, "inner").await {
+    // Try each candidate once per round before retrying so an unresponsive assigned_endpoint fails over in one timeout.
+    'rounds: for attempt in 1..=GOOL_INNER_ATTEMPTS {
+        for &inner_peer in &candidates {
+            let (forwarder, forwarder_guard) =
+                spawn_udp_forwarder(&outer.stack, inner_peer).await?;
+            log::info!(
+                "[*] wireguard to {inner_peer} rides inside the masque tunnel via {forwarder} (mtu {inner_mtu})"
+            );
+            match establish_wg(
+                &inner_identity,
+                forwarder,
+                inner_mtu,
+                false,
+                inner_keepalive,
+                "inner",
+                listeners.tun(),
+            )
+            .await
+            {
                 Ok(hop) => {
                     established = Some((inner_peer, hop, forwarder_guard));
-                    break 'peers;
+                    break 'rounds;
                 }
                 Err(e) => {
                     log::warn!("[-] inner wireguard {inner_peer} attempt {attempt} failed: {e}");
@@ -313,16 +365,16 @@ pub(crate) async fn run_gool_tunnel(
             }
         }
     }
-    let Some((inner_peer, (inner_stack, mut inner_exit), _forwarder_guard)) = established else {
+    let Some((inner_peer, (inner_stack, mut inner_exit, _tun_guard), _forwarder_guard)) =
+        established
+    else {
         return Err(last_error);
     };
     if inner_identity.assigned_endpoint != inner_peer.ip().to_string()
         && env_value("AETHER_GOOL_INNER").is_none()
     {
-        let remembered = account::Identity {
-            assigned_endpoint: inner_peer.ip().to_string(),
-            ..inner_identity.clone()
-        };
+        let mut remembered = inner_identity.clone();
+        remembered.assigned_endpoint = inner_peer.ip().to_string();
         if config::save(inner_path, &remembered).is_ok() {
             log::info!(
                 "[+] gool remembers {} as its wireguard endpoint",
@@ -333,6 +385,10 @@ pub(crate) async fn run_gool_tunnel(
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&inner_stack, &policy, "gool").await?;
+
+    if let Some(ref tun_guard) = _tun_guard {
+        tun_guard.activate_routes(dial.ip())?;
+    }
 
     log::info!("[+] gool ready: masque {peer} carries wireguard {inner_peer}");
 
@@ -360,4 +416,60 @@ pub(crate) async fn run_gool_tunnel(
     }
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn gool_classic_detects_mode_and_wiw_peer_overrides() {
+        let ctx = Arc::new(crate::context::InstanceContext::new());
+        crate::context::scope(Arc::clone(&ctx), async {
+            assert!(!gool_classic());
+            crate::settings::set("AETHER_GOOL_MODE", "classic");
+            assert!(gool_classic());
+            crate::settings::remove("AETHER_GOOL_MODE");
+            assert!(!gool_classic());
+            crate::settings::set("AETHER_WIW_OUTER_PEER", "162.159.192.1:2408");
+            assert!(gool_classic());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn gool_inner_peers_respects_override_and_deduplicates_assigned() {
+        let ctx = Arc::new(crate::context::InstanceContext::new());
+        let id = account::Identity {
+            device_id: String::new(),
+            access_token: String::new(),
+            cert_pem: Vec::new(),
+            key_pem: Vec::new(),
+            cert_issued_at: 0,
+            ipv4: "172.16.0.2".to_string(),
+            ipv6: String::new(),
+            wg_private_key: [0u8; 32],
+            wg_peer_public_key: [0u8; 32],
+            client_id: [0u8; 3],
+            organization: String::new(),
+            gateway_proxy: String::new(),
+            assigned_endpoint: "162.159.192.1".to_string(),
+            refused: false,
+        };
+        crate::context::scope(Arc::clone(&ctx), async {
+            let defaults = gool_inner_peers(&id).unwrap();
+            assert!(!defaults.is_empty());
+            assert_eq!(defaults[0], "162.159.192.1:2408".parse().unwrap());
+            assert_eq!(defaults.iter().filter(|&&p| p == defaults[0]).count(), 1);
+
+            crate::settings::set("AETHER_GOOL_INNER", "188.114.96.1:2408");
+            let forced = gool_inner_peers(&id).unwrap();
+            assert_eq!(forced, vec!["188.114.96.1:2408".parse().unwrap()]);
+
+            crate::settings::set("AETHER_GOOL_INNER", "not-an-endpoint");
+            assert!(gool_inner_peers(&id).is_err());
+        })
+        .await;
+    }
 }

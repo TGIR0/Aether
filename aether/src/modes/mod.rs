@@ -56,13 +56,56 @@ pub(crate) fn parse_local_v4(s: &str) -> Ipv4Addr {
         .unwrap_or(Ipv4Addr::UNSPECIFIED)
 }
 
+// RFC 8200 §5 IPv6 minimum MTU (1280): fits inside 1452-byte QUIC payload (1280 + 52 = 1332)
+// and leaves >= 1200 bytes for an inner IPv6 QUIC hop in MASQUE-in-MASQUE (1200 + 48 <= 1280).
 const TUNNEL_MTU: usize = 1280;
 
 const INNER_MTU: usize = 1200;
 
 const H2_TUNNEL_MTU: usize = 1500;
 
-const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 50;
+const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 52;
+
+/// Official WireGuard maximum IPv6-safe Ethernet MTU: 1500 - 40 (IPv6) - 8 (UDP) - 32 (WG) = 1420.
+const WG_MAX_TUNNEL_MTU: usize = 1420;
+
+fn wg_tunnel_mtu() -> usize {
+    let asked = crate::settings::var("AETHER_WG_MTU")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    resolve_wg_mtu(asked)
+}
+
+fn resolve_wg_mtu(asked: Option<usize>) -> usize {
+    match asked {
+        Some(mtu) if mtu > WG_MAX_TUNNEL_MTU => {
+            log::warn!(
+                "[-] AETHER_WG_MTU {mtu} exceeds WireGuard maximum {WG_MAX_TUNNEL_MTU}; using {WG_MAX_TUNNEL_MTU}"
+            );
+            WG_MAX_TUNNEL_MTU
+        }
+        Some(mtu) if mtu < 576 => {
+            log::warn!("[-] AETHER_WG_MTU {mtu} is below IPv4 minimum 576; using 576");
+            576
+        }
+        Some(mtu) => {
+            if mtu < TUNNEL_MTU {
+                log::warn!(
+                    "[-] AETHER_WG_MTU {mtu} is below RFC 8200 IPv6 minimum {TUNNEL_MTU}; IPv6 inside the tunnel may fail"
+                );
+            }
+            mtu
+        }
+        None => TUNNEL_MTU,
+    }
+}
+
+/// Computes the inner WireGuard MTU inside an outer tunnel (60B IPv4+UDP+WG overhead, aligned to
+/// WireGuard's 16-byte block padding) so H2 (1500) or high-MTU WG outer hops can carry full 1280B IPv6.
+pub(crate) fn gool_inner_mtu(outer_mtu: usize) -> usize {
+    let aligned = (outer_mtu.saturating_sub(60) / 16) * 16;
+    aligned.clamp(INNER_MTU, TUNNEL_MTU)
+}
 
 fn masque_tunnel_mtu() -> usize {
     let asked = crate::settings::var("AETHER_MASQUE_MTU")
@@ -88,6 +131,8 @@ fn tunnel_mtu(asked: Option<usize>, h2: bool) -> usize {
 pub(crate) struct Listeners {
     pub(crate) socks: tokio::net::TcpListener,
     http: Option<tokio::net::TcpListener>,
+    dns: Option<crate::local_dns::BoundDnsListener>,
+    tun: Option<crate::tun::TunRuntime>,
     broken: tokio::sync::mpsc::UnboundedSender<AetherError>,
 }
 
@@ -96,11 +141,54 @@ impl Listeners {
         listen: SocketAddr,
         broken: tokio::sync::mpsc::UnboundedSender<AetherError>,
     ) -> Result<Self> {
+        Self::bind_with_http(listen, http_proxy_listen(), broken).await
+    }
+
+    pub(crate) async fn bind_with_http(
+        listen: SocketAddr,
+        http: Option<SocketAddr>,
+        broken: tokio::sync::mpsc::UnboundedSender<AetherError>,
+    ) -> Result<Self> {
+        let socks = socks::bind_listener("socks5", listen, "--bind").await?;
+        let http = match http {
+            Some(addr) => Some(socks::bind_listener("http proxy", addr, "--http-proxy").await?),
+            None => None,
+        };
         Ok(Self {
-            socks: socks::bind_listener("socks5", listen, "--bind").await?,
-            http: bind_http_proxy().await?,
+            socks,
+            http,
+            dns: crate::local_dns::BoundDnsListener::bind_from_env().await?,
+            tun: crate::tun::TunRuntime::open_from_env()?,
             broken,
         })
+    }
+
+    pub(crate) fn tun_enabled(&self) -> bool {
+        self.tun.is_some()
+    }
+
+    pub(crate) fn tun(&self) -> Option<&crate::tun::TunRuntime> {
+        self.tun.as_ref()
+    }
+
+    pub(crate) fn attach_tun(
+        &self,
+        outbound_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        inbound_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tunnel_v4: Option<Ipv4Addr>,
+        tunnel_v6: Option<std::net::Ipv6Addr>,
+    ) -> (
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+        Option<crate::tun::TunAttachGuard>,
+    ) {
+        match &self.tun {
+            Some(rt) => {
+                let (ns_out, ns_in, guard) = rt.attach(outbound_tx, inbound_rx, tunnel_v4, tunnel_v6);
+                (ns_out, ns_in, Some(guard))
+            }
+            None => (outbound_tx, inbound_rx, None),
+        }
     }
 
     pub(crate) fn into_socks(self) -> tokio::net::TcpListener {
@@ -108,15 +196,51 @@ impl Listeners {
     }
 
     async fn serve(&self, stack: &netstack::StackHandle) -> std::convert::Infallible {
+        let _ready = crate::control::ReadyGuard::acquire();
         let http = async {
             match &self.http {
                 Some(listener) => socks::serve_http(listener, stack.clone()).await,
                 None => std::future::pending().await,
             }
         };
+        let dns = async {
+            match &self.dns {
+                Some(listener) => crate::local_dns::serve(listener, stack.clone()).await,
+                None => std::future::pending().await,
+            }
+        };
         let (what, stopped) = tokio::select! {
             stopped = socks::serve(&self.socks, stack.clone()) => ("socks5 server", stopped),
             stopped = http => ("http proxy", stopped),
+            stopped = dns => ("local dns server", stopped),
+        };
+        let _ = self
+            .broken
+            .send(AetherError::from(TunnelError::ServerStopped {
+                what,
+                reason: stopped.err().map(|e| format!(": {e}")).unwrap_or_default(),
+            }));
+        std::future::pending().await
+    }
+
+    async fn serve_pool(&self, pool: &crate::h2_pool::StackPool) -> std::convert::Infallible {
+        let _ready = crate::control::ReadyGuard::acquire();
+        let http = async {
+            match &self.http {
+                Some(listener) => socks::serve_http_pool(listener, pool.clone()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let dns = async {
+            match &self.dns {
+                Some(listener) => crate::local_dns::serve_pool(listener, pool.clone()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let (what, stopped) = tokio::select! {
+            stopped = socks::serve_pool(&self.socks, pool.clone()) => ("socks5 server", stopped),
+            stopped = http => ("http proxy", stopped),
+            stopped = dns => ("local dns server", stopped),
         };
         let _ = self
             .broken
@@ -136,18 +260,23 @@ pub(crate) fn env_value(key: &str) -> Option<String> {
 }
 
 pub(crate) fn install_netstack_panic_guard() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let from_netstack = info
-            .location()
-            .map(|l| l.file().contains("smoltcp"))
-            .unwrap_or(false);
-        if from_netstack {
-            log::debug!("[netstack] recovered from a malformed segment: {info}");
-        } else {
-            default_hook(info);
-        }
-    }));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let from_netstack = info
+                .location()
+                .map(|l| l.file().contains("smoltcp"))
+                .unwrap_or(false);
+            if from_netstack {
+                log::debug!("[netstack] recovered from a malformed segment: {info}");
+            } else {
+                log::error!("[panic] {info}");
+                crate::logging::flush();
+                default_hook(info);
+            }
+        }));
+    });
 }
 
 fn team_endpoint() -> Option<SocketAddr> {
@@ -167,7 +296,7 @@ fn noize_config() -> noize::NoizeConfig {
 }
 
 fn aethernoize_config() -> aethernoize::AetherNoizeConfig {
-    let profile = crate::settings::var("AETHER_NOIZE").unwrap_or_else(|_| "balanced".to_string());
+    let profile = crate::settings::var("AETHER_NOIZE").unwrap_or_else(|_| "firewall".to_string());
     log::info!("[+] aethernoize profile: {profile}");
     aethernoize::from_profile(&profile)
 }
@@ -186,19 +315,15 @@ async fn exit_policy_guard(
     stack: &netstack::StackHandle,
     policy: &Option<exitloc::Policy>,
 ) -> AetherError {
-    match policy {
-        Some(policy) => exitloc::watch(stack, policy).await,
-        None => std::future::pending().await,
-    }
-}
-
-fn edge_network(ip: IpAddr) -> Option<[u8; 3]> {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            Some([octets[0], octets[1], octets[2]])
+    let policy_fut = async {
+        match policy {
+            Some(policy) => exitloc::watch(stack, policy).await,
+            None => std::future::pending().await,
         }
-        IpAddr::V6(_) => None,
+    };
+    tokio::select! {
+        reason = policy_fut => reason,
+        reason = crate::watchdog::watch_dataplane(stack) => reason,
     }
 }
 
@@ -207,7 +332,29 @@ fn verified_scan_selected(settings: &Option<(String, prober::IpScan)>) -> bool {
         Some((mode, _)) => mode.clone(),
         None => crate::settings::var("AETHER_SCAN").unwrap_or_default(),
     };
-    prober::ScanMode::parse(&named) == prober::ScanMode::Verified
+    matches!(
+        prober::ScanMode::parse(&named),
+        prober::ScanMode::Verified | prober::ScanMode::Stealth
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgePrefix {
+    V4([u8; 3]),
+    V6([u16; 3]),
+}
+
+fn edge_prefix(ip: IpAddr) -> EdgePrefix {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            EdgePrefix::V4([octets[0], octets[1], octets[2]])
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            EdgePrefix::V6([segs[0], segs[1], segs[2]])
+        }
+    }
 }
 
 fn spread_hops(found: &mut [SocketAddr]) {
@@ -215,10 +362,10 @@ fn spread_hops(found: &mut [SocketAddr]) {
         return;
     }
     let first = found[0];
-    let network = edge_network(first.ip());
+    let network = edge_prefix(first.ip());
     if let Some(other) = found
         .iter()
-        .position(|peer| edge_network(peer.ip()) != network)
+        .position(|peer| edge_prefix(peer.ip()) != network)
     {
         if other >= 1 {
             found.swap(1, other);
@@ -243,15 +390,6 @@ fn http_proxy_listen() -> Option<SocketAddr> {
     }
 }
 
-async fn bind_http_proxy() -> Result<Option<tokio::net::TcpListener>> {
-    match http_proxy_listen() {
-        Some(listen) => Ok(Some(
-            socks::bind_listener("http proxy", listen, "--http-proxy").await?,
-        )),
-        None => Ok(None),
-    }
-}
-
 fn scan_settings_from_env() -> (String, prober::IpScan) {
     let mode = crate::settings::var("AETHER_SCAN").unwrap_or_default();
     let ip = crate::settings::var("AETHER_IP")
@@ -266,13 +404,29 @@ mod tests {
 
     #[test]
     fn an_http3_tunnel_never_asks_for_more_than_one_datagram_carries() {
-        assert_eq!(tunnel_mtu(Some(1400), false), H3_MAX_TUNNEL_MTU);
+        assert_eq!(tunnel_mtu(Some(1450), false), H3_MAX_TUNNEL_MTU);
+        assert_eq!(tunnel_mtu(Some(1400), false), 1400);
         assert_eq!(tunnel_mtu(Some(1400), true), 1400);
         assert_eq!(tunnel_mtu(Some(1200), false), 1200);
         assert_eq!(tunnel_mtu(None, false), TUNNEL_MTU);
         assert_eq!(tunnel_mtu(None, true), H2_TUNNEL_MTU);
         assert_eq!(tunnel_mtu(Some(9000), false), TUNNEL_MTU);
         const { assert!(H3_MAX_TUNNEL_MTU >= TUNNEL_MTU) };
+    }
+
+    #[test]
+    fn wg_mtu_clamps_bounds_and_gool_inner_mtu_scales_with_outer() {
+        assert_eq!(resolve_wg_mtu(None), TUNNEL_MTU);
+        assert_eq!(resolve_wg_mtu(Some(1500)), WG_MAX_TUNNEL_MTU);
+        assert_eq!(resolve_wg_mtu(Some(1420)), 1420);
+        assert_eq!(resolve_wg_mtu(Some(1360)), 1360);
+        assert_eq!(resolve_wg_mtu(Some(400)), 576);
+
+        assert_eq!(gool_inner_mtu(1280), 1216);
+        assert_eq!(gool_inner_mtu(1350), 1280);
+        assert_eq!(gool_inner_mtu(1420), 1280);
+        assert_eq!(gool_inner_mtu(1500), 1280);
+        assert_eq!(gool_inner_mtu(1200), INNER_MTU);
     }
 
     async fn http_answers(address: SocketAddr) -> bool {
@@ -315,6 +469,8 @@ mod tests {
                     .await
                     .unwrap(),
             ),
+            dns: None,
+            tun: None,
             broken,
         };
         let socks_at = listeners.socks.local_addr().unwrap();
@@ -350,6 +506,8 @@ mod tests {
                     .await
                     .unwrap(),
             ),
+            dns: None,
+            tun: None,
             broken,
         };
         let socks_at = listeners.socks.local_addr().unwrap();
@@ -382,11 +540,30 @@ mod tests {
         ];
         spread_hops(&mut found);
 
-        assert_eq!(edge_network(found[0].ip()), Some([162, 159, 192]));
+        assert_eq!(edge_prefix(found[0].ip()), EdgePrefix::V4([162, 159, 192]));
         assert_ne!(
-            edge_network(found[1].ip()),
-            edge_network(found[0].ip()),
+            edge_prefix(found[1].ip()),
+            edge_prefix(found[0].ip()),
             "the second hop must sit in another range"
+        );
+    }
+
+    #[test]
+    fn spreading_hops_puts_a_different_ipv6_slash48_second() {
+        let mut found: Vec<SocketAddr> = vec![
+            "[2606:4700:d0:1::1]:2408".parse().unwrap(),
+            "[2606:4700:d0:9::2]:2408".parse().unwrap(),
+            "[2606:4700:d1::1]:2408".parse().unwrap(),
+        ];
+        spread_hops(&mut found);
+
+        assert_eq!(
+            edge_prefix(found[0].ip()),
+            EdgePrefix::V6([0x2606, 0x4700, 0x00d0])
+        );
+        assert_eq!(
+            edge_prefix(found[1].ip()),
+            EdgePrefix::V6([0x2606, 0x4700, 0x00d1])
         );
     }
 }

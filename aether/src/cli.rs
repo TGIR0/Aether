@@ -29,6 +29,16 @@ pub enum CliError {
     UnknownRegistration(String),
     #[error("--tor-reverse and --psiphon-reverse both want to carry the registration; pick one")]
     TwoRegistrationCarriers,
+    #[error("--fragment-mode takes tcp, tls, or oob, not '{0}'")]
+    UnknownFragmentMode(String),
+    #[error("--log-format takes text or json, not '{0}'")]
+    UnknownLogFormat(String),
+    #[error("--log-redact takes off, safe, or strict, not '{0}'")]
+    UnknownLogRedact(String),
+    #[error("--log-max-mb expects an integer in 1..=1024, not '{0}'")]
+    InvalidLogMaxMb(String),
+    #[error("--log-max-files expects an integer in 0..=50, not '{0}'")]
+    InvalidLogMaxFiles(String),
 }
 
 const USAGE: &str = "\
@@ -37,6 +47,7 @@ network, opens an encrypted tunnel, and serves it as a local SOCKS5 proxy.
 
 Usage:
   aether [OPTIONS]
+  aether doctor [--json]   run read-only network, PoP, clock-skew & port diagnostics
   aether help              show this text
 
 Run it with no options and it asks for what it needs: protocol, scan mode, IP
@@ -54,6 +65,25 @@ Connection:
   --bind <addr>            local SOCKS5 listen address (default 127.0.0.1:1819)
   --http-proxy <addr>      also expose an HTTP CONNECT proxy on this address
                            (off by default, e.g. 127.0.0.1:1820)
+  --proxy-auth <user:pass> require SOCKS5 RFC 1929 / HTTP Basic proxy authentication
+  --proxy-auth-file <path> read --proxy-auth credentials from a 0600 file (avoids argv leak)
+  --allow-from <cidrs>     allow proxy clients only from these IPs/CIDRs
+  --udp-idle-secs <n>      close idle SOCKS5 UDP associations after n seconds (default 120)
+  --tun                    enable native L3 TUN mode (Windows WinTun, Linux
+                           /dev/net/tun, macOS utun; requires elevated privileges)
+  --tun-name <name>        TUN interface name (default aether0; kernel-assigned
+                           utunN on macOS)
+  --tun-mtu <n>            TUN interface MTU, 576..=9000 (default 1280)
+  --tun-ipv4 <cidr>        TUN IPv4 address/prefix (default 172.16.0.2/30)
+  --tun-ipv6 <cidr>        optional TUN IPv6 address/prefix (auto from WARP identity or 'off')
+  --tun-block-ipv6         install IPv6 blackhole split routes when --tun runs IPv4-only (prevents leaks)
+  --tun-no-route           configure the TUN interface without installing split
+                           default routes or a peer bypass route
+  --tun-bypass-private     drop RFC1918/link-local/multicast/loopback destinations
+                           at the TUN boundary (keeps 198.18.0.0/15 Fake-IP)
+  --wintun-dll <path>      absolute path to wintun.dll on Windows (default: next
+                           to aether.exe)
+  --cleanup                clean stale TUN routes from crash-recovery journal and exit
   --upstream <url>         dial out through a proxy already running here, e.g.
                            socks5://127.0.0.1:1080 or http://user:pass@host:8080;
                            tor and psiphon dial through it as well when no tunnel
@@ -65,6 +95,9 @@ Connection:
                            CAP_NET_ADMIN); a name is looked up outside the mark, so
                            without --upstream the calls to the WARP API take an IP
                            address only, see --api-address
+  --egress-iface <name>    bind every outgoing socket to this OS network interface
+                           (SO_BINDTODEVICE on Linux, IP_BOUND_IF on macOS,
+                           IP_UNICAST_IF on Windows)
   --exit-loc <spec>        refuse a tunnel whose exit country is not wanted, checked
                            through the finished tunnel before socks5 serves and again
                            every minute after: !IR,AZ,RU blocks those, DE,SE allows
@@ -82,6 +115,8 @@ Connection:
   --ip <v4|v6|both>        the same choice written out
   --peer <ip:port>         force a MASQUE/WireGuard peer, skip scanning
   --wg-peer <ip:port>      force a WireGuard peer (warp-in-warp outer), skip scanning
+  --quic-ooo-init          use X25519MLKEM768 key share to split the QUIC Initial
+                           ClientHello across two packets and transmit them out of order
 
 Protocol:
   --masque                 use MASQUE over QUIC/HTTP-3 (default)
@@ -103,6 +138,8 @@ Protocol:
                            of the way gool does, on the same carrier for both
                            hops (HTTP/3 in HTTP/3, or --h2 for HTTP/2 in HTTP/2)
   --protocol <name>        masque | wg | gool | mim
+  --auto                   probe IPv6/IPv4 and MASQUE transport variants automatically,
+                           caching the working selection per identity
 
 Classic gool (WARP-in-WARP) endpoints:
   Naming any of these selects the classic gool. Both hops are found by the
@@ -129,7 +166,7 @@ MASQUE-in-MASQUE endpoints:
                            left in the environment
 
 Scan mode:
-  --scan <mode>            turbo | balanced | thorough | verified | ironclad
+  --scan <mode>            turbo | balanced | thorough | verified | stealth | ironclad
   --turbo                  stop at the first candidate that answers
   --balanced               default: collect a few, keep the fastest
   --thorough               sweep whole ranges, for when everything looks blocked
@@ -137,58 +174,83 @@ Scan mode:
                            never a guessed neighbour. On --gool and --mim it also
                            keeps the two hops in separate ranges, which is what
                            moves the exit address; the plain modes are untouched
+  --stealth                low-concurrency verified-gateway scan prioritizing
+                           non-443 ports (4443, 8095, 8443) with paced probes
+  --masque-ports <list>    comma-separated UDP/TCP ports for MASQUE scanning
+  --scan-max-bytes <size>  hard byte budget for endpoint scans (e.g. 512K, 2M;
+                           protects metered connections)
   --ironclad               open a real tunnel and make a real HTTP request per
                            candidate, so a gateway is only trusted once it has
                            genuinely carried traffic
 
+HTTP/2 connection pool:
+  --h2-pool <n>            flow-sharded parallel MASQUE HTTP/2 tunnels (1..=8,
+                           default 1; scales throughput when UDP is blocked)
+
 Obfuscation:
-  --noize <profile>        off | light | firewall | balanced | gfw | aggressive
-                           firewall is the default for MASQUE, balanced for
-                           WireGuard and gool; reach for gfw when the default
+  --noize <profile>        off | stealth (light) | firewall (default) | dtls (gfw) |
+                           stun | 0rtt | dns | ntp | ikev2 | quic | aggressive
+                           RFC-authentic decoy openers + entropy-safe follow-ups for H3 and WG
+                           MASQUE and WireGuard; try dtls, quic, or stun on ISPs
+                           that filter IKEv2
                            does not get through
+
+Out-of-band QUIC bootstrap:
+  --oob-h2                 bootstrap the QUIC/H3 handshake inside a temporary
+                           HTTP/2 tunnel, then migrate directly to UDP
+  --oob-h2-peer <ip:port>  override the temporary HTTP/2 bootstrap peer
+  --oob-region <auto|CC>   bootstrap QUIC/H3 connect-ip via an ephemeral foreign
+                           region (auto matches your direct Cloudflare PoP, or a
+                           2-letter ISO code like DE), then migrate to direct UDP
+                           and tear down the bootstrap carrier (full direct speed
+                           with foreign WARP IPv4+IPv6 exit)
+  --oob-proxy <url>        use an existing SOCKS5/HTTP proxy for the temporary
+                           OOB QUIC bootstrap instead of spawning Psiphon
 
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
   --h3, --quic             use HTTP/3 (QUIC), without asking
-  --no-quic-v2             do not send the QUIC v2 version-negotiation opener
-                           (it is on by default; it opens a path for HTTP/3 on
-                           networks that block QUIC v1 but let QUIC v2 through)
+  --no-quic-v2             do not send the QUIC pre-handshake primer
+  --quic-primer <mode>     off | stun | 0rtt | v2 | poly (default poly)
+  --quic-cc <algo>         bbr2 | cubic | reno (default bbr2)
+  --masque-mtu <n>         inner tunnel MTU (576..=1400 on HTTP/3, 576..=1500 on HTTP/2)
+  --quic-migrate-secs <n>  periodic passive UDP port hopping interval in seconds (0=off, min 5)
   --h2-peer <ip:port>      override the peer used for the HTTP/2 transport
   --no-data-check          skip the end-to-end data-plane validation
   --validate-secs <n>      seconds to wait for data-plane validation (default 10)
   --startup-secs <n>       total MASQUE startup deadline (default 30)
   --reconnect-secs <n>     delay before reconnecting after a tunnel drop (default 2)
   --dns <list>             resolvers used inside the tunnel (default 1.1.1.1,1.0.0.1)
-  --fragment               fragment the TLS ClientHello on the HTTP/2 transport
-                           and on the calls to the WARP API, whatever the
-                           transport (off by default; it helps where a
-                           firewall resets a whole ClientHello whose SNI ends
-                           in cloudflareclient.com, as Iran's does)
-  --fragment-size <n|a-b>  fragment chunk size in bytes (default 8-16)
+  --fragment               fragment the TLS ClientHello on the HTTP/2 transport,
+                           WARP API calls, and DoH ECH lookups (off by default;
+                           uses single-record TCP byte-1 + SNI split)
+  --fragment-mode <m>      fragmentation mode: tcp (default), tls, or oob
+  --fragment-tcp           alias for --fragment-mode tcp
+  --fragment-sni           split at the SNI midpoint (default on with --fragment)
+  --no-fragment-sni        disable SNI midpoint splitting
+  --fragment-size <n|a-b>  fragment chunk size in bytes (default 8-16 tcp, 64-128 tls)
   --fragment-delay <n|a-b> delay between fragments in ms (default 2-10)
 
 TLS:
   the TLS handshakes of the tunnel and its setup, MASQUE over HTTP/2 and HTTP/3,
   the calls to the WARP API and the DoH lookup of --ech-dns, have Chrome's
-  fingerprint as BoringSSL writes it, with what these change. The Zero Trust
-  sign-in and the bridge fetches check the server's certificate against the
-  system's roots; with --team or --tls-verify, the WARP API calls and the DoH
-  lookup do too, and the MASQUE gateway's is held to aether's pins
-  --masque-sni <name>      the server name the MASQUE handshakes, over HTTP/3 and
+  fingerprint as BoringSSL writes it, with what these change; certificates go
+  unchecked, but for the MASQUE gateway's with --team or --tls-verify
+  --masque-sni <spec>      server name(s) the MASQUE handshakes, over HTTP/3 and
                            HTTP/2, put in their ClientHello (default
                            www.cloudflare.com; the WARP client sends
-                           consumer-masque.cloudflareclient.com); the HTTP host,
-                           the :authority of the CONNECT request, stays
-                           cloudflareaccess.com. With --ech it is the name
-                           inside the encrypted ClientHello
+                           consumer-masque.cloudflareclient.com). Accepts a domain,
+                           none (omit the SNI extension), auto (built-in neutral
+                           rotation pool), *.domain (random subdomain per dial), or
+                           a comma-separated list. The HTTP host, the :authority of
+                           the CONNECT request, stays cloudflareaccess.com. With
+                           --ech it is the name inside the encrypted ClientHello
+  --masque-sni-file <path> load one or more MASQUE SNI entries (domain, none, auto,
+                           or *.domain) from a newline- or comma-separated file;
+                           # starts a comment
   --tls-verify             hold the certificate of the MASQUE gateway to the
-                           pins aether carries, and check the WARP API's and
-                           the DoH lookup's against the system's roots (on by
-                           default with --team; AETHER_TLS_VERIFY=0 turns it
-                           off)
-  --insecure               skip the root checks: of the Zero Trust sign-in, the
-                           bridge fetches, the WARP API calls and the DoH
-                           lookup. The MASQUE gateway stays pinned
+                           pins aether carries (on by default with --team;
+                           AETHER_TLS_VERIFY=0 turns it off)
   --ech <auto|base64>      enable Encrypted Client Hello on the MASQUE handshakes
                            and the calls to the WARP API, with the key looked up
                            (auto) or given in base64; without a key it can
@@ -247,16 +309,31 @@ TLS:
   --enable-ech-grease      send a GREASE ECH extension when no ECH key is
                            offered, as Chrome and Firefox do (off by default)
   --disable-ocsp-stapling  leave out status_request (OCSP), which Chrome sends
+  --insecure               disable TLS certificate checks on Zero Trust sign-in,
+                           bridge fetches, and verified API calls
   --disable-sct            leave out signed_certificate_timestamp, which Chrome
                            sends
   --disable-session-ticket leave out session_ticket, which Chrome sends
   --disable-extension-permutation
                            keep BoringSSL's one order of the extensions, where
                            Chrome's change on each handshake
+  --tls-chrome-pq          enable Chrome 131+ PQ defaults (X25519MLKEM768,
+                           brotli cert compression, ALPS new, ECH GREASE)
+  --tls-profile <name>     TLS fingerprint profile: chrome (default), chrome-chacha20,
+                           chrome-legacy, firefox, safari, semi-go, semi-python, or random
 
 WireGuard:
-  --keepalive <n>          persistent keepalive interval in seconds (default 5)
+  --keepalive <n>          persistent keepalive interval in seconds (default 15)
+  --wg-mtu <n>             WireGuard inner IP MTU (576..=1420, default 1280)
+  --wg-ports <list>        comma-separated WireGuard UDP ports to scan
   --no-profile-retry       don't retry other obfuscation profiles during scan
+
+DNS:
+  --dns accepts udp://ip[:port], tcp://ip[:port], tls://ip[:port][@sni=name] (DoT),
+  or https://host/dns-query[@address=ip][@sni=name] (DoH), in addition to plain IPs
+  --dns-strategy <mode>    prefer-v4 (default) | prefer-v6 | dual | v4-only | v6-only
+  --dns-no-cache           disable the in-memory TTL and negative DNS cache
+  --dns-no-stale           disable RFC 8767 serve-stale background refresh
 
 Tor:
   Three ways to use tor, all needing a build made with the tor feature:
@@ -326,8 +403,6 @@ Tor:
                            <config>-psiphon beside the identity file)
   --psiphon-bin <path>     the psiphon-tunnel-core binary to run, when it is not
                            next to aether, in ./pt, or on PATH
-  --native-lib-dir <dir>   Android nativeLibraryDir searched for libpsiphon.so
-                           and liblyrebird.so before writable paths
   --psiphon-server-entries <path>
                            a file of server entries psiphon starts with, in the
                            form the remote list unpacks to, so that the first
@@ -362,8 +437,10 @@ Zero Trust (WARP for organizations):
 Routing (which traffic goes where):
   --route-block <list>     never let these reach the network at all
   --route-direct <list>    send these straight out, bypassing the tunnel
-  --routes <path>          load both lists from a file with [block] and [direct]
-                           sections
+  --route-proxy <list>     force these through the tunnel, overriding direct/block
+  --route-ruleset <spec>   load external rule file as action:path (block|direct|proxy)
+  --routes <path>          load lists from a file with [block], [direct], [proxy],
+                           and [ruleset] sections
                            list entries are comma or newline separated and may be:
                              example.com          the name and every subdomain
                              full:example.com     that exact name only
@@ -371,9 +448,17 @@ Routing (which traffic goes where):
                              regexp:^ad[0-9]+     a regular expression
                              10.0.0.0/8           a network, or a bare address
                              port:25              a port, or port:3000-3010
+                             proto:udp            transport protocol (tcp or udp)
                              private              lan, loopback and cgnat space
-                           block is checked first, then direct, otherwise the
+                           proxy is checked first, then block, then direct, otherwise the
                            tunnel is used
+
+Local DNS & Fake-IP:
+  --dns-listen <ip:port>   serve local UDP+TCP DNS queries through the tunnel with
+                           routing policy enforcement (off by default)
+  --dns-fakeip             reply to proxied A queries on --dns-listen with synthetic
+                           Fake-IPs (0ms lookup) and reverse-map back to domains
+  --dns-fakeip-cidr <cidr> IPv4 CIDR pool for --dns-fakeip (default 198.18.0.0/15)
 
 Config files:
   --config <path>          base identity config path (default aether.toml)
@@ -420,7 +505,19 @@ Advanced:
                            info: connection stages, validation, reconnects, retries
                            debug: adds per-tunnel internals useful for troubleshooting
                            trace: everything, including per-packet noise
+  --log-format <fmt>       text (default) or json (UTC RFC3339 + structured k=v fields)
+  --log-file <path>        also write logs to a size-rotated file (ignored under --ephemeral)
+  --log-max-mb <1..1024>   rotate --log-file after this many MiB (default 10)
+  --log-max-files <0..50>  number of rotated log files to retain (default 5)
+  --log-redact <mode>      off (secrets only, default) | safe (mask device/IPv6/exit) | strict (+destinations)
   --verbose                shortcut for --log-level debug (RUST_LOG overrides both)
+  --profile-file <path>    load a declarative TOML or JSON settings profile before startup
+  --data-dir <dir>         base directory for identity/state files (anchor for relative paths)
+  --ephemeral              RAM-only zero-disk mode: never read or write state files on disk
+  --api-listen <ip:port>   enable local HTTP control and Prometheus /metrics endpoint
+  --api-token <secret>     require Authorization: Bearer <secret> on control API requests
+  --api-token-file <path>  read --api-token secret from a 0600 file (avoids argv leak)
+  --healthcheck <addr>     probe local control API /healthz (exit 0 on 200 OK; for Docker)
 
   -v, --version            show version and exit
   -h, --help, help         show this help and exit
@@ -431,10 +528,22 @@ Environment variables:
 
   AETHER_SOCKS                     --bind
   AETHER_HTTP_PROXY                --http-proxy
+  AETHER_TUN                       --tun
+  AETHER_TUN_NAME                  --tun-name
+  AETHER_TUN_MTU                   --tun-mtu
+  AETHER_TUN_IPV4                  --tun-ipv4
+  AETHER_TUN_IPV6                  --tun-ipv6
+  AETHER_TUN_BLOCK_IPV6            --tun-block-ipv6
+  AETHER_TUN_NO_ROUTE              --tun-no-route
+  AETHER_TUN_BYPASS_PRIVATE        --tun-bypass-private
+  AETHER_WINTUN_DLL                --wintun-dll
   AETHER_UPSTREAM                  --upstream
   AETHER_MARK                      --mark
   AETHER_STATS                     --stats
   AETHER_STATS_SECS                --stats-secs
+  AETHER_PROFILE_FILE              --profile-file
+  AETHER_API_LISTEN                --api-listen
+  AETHER_API_TOKEN                 --api-token
   AETHER_EXIT_LOC                  --exit-loc
   AETHER_EXIT_LOC_SECS             --exit-loc-secs
   AETHER_TOR                       chain for --tor, reverse, or only
@@ -459,10 +568,10 @@ Environment variables:
   AETHER_PSIPHON_REGION            --psiphon-region
   AETHER_PSIPHON_DIR               --psiphon-dir
   AETHER_PSIPHON_BIN               --psiphon-bin
-  AETHER_NATIVE_LIB_DIR            --native-lib-dir
   AETHER_PSIPHON_SERVER_ENTRIES    --psiphon-server-entries
   AETHER_PSIPHON_READY_SECS        how long to wait for psiphon to tunnel (180)
   AETHER_TOR_DIR                   --tor-dir
+  AETHER_EGRESS_IFACE              --egress-iface
   AETHER_TOR_DIRECT_SECS           how long to try tor plainly before bridges (75)
   AETHER_TOR_STALL_SECS            give up on a bridge after this long with no
                                    headway, however far it got (75)
@@ -475,7 +584,9 @@ Environment variables:
   AETHER_IP                        --ip: v4, v6 or both
   AETHER_PEER                      --peer
   AETHER_WG_PEER                   --wg-peer
+  AETHER_QUIC_OOO_INIT             1 for --quic-ooo-init
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
+  AETHER_AUTO                      1 for --auto (automatic MASQUE transport selection)
   AETHER_GOOL_INNER                --gool-peer
   AETHER_GOOL_MODE                 classic for --gool-classic
   AETHER_WIW_OUTER_PEER            --wiw-outer
@@ -485,9 +596,14 @@ Environment variables:
   AETHER_MIM_INNER_PEER            --mim-inner
   AETHER_MIM_PEERS                 --mim-peers, or auto for --mim-scan
   AETHER_SCAN                      --scan
+  AETHER_MASQUE_PORTS              --masque-ports (comma-separated port list)
   AETHER_NOIZE                     --noize
   AETHER_MASQUE_HTTP2              --h2 (1), or --h3 (0)
   AETHER_QUIC_V2                   0 for --no-quic-v2 (the opener is on by default)
+  AETHER_QUIC_PRIMER               --quic-primer (off, stun, 0rtt, v2 or poly)
+  AETHER_QUIC_CC                   --quic-cc (bbr2, cubic or reno)
+  AETHER_MASQUE_MTU                --masque-mtu (576..=1400 H3, 576..=1500 H2)
+  AETHER_QUIC_MIGRATE_SECS         --quic-migrate-secs (0=off, min 5)
   AETHER_MASQUE_H2_PEER            --h2-peer
   AETHER_MASQUE_NO_DATA_CHECK      --no-data-check, MASQUE side
   AETHER_WG_NO_DATA_CHECK          --no-data-check, WireGuard side
@@ -498,11 +614,14 @@ Environment variables:
   AETHER_WG_RECONNECT_SECS         --reconnect-secs, WireGuard side
   AETHER_DNS                       --dns
   AETHER_MASQUE_H2_FRAGMENT        --fragment (default off)
+  AETHER_MASQUE_H2_FRAGMENT_MODE   --fragment-mode (tcp, tls, or oob; default tcp)
+  AETHER_MASQUE_H2_FRAGMENT_SNI    --fragment-sni / 0 for --no-fragment-sni
+  AETHER_MASQUE_H2_FRAGMENT_HEADER 0 to skip 1-byte TCP header split (split at SNI only)
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
   AETHER_MASQUE_SNI                --masque-sni
+  AETHER_MASQUE_SNI_FILE           --masque-sni-file
   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
-  AETHER_INSECURE                  1 for --insecure
   AETHER_ECH                       --ech
   AETHER_ECH_DNS                   --ech-dns
   AETHER_ECH_DOMAIN                --ech-domain
@@ -518,19 +637,29 @@ Environment variables:
   AETHER_TLS_TRUST_ANCHORS         --tls-trust-anchors
   AETHER_TLS_SERVER_PADDING        --tls-server-padding
   AETHER_ENABLE_ECH_GREASE         --enable-ech-grease
+  AETHER_TLS_CHROME_PQ             1 for --tls-chrome-pq
+  AETHER_TLS_PROFILE               --tls-profile
   AETHER_DISABLE_OCSP_STAPLING     --disable-ocsp-stapling
   AETHER_DISABLE_SCT               --disable-sct
   AETHER_DISABLE_SESSION_TICKET    --disable-session-ticket
+  AETHER_INSECURE                  1 for --insecure
   AETHER_DISABLE_EXTENSION_PERMUTATION
                                    --disable-extension-permutation
   AETHER_WG_KEEPALIVE              --keepalive
+  AETHER_WG_MTU                    --wg-mtu
+  AETHER_WG_PORTS                  --wg-ports
   AETHER_WG_NO_PROFILE_RETRY       --no-profile-retry
+  AETHER_H2_POOL                   --h2-pool (1..=8, default 1)
   AETHER_TEAM                      --team
   AETHER_ACCESS_CLIENT_ID          --access-id
   AETHER_ACCESS_CLIENT_SECRET      --access-secret
   AETHER_ACCESS_TOKEN              --access-token
   AETHER_ACCESS_EMAIL              --access-email
   AETHER_GATEWAY                   --gateway
+  AETHER_QUIC_OOB_H2               1 for --oob-h2 (OOB QUIC bootstrap over H2)
+  AETHER_OOB_H2_PEER               --oob-h2-peer
+  AETHER_OOB_REGION                --oob-region (2-letter region code, e.g. DE)
+  AETHER_OOB_PROXY                 --oob-proxy (temporary bootstrap proxy URL)
   AETHER_ROUTE_BLOCK               --route-block
   AETHER_ROUTE_DIRECT              --route-direct
   AETHER_ROUTES_FILE               --routes
@@ -543,17 +672,35 @@ Environment variables:
   AETHER_API_HOST                  --api-host
   AETHER_PERF_PROFILE              --perf
   AETHER_LOG_LEVEL                 --log-level
+  AETHER_LOG_FORMAT                --log-format (text or json)
+  AETHER_LOG_FILE                  --log-file
+  AETHER_LOG_MAX_MB                --log-max-mb
+  AETHER_LOG_MAX_FILES             --log-max-files
+  AETHER_LOG_REDACT                --log-redact (off | safe | strict)
+  AETHER_EPHEMERAL                 1 for --ephemeral (zero-disk RAM-only mode)
+  AETHER_SCAN_MAX_BYTES            --scan-max-bytes (e.g. 512K, 2M)
+  AETHER_EXTRA_MASQUE_PINS         comma-separated backup SPKI SHA-256 hex pins
+  AETHER_DNS_STRATEGY              --dns-strategy
+  AETHER_DNS_NO_CACHE              1 for --dns-no-cache
+  AETHER_DNS_NO_STALE              1 for --dns-no-stale
 
   AETHER_ROUTE_SNIFF               0 to stop reading the server name from the
                                    first bytes of a connection (on by default,
                                    which is what makes routing rules work behind
                                    a tun front end)
   AETHER_ROUTE_SNIFF_MS            how long to wait for those bytes (default 400)
+  AETHER_ROUTE_PROXY               --route-proxy
+  AETHER_ROUTE_RULESET             --route-ruleset
   AETHER_WG_ENDPOINT_COOLDOWN_SECS how long an endpoint is left out of rescans once
                                    its tunnel ended twice in a row, each time within
                                    five minutes of starting (default 300)
   AETHER_WG_STALE_SECS             silence on a wireguard tunnel before it counts
-                                   as dead (default 10)
+                                   as dead (default 35)
+  AETHER_HEALTH_PROBE_SECS         interval between data-plane blackhole probes;
+                                   0 to disable (default 20)
+  AETHER_HEALTH_PROBE_FAILS        consecutive missed probes before reconnecting
+                                   (default 2)
+  AETHER_HEALTH_PROBE_DNS          DNS server address for data-plane blackhole probes
   AETHER_MASQUE_H2_KEEPALIVE_SECS  HTTP/2 keepalive interval (default 15)
   AETHER_MASQUE_H2_KEEPALIVE_TIMEOUT_SECS
                                    how long a keepalive may go unanswered (default 20)
@@ -562,6 +709,9 @@ Environment variables:
   AETHER_MAX_CLIENTS               proxy clients served at once; past it new ones
                                    wait for a free slot (default by resources,
                                    512 to 8192)
+  AETHER_PROXY_AUTH                --proxy-auth (user:pass)
+  AETHER_ALLOW_FROM                --allow-from (comma-separated IPs/CIDRs)
+  AETHER_UDP_IDLE_SECS             --udp-idle-secs (default 120)
   AETHER_HALF_CLOSE_SECS           how long a connection the client has finished
                                    sending on may sit silent before it is closed
                                    (default 30)
@@ -572,6 +722,9 @@ Environment variables:
                                    take to open (default 30)
   AETHER_REPROVISION               0 to stop replacing an identity Cloudflare has
                                    refused with a freshly registered one
+  AETHER_DNS_LISTEN                --dns-listen
+  AETHER_DNS_FAKEIP                1 for --dns-fakeip
+  AETHER_DNS_FAKEIP_CIDR           --dns-fakeip-cidr
   RUST_LOG                         standard rust log filter; overrides --log-level
 
 After startup the proxy is at the address --bind names, 127.0.0.1:1819 by
@@ -579,15 +732,16 @@ default. Check it with:
 
   curl -x socks5h://127.0.0.1:1819 https://www.cloudflare.com/cdn-cgi/trace
 
-The reply should show a Cloudflare colo and warp=on. The proxy has no
-authentication, so bind it to 0.0.0.0 only when you mean to share the tunnel
-with your network.
+The reply should show a Cloudflare colo and warp=on. By default the proxy binds
+loopback without authentication; pass --proxy-auth <user:pass> and --allow-from
+<cidrs> whenever binding to a non-loopback address.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parsed {
     Run,
     Done,
+    Doctor { json: bool },
 }
 
 pub fn parse_and_apply() -> crate::error::Result<Parsed> {
@@ -596,6 +750,9 @@ pub fn parse_and_apply() -> crate::error::Result<Parsed> {
 
 pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut i = 0;
+    let mut dump_config = false;
+    let mut doctor = false;
+    let mut doctor_json = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -619,8 +776,41 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 return Ok(Parsed::Done);
             }
 
+            "doctor" | "--doctor" => {
+                doctor = true;
+            }
+            "--json" => {
+                doctor_json = true;
+            }
+
             "--bind" => set("AETHER_SOCKS", next_value!()),
             "--http-proxy" => set("AETHER_HTTP_PROXY", next_value!()),
+            "--proxy-auth" => set("AETHER_PROXY_AUTH", next_value!()),
+            "--proxy-auth-file" => {
+                let path = next_value!();
+                let secret = crate::config::read_secret_file(path, "--proxy-auth-file")?;
+                set("AETHER_PROXY_AUTH", &secret);
+            }
+            "--allow-from" => set("AETHER_ALLOW_FROM", next_value!()),
+            "--udp-idle-secs" => set("AETHER_UDP_IDLE_SECS", next_value!()),
+            "--tun" => set("AETHER_TUN", "1"),
+            "--tun-name" => set("AETHER_TUN_NAME", next_value!()),
+            "--tun-mtu" => set("AETHER_TUN_MTU", next_value!()),
+            "--tun-ipv4" => set("AETHER_TUN_IPV4", next_value!()),
+            "--tun-ipv6" => set("AETHER_TUN_IPV6", next_value!()),
+            "--tun-block-ipv6" => set("AETHER_TUN_BLOCK_IPV6", "1"),
+            "--tun-no-route" => set("AETHER_TUN_NO_ROUTE", "1"),
+            "--tun-bypass-private" => set("AETHER_TUN_BYPASS_PRIVATE", "1"),
+            "--wintun-dll" => set("AETHER_WINTUN_DLL", next_value!()),
+            "--cleanup" => {
+                let cleaned = crate::tun::cleanup_stale_journal(true)?;
+                if cleaned {
+                    println!("aether: cleaned stale TUN routes and removed recovery journal");
+                } else {
+                    println!("aether: no stale TUN recovery journal found");
+                }
+                return Ok(Parsed::Done);
+            }
             "--upstream" => set("AETHER_UPSTREAM", next_value!()),
             "--tor" => set("AETHER_TOR", "chain"),
             "--tor-reverse" => set("AETHER_TOR", "reverse"),
@@ -649,9 +839,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--psiphon-cdn-sets" => set("AETHER_PSIPHON_CDN_SETS", next_value!()),
             "--psiphon-dir" => set("AETHER_PSIPHON_DIR", next_value!()),
             "--psiphon-bin" => set("AETHER_PSIPHON_BIN", next_value!()),
-            "--native-lib-dir" => set("AETHER_NATIVE_LIB_DIR", next_value!()),
             "--psiphon-server-entries" => set("AETHER_PSIPHON_SERVER_ENTRIES", next_value!()),
             "--mark" => set("AETHER_MARK", next_value!()),
+            "--egress-iface" => set("AETHER_EGRESS_IFACE", next_value!()),
             "--exit-loc" => set("AETHER_EXIT_LOC", next_value!()),
             "--exit-loc-secs" => set("AETHER_EXIT_LOC_SECS", next_value!()),
             "--stats" => set("AETHER_STATS", "1"),
@@ -666,6 +856,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--peer" => set("AETHER_PEER", next_value!()),
             "--wg-peer" => set("AETHER_WG_PEER", next_value!()),
+            "--quic-ooo-init" => set("AETHER_QUIC_OOO_INIT", "1"),
 
             "--wiw-outer" | "--gool-outer" | "--outer-peer" => {
                 set("AETHER_WIW_OUTER_PEER", next_value!())
@@ -693,21 +884,33 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--mim-peers" => set("AETHER_MIM_PEERS", next_value!()),
             "--mim-scan" => set("AETHER_MIM_PEERS", "auto"),
             "--protocol" => set("AETHER_PROTOCOL", next_value!()),
+            "--auto" => set("AETHER_AUTO", "1"),
 
             "--scan" => set("AETHER_SCAN", next_value!()),
             "--turbo" => set("AETHER_SCAN", "turbo"),
             "--balanced" => set("AETHER_SCAN", "balanced"),
             "--thorough" => set("AETHER_SCAN", "thorough"),
-            "--verified" | "--stealth" => set("AETHER_SCAN", "verified"),
+            "--verified" => set("AETHER_SCAN", "verified"),
+            "--stealth" => set("AETHER_SCAN", "stealth"),
+            "--masque-ports" => set("AETHER_MASQUE_PORTS", next_value!()),
+            "--scan-max-bytes" => set("AETHER_SCAN_MAX_BYTES", next_value!()),
             "--ironclad" => set("AETHER_SCAN", "ironclad"),
 
             "--noize" => set("AETHER_NOIZE", next_value!()),
 
             "--h2" | "--http2" => set("AETHER_MASQUE_HTTP2", "1"),
             "--h3" | "--quic" => set("AETHER_MASQUE_HTTP2", "0"),
-            "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
+            "--no-quic-v2" => {
+                set("AETHER_QUIC_V2", "0");
+                set("AETHER_QUIC_PRIMER", "off");
+            }
+            "--quic-primer" => set("AETHER_QUIC_PRIMER", next_value!()),
+            "--quic-cc" => set("AETHER_QUIC_CC", next_value!()),
+            "--masque-mtu" => set("AETHER_MASQUE_MTU", next_value!()),
+            "--quic-migrate-secs" => set("AETHER_QUIC_MIGRATE_SECS", next_value!()),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),
+            "--masque-sni-file" => set("AETHER_MASQUE_SNI_FILE", next_value!()),
             "--ech" => set("AETHER_ECH", next_value!()),
             "--ech-dns" => set("AETHER_ECH_DNS", next_value!()),
             "--ech-domain" => set("AETHER_ECH_DOMAIN", next_value!()),
@@ -721,6 +924,33 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 set("AETHER_WG_VALIDATE_SECS", &value);
             }
             "--startup-secs" => set("AETHER_MASQUE_STARTUP_SECS", next_value!()),
+            "--oob-h2" => {
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                    && crate::h2_pool::configured_pool_size() <= 1
+                {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
+            "--oob-h2-peer" => set("AETHER_OOB_H2_PEER", next_value!()),
+            "--oob-region" => {
+                set("AETHER_OOB_REGION", next_value!());
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                    && crate::h2_pool::configured_pool_size() <= 1
+                {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
+            "--oob-proxy" => {
+                set("AETHER_OOB_PROXY", next_value!());
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                    && crate::h2_pool::configured_pool_size() <= 1
+                {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
             "--reconnect-secs" => {
                 let value = next_value!().clone();
                 set("AETHER_MASQUE_RECONNECT_SECS", &value);
@@ -728,11 +958,36 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             }
             "--dns" => set("AETHER_DNS", next_value!()),
             "--fragment" => set("AETHER_MASQUE_H2_FRAGMENT", "1"),
+            "--fragment-mode" => {
+                let raw = next_value!();
+                let mode = raw.trim();
+                if !mode.eq_ignore_ascii_case("tls")
+                    && !mode.eq_ignore_ascii_case("tcp")
+                    && !mode.eq_ignore_ascii_case("oob")
+                {
+                    return Err(CliError::UnknownFragmentMode(raw.clone()).into());
+                }
+                set("AETHER_MASQUE_H2_FRAGMENT", "1");
+                set("AETHER_MASQUE_H2_FRAGMENT_MODE", mode);
+            }
+            "--fragment-tcp" => {
+                set("AETHER_MASQUE_H2_FRAGMENT", "1");
+                set("AETHER_MASQUE_H2_FRAGMENT_MODE", "tcp");
+            }
+            "--fragment-sni" => {
+                set("AETHER_MASQUE_H2_FRAGMENT", "1");
+                set("AETHER_MASQUE_H2_FRAGMENT_SNI", "1");
+            }
+            "--no-fragment-sni" => set("AETHER_MASQUE_H2_FRAGMENT_SNI", "0"),
             "--fragment-size" => set("AETHER_MASQUE_H2_FRAGMENT_SIZE", next_value!()),
             "--fragment-delay" => set("AETHER_MASQUE_H2_FRAGMENT_DELAY", next_value!()),
 
             "--keepalive" => set("AETHER_WG_KEEPALIVE", next_value!()),
+            "--wg-mtu" => set("AETHER_WG_MTU", next_value!()),
+            "--wg-ports" => set("AETHER_WG_PORTS", next_value!()),
             "--no-profile-retry" => set("AETHER_WG_NO_PROFILE_RETRY", "1"),
+
+            "--h2-pool" => set("AETHER_H2_POOL", next_value!()),
 
             "--config" => set("AETHER_CONFIG", next_value!()),
             "--wg-config" => set("AETHER_WG_CONFIG", next_value!()),
@@ -741,6 +996,50 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--api-address" => set("AETHER_API_ADDRESS", next_value!()),
             "--api-sni" => set("AETHER_API_SNI", next_value!()),
             "--api-host" => set("AETHER_API_HOST", next_value!()),
+            "--profile-file" => set("AETHER_PROFILE_FILE", next_value!()),
+            "--config-json" => set("AETHER_CONFIG_JSON_FILE", next_value!()),
+            "--data-dir" => set("AETHER_CONFIG_DIR", next_value!()),
+            "--ephemeral" => set("AETHER_EPHEMERAL", "1"),
+            "--native-lib-dir" => set("AETHER_NATIVE_LIB_DIR", next_value!()),
+            "--tun-fd" => {
+                set("AETHER_TUN_FD", next_value!());
+                set("AETHER_TUN", "1");
+            }
+            "--quic-keepalive" => set("AETHER_QUIC_KEEPALIVE_SECS", next_value!()),
+            "--offline-guard" => set("AETHER_OFFLINE_GUARD", next_value!()),
+            "--validate-config" => {
+                let path = next_value!();
+                let parsed = crate::schema::AetherConfig::parse_file(path)?;
+                let issues = parsed.validate();
+                let report = serde_json::json!({
+                    "ok": issues.is_empty(),
+                    "schema_version": crate::schema::SCHEMA_VERSION,
+                    "issues": issues,
+                });
+                println!("{report}");
+                if !issues.is_empty() {
+                    return Err(crate::error::AetherError::Other(format!(
+                        "config validation failed with {} issue(s)",
+                        issues.len()
+                    )));
+                }
+                return Ok(Parsed::Done);
+            }
+            "--dump-config" => {
+                dump_config = true;
+            }
+            "--api-listen" => set("AETHER_API_LISTEN", next_value!()),
+            "--api-token" => set("AETHER_API_TOKEN", next_value!()),
+            "--api-token-file" => {
+                let path = next_value!();
+                let secret = crate::config::read_secret_file(path, "--api-token-file")?;
+                set("AETHER_API_TOKEN", &secret);
+            }
+            "--healthcheck" => {
+                let target = next_value!();
+                run_healthcheck(target)?;
+                return Ok(Parsed::Done);
+            }
 
             "--team" | "--organization" => set("AETHER_TEAM", next_value!()),
             "--access-id" => set("AETHER_ACCESS_CLIENT_ID", next_value!()),
@@ -749,9 +1048,14 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--access-email" => set("AETHER_ACCESS_EMAIL", next_value!()),
             "--gateway" => set("AETHER_GATEWAY", "1"),
 
+            "--route-proxy" => set("AETHER_ROUTE_PROXY", next_value!()),
+            "--route-ruleset" => set("AETHER_ROUTE_RULESET", next_value!()),
             "--route-block" => set("AETHER_ROUTE_BLOCK", next_value!()),
             "--route-direct" => set("AETHER_ROUTE_DIRECT", next_value!()),
             "--routes" => set("AETHER_ROUTES_FILE", next_value!()),
+            "--dns-strategy" => set("AETHER_DNS_STRATEGY", next_value!()),
+            "--dns-no-cache" => set("AETHER_DNS_NO_CACHE", "1"),
+            "--dns-no-stale" => set("AETHER_DNS_NO_STALE", "1"),
 
             "--tls-groups" => set("AETHER_TLS_GROUPS", next_value!()),
             "--tls-key-shares" => set("AETHER_TLS_KEY_SHARES", next_value!()),
@@ -765,15 +1069,52 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--tls-trust-anchors" => set("AETHER_TLS_TRUST_ANCHORS", next_value!()),
             "--tls-server-padding" => set("AETHER_TLS_SERVER_PADDING", next_value!()),
             "--enable-ech-grease" => set("AETHER_ENABLE_ECH_GREASE", "1"),
+            "--tls-chrome-pq" => set("AETHER_TLS_CHROME_PQ", "1"),
+            "--tls-profile" => set("AETHER_TLS_PROFILE", next_value!()),
             "--disable-ocsp-stapling" => set("AETHER_DISABLE_OCSP_STAPLING", "1"),
             "--disable-sct" => set("AETHER_DISABLE_SCT", "1"),
             "--disable-session-ticket" => set("AETHER_DISABLE_SESSION_TICKET", "1"),
+            "--insecure" => set("AETHER_INSECURE", "1"),
             "--disable-extension-permutation" => set("AETHER_DISABLE_EXTENSION_PERMUTATION", "1"),
             "--tls-verify" => set("AETHER_TLS_VERIFY", "1"),
-            "--insecure" => set("AETHER_INSECURE", "1"),
             "--perf" => set("AETHER_PERF_PROFILE", next_value!()),
             "--log-level" => set("AETHER_LOG_LEVEL", next_value!()),
+            "--log-format" => {
+                let raw = next_value!();
+                let fmt = raw.trim();
+                if !fmt.eq_ignore_ascii_case("text") && !fmt.eq_ignore_ascii_case("json") {
+                    return Err(CliError::UnknownLogFormat(raw.clone()).into());
+                }
+                set("AETHER_LOG_FORMAT", fmt);
+            }
+            "--log-file" => set("AETHER_LOG_FILE", next_value!()),
+            "--log-max-mb" => {
+                let raw = next_value!();
+                let parsed = raw.trim().parse::<u64>().ok().filter(|v| (1..=1024).contains(v));
+                if parsed.is_none() {
+                    return Err(CliError::InvalidLogMaxMb(raw.clone()).into());
+                }
+                set("AETHER_LOG_MAX_MB", raw.trim());
+            }
+            "--log-max-files" => {
+                let raw = next_value!();
+                let parsed = raw.trim().parse::<usize>().ok().filter(|v| *v <= 50);
+                if parsed.is_none() {
+                    return Err(CliError::InvalidLogMaxFiles(raw.clone()).into());
+                }
+                set("AETHER_LOG_MAX_FILES", raw.trim());
+            }
+            "--log-redact" => {
+                let raw = next_value!();
+                let Some(mode) = crate::logging::RedactMode::parse(raw) else {
+                    return Err(CliError::UnknownLogRedact(raw.clone()).into());
+                };
+                set("AETHER_LOG_REDACT", mode.as_str());
+            }
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),
+            "--dns-listen" => set("AETHER_DNS_LISTEN", next_value!()),
+            "--dns-fakeip" => set("AETHER_DNS_FAKEIP", "1"),
+            "--dns-fakeip-cidr" => set("AETHER_DNS_FAKEIP_CIDR", next_value!()),
 
             other => {
                 return Err(CliError::UnknownOption(other.to_string()).into());
@@ -783,7 +1124,74 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
         i += 1;
     }
 
+    if doctor {
+        let json = doctor_json
+            || crate::settings::var("AETHER_LOG_FORMAT")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+        return Ok(Parsed::Doctor { json });
+    }
+    if doctor_json {
+        return Err(CliError::UnknownOption("--json".to_string()).into());
+    }
+
+    if dump_config {
+        if let Ok(path) = crate::settings::var("AETHER_CONFIG_JSON_FILE") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let parsed = crate::schema::AetherConfig::parse_file(trimmed)?;
+                let _ = parsed.apply_to_current(false);
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::schema::dump_active_redacted_json())
+                .unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(Parsed::Done);
+    }
+
     Ok(Parsed::Run)
+}
+
+fn run_healthcheck(raw: &str) -> crate::error::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let stripped = raw
+        .trim()
+        .strip_prefix("http://")
+        .unwrap_or(raw.trim());
+    let (host_port, path) = match stripped.split_once('/') {
+        Some((hp, rest)) => (hp, format!("/{rest}")),
+        None => (stripped, "/healthz".to_string()),
+    };
+    let addr: SocketAddr = host_port.parse().map_err(|_| {
+        crate::error::AetherError::Other(format!(
+            "invalid --healthcheck address '{raw}' (expected ip:port or http://ip:port/healthz)"
+        ))
+    })?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf)?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let ok = head
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("HTTP/1.") && l.contains(" 200"));
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::error::AetherError::Other(format!(
+            "healthcheck failed for {raw}: {}",
+            head.lines().next().unwrap_or("empty response")
+        )))
+    }
 }
 
 fn set(key: &str, value: &str) {
@@ -796,5 +1204,56 @@ fn append(key: &str, value: &str) {
             crate::settings::set(key, format!("{existing};{value}"))
         }
         _ => crate::settings::set(key, value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn parse_args_handles_new_frontier_flags_and_rejects_bad_inputs() {
+        let ctx = Arc::new(crate::context::InstanceContext::new());
+        crate::context::scope(Arc::clone(&ctx), async {
+            let res = parse_args(vec![
+                "--ephemeral".into(),
+                "--scan-max-bytes".into(),
+                "2M".into(),
+                "--oob-region".into(),
+                "auto".into(),
+                "--log-format".into(),
+                "json".into(),
+                "--log-file".into(),
+                "aether.log".into(),
+                "--log-max-mb".into(),
+                "16".into(),
+                "--log-max-files".into(),
+                "4".into(),
+                "--log-redact".into(),
+                "safe".into(),
+                "--masque".into(),
+            ])
+            .unwrap();
+            assert_eq!(res, Parsed::Run);
+            assert!(crate::config::ephemeral_enabled());
+            assert_eq!(crate::settings::var("AETHER_SCAN_MAX_BYTES").unwrap(), "2M");
+            assert_eq!(crate::settings::var("AETHER_OOB_REGION").unwrap(), "auto");
+            assert_eq!(crate::settings::var("AETHER_LOG_FORMAT").unwrap(), "json");
+            assert_eq!(crate::settings::var("AETHER_LOG_FILE").unwrap(), "aether.log");
+            assert_eq!(crate::settings::var("AETHER_LOG_MAX_MB").unwrap(), "16");
+            assert_eq!(crate::settings::var("AETHER_LOG_MAX_FILES").unwrap(), "4");
+            assert_eq!(crate::settings::var("AETHER_LOG_REDACT").unwrap(), "safe");
+
+            assert!(parse_args(vec!["--no-such-flag".into()]).is_err());
+            assert!(parse_args(vec!["--bind".into()]).is_err());
+            assert!(parse_args(vec!["--fragment-mode".into(), "bogus".into()]).is_err());
+            assert!(parse_args(vec!["--log-format".into(), "yaml".into()]).is_err());
+            assert!(parse_args(vec!["--log-redact".into(), "bogus".into()]).is_err());
+            assert!(parse_args(vec!["--log-max-mb".into(), "0".into()]).is_err());
+            assert!(parse_args(vec!["--log-max-files".into(), "99".into()]).is_err());
+            assert!(parse_args(vec!["--healthcheck".into(), "not-a-socket".into()]).is_err());
+        })
+        .await;
     }
 }

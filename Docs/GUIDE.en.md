@@ -334,6 +334,7 @@ If you got an answer and saw something like `warp=on` or connection details insi
 
 ## When something does not work
 
+- **Start with `aether doctor`:** runs a fast read-only check of IPv4/IPv6 egress, bind port conflicts, clock skew (>120s breaks TLS/QUIC/WG), captive portals, direct Cloudflare PoP (with `--oob-region` recommendation), and TCP/UDP reachability.
 - **It does not connect at all:** first change the protocol. If MASQUE did not work on h3, turn on h2. If h2's handshake itself gets blocked, try `--fragment`. If nothing on MASQUE works, try WireGuard or the classic gool (gool over MASQUE needs MASQUE to work).
 - **The scan finds a gateway but the tunnel never passes traffic ("connects" but nothing loads):** this is exactly what the data-plane validation now catches — a gateway that answers the handshake but silently drops data. Aether will reject that gateway and keep scanning automatically. If it happens constantly and you'd rather connect anyway, you can disable the check with `--no-data-check`, but expect the same silent-drop behavior you had before.
 - **It connects but keeps dropping:** take the noise profile one step heavier.

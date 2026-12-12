@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Semaphore};
@@ -64,7 +65,7 @@ pub enum SocksError {
     #[error("gateway {0} sent an oversized response head")]
     GatewayOversized(SocketAddr),
 }
-use crate::netstack::{StackHandle, TcpSender, UdpSender};
+use crate::netstack::{StackHandle, TcpConn, TcpSender};
 use crate::routing::{Action, Host, RuleSet};
 
 pub(crate) const VER: u8 = 0x05;
@@ -78,7 +79,7 @@ const REP_GENERAL: u8 = 0x01;
 const REP_NOT_ALLOWED: u8 = 0x02;
 const REP_NOT_SUPPORTED: u8 = 0x07;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     Ip(IpAddr),
     Domain(String),
@@ -93,7 +94,7 @@ impl std::fmt::Display for Target {
     }
 }
 
-static GATEWAY_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static GATEWAY_PROXY: parking_lot::RwLock<Option<SocketAddr>> = parking_lot::RwLock::new(None);
 
 pub fn set_gateway_proxy(address: &str) {
     let trimmed = address.trim();
@@ -102,7 +103,11 @@ pub fn set_gateway_proxy(address: &str) {
     }
     match trimmed.parse::<SocketAddr>() {
         Ok(parsed) => {
-            if GATEWAY_PROXY.set(parsed).is_ok() {
+            let mut slot = GATEWAY_PROXY.write();
+            let changed = *slot != Some(parsed);
+            *slot = Some(parsed);
+            crate::proxy_guard::gateway_mark_healthy();
+            if changed {
                 log::info!(
                     "[+] gateway filtering active: http and https will traverse {parsed} inside the tunnel"
                 );
@@ -112,10 +117,17 @@ pub fn set_gateway_proxy(address: &str) {
     }
 }
 
-static ROUTES: std::sync::OnceLock<RuleSet> = std::sync::OnceLock::new();
+pub fn clear_gateway_proxy() {
+    *GATEWAY_PROXY.write() = None;
+    crate::proxy_guard::gateway_mark_healthy();
+}
 
-fn routes() -> &'static RuleSet {
-    ROUTES.get_or_init(RuleSet::from_env)
+fn routes() -> std::sync::Arc<RuleSet> {
+    crate::routing::global()
+}
+
+pub fn reload_routes() {
+    crate::routing::reload();
 }
 
 fn host_of(target: &Target) -> Host<'_> {
@@ -125,26 +137,39 @@ fn host_of(target: &Target) -> Host<'_> {
     }
 }
 
-static GATEWAY_HEALTHY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
 fn gateway_proxy() -> Option<SocketAddr> {
-    if !GATEWAY_HEALTHY.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::proxy_guard::gateway_available() {
         return None;
     }
-    GATEWAY_PROXY.get().copied()
+    *GATEWAY_PROXY.read()
 }
 
 fn retire_gateway(reason: &str) {
-    if GATEWAY_HEALTHY.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        log::warn!(
-            "[-] the gateway proxy is not reachable ({reason}); sending traffic straight through \
-             the tunnel instead. organization http filtering will not apply"
-        );
-    }
+    crate::proxy_guard::gateway_mark_unhealthy(reason);
 }
 
 pub(crate) fn should_use_gateway(port: u16) -> bool {
     matches!(port, 80 | 443)
+}
+
+pub(crate) fn valid_gateway_authority(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 253
+        && !target
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+}
+
+pub(crate) fn has_bare_cr_or_lf(head: &[u8]) -> bool {
+    for (i, &b) in head.iter().enumerate() {
+        if b == b'\r' && head.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
+        if b == b'\n' && (i == 0 || head[i - 1] != b'\r') {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn build_proxy_connect(target: &str, port: u16) -> Vec<u8> {
@@ -202,7 +227,23 @@ pub fn dialable(bound: SocketAddr) -> SocketAddr {
 /// Binds the `kind` of listener on `listen`, which the option `flag` sets, as the hint of a failed
 /// bind says.
 pub async fn bind_listener(kind: &str, listen: SocketAddr, flag: &str) -> Result<TcpListener> {
-    TcpListener::bind(listen).await.map_err(|error| {
+    let bind_res = (|| -> std::io::Result<TcpListener> {
+        let domain = socket2::Domain::for_address(listen);
+        let sock =
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        #[cfg(unix)]
+        let _ = sock.set_reuse_address(true);
+        if listen.ip().is_ipv6() && listen.ip().is_unspecified() {
+            // Ensure consistent dual-stack binding across Windows, macOS, and Linux.
+            let _ = sock.set_only_v6(false);
+        }
+        sock.set_nonblocking(true)?;
+        sock.bind(&listen.into())?;
+        sock.listen(1024)?;
+        let std_listener: std::net::TcpListener = sock.into();
+        TcpListener::from_std(std_listener)
+    })();
+    bind_res.map_err(|error| {
         AetherError::from(SocksError::Bind {
             kind: kind.to_string(),
             listen,
@@ -237,10 +278,48 @@ pub async fn serve<L: Borrow<TcpListener>>(listener: L, stack: StackHandle) -> R
     log::info!("[+] socks5 server listening on {listen}");
     warn_if_world_reachable("socks5", listen);
     let bind_ip = listen.ip();
+    let dns_mux = crate::resolver::MuxUdp::open(&stack)
+        .await
+        .ok()
+        .map(Arc::new);
 
     accept_clients(listener, "socks5", client_limit(), move |sock, peer| {
         let stack = stack.clone();
+        let dns_mux = dns_mux.clone();
         async move {
+            let fut = Box::pin(async move {
+                if let Err(e) = handle_client(sock, stack, bind_ip).await {
+                    log::debug!("socks client {peer} ended: {e}");
+                }
+            });
+            match dns_mux {
+                Some(mux) => crate::resolver::with_mux(mux, fut).await,
+                None => fut.await,
+            }
+        }
+    })
+    .await
+}
+
+pub(crate) async fn serve_pool<L: Borrow<TcpListener>>(
+    listener: L,
+    pool: crate::h2_pool::StackPool,
+) -> Result<()> {
+    let listen = listener.borrow().local_addr()?;
+    log::info!(
+        "[+] socks5 server listening on {listen} (pool size {})",
+        pool.len()
+    );
+    warn_if_world_reachable("socks5", listen);
+    let bind_ip = listen.ip();
+
+    accept_clients(listener, "socks5", client_limit(), move |sock, peer| {
+        let picked = pool.pick();
+        async move {
+            let Some((stack, _guard)) = picked else {
+                log::debug!("socks client {peer}: no live tunnel in pool");
+                return;
+            };
             if let Err(e) = handle_client(sock, stack, bind_ip).await {
                 log::debug!("socks client {peer} ended: {e}");
             }
@@ -263,6 +342,7 @@ fn client_limit() -> usize {
     }
 
     let by_tier = match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::UltraLow => 128,
         crate::sysprofile::Tier::Low => 512,
         crate::sysprofile::Tier::Medium => 2048,
         crate::sysprofile::Tier::High => 8192,
@@ -271,6 +351,20 @@ fn client_limit() -> usize {
     match crate::sysprofile::open_file_limit() {
         Some(files) => by_tier.min((files.saturating_sub(64) / 2).max(32)),
         None => by_tier,
+    }
+}
+
+async fn accept_reaping(
+    listener: &TcpListener,
+    clients: &mut tokio::task::JoinSet<()>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    while clients.try_join_next().is_some() {}
+    loop {
+        tokio::select! {
+            biased;
+            Some(_) = clients.join_next(), if !clients.is_empty() => {}
+            res = listener.accept() => return res,
+        }
     }
 }
 
@@ -300,10 +394,15 @@ where
         }
 
         tokio::select! {
+            biased;
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
             permit = Arc::clone(&limit).acquire_owned() => {
                 let permit = permit.expect("the client limit is never closed");
-                let (sock, peer) = match listener.accept().await {
+                let (sock, peer) = match accept_reaping(listener, &mut clients).await {
+                    Ok((_, peer)) if !crate::proxy_guard::client_allowed(peer.ip()) => {
+                        log::debug!("{kind}: refused client {peer} (blocked by --allow-from)");
+                        continue;
+                    }
                     Ok(accepted) => accepted,
                     Err(error) => {
                         if let Some(delay) = accept_backoff(&error) {
@@ -319,12 +418,22 @@ where
                         return Err(error.into());
                     }
                 };
+                let _ = sock.set_nodelay(true);
                 enable_keepalive(&sock);
-                let client = serve_one(sock, peer);
-                clients.spawn(async move {
+                struct ConnGuard;
+                impl Drop for ConnGuard {
+                    fn drop(&mut self) {
+                        crate::control::dec_active_conns();
+                    }
+                }
+                crate::control::inc_active_conns();
+                let conn_guard = ConnGuard;
+                let client = Box::pin(serve_one(sock, peer));
+                clients.spawn(crate::context::inherit(async move {
+                    let _conn_guard = conn_guard;
                     client.await;
                     drop(permit);
-                });
+                }));
             }
         }
     }
@@ -372,19 +481,437 @@ pub(crate) async fn until_answered(address: SocketAddr, pause: Duration, waiting
 /// the caller held before that proxy was up. A client `to` does not take is closed. The bytes are
 /// not counted here, as that proxy's own were not before it was reached this way: inside the
 /// tunnel, what it sends on goes through the core's own socks5 server, which counts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardMode {
+    Raw,
+    Socks5,
+    Http,
+}
+
+fn forward_mode(kind: &str) -> ForwardMode {
+    let lower = kind.to_ascii_lowercase();
+    if lower.contains("socks") {
+        ForwardMode::Socks5
+    } else if lower.contains("http") {
+        ForwardMode::Http
+    } else {
+        ForwardMode::Raw
+    }
+}
+
+async fn dial_upstream_socks5(
+    proxy: SocketAddr,
+    target: &Target,
+    port: u16,
+) -> std::result::Result<TcpStream, (Option<u8>, AetherError)> {
+    let mut remote = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(proxy))
+        .await
+        .map_err(|_| (None, AetherError::from(SocksError::HandshakeTimeout)))?
+        .map_err(|e| (None, AetherError::Io(e)))?;
+    let _ = remote.set_nodelay(true);
+
+    let io_err = |e| (Some(REP_GENERAL), AetherError::Io(e));
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        remote.write_all(&[VER, 0x01, 0x00]).await.map_err(io_err)?;
+        let mut method = [0u8; 2];
+        remote.read_exact(&mut method).await.map_err(io_err)?;
+        if method[0] != VER || method[1] != 0x00 {
+            return Err((
+                None,
+                AetherError::Other(format!(
+                    "upstream socks5 {proxy} rejected no-auth greeting ({:?})",
+                    method
+                )),
+            ));
+        }
+
+        let mut req = Vec::with_capacity(22);
+        req.extend_from_slice(&[VER, CMD_CONNECT, 0x00]);
+        match target {
+            Target::Ip(IpAddr::V4(v4)) => {
+                req.push(ATYP_V4);
+                req.extend_from_slice(&v4.octets());
+            }
+            Target::Ip(IpAddr::V6(v6)) => {
+                req.push(ATYP_V6);
+                req.extend_from_slice(&v6.octets());
+            }
+            Target::Domain(name) => {
+                let bytes = name.as_bytes();
+                if bytes.is_empty() || bytes.len() > 255 {
+                    return Err((
+                        Some(REP_GENERAL),
+                        AetherError::Other("invalid domain length for upstream socks5".into()),
+                    ));
+                }
+                req.push(ATYP_DOMAIN);
+                req.push(bytes.len() as u8);
+                req.extend_from_slice(bytes);
+            }
+        }
+        req.extend_from_slice(&port.to_be_bytes());
+        remote.write_all(&req).await.map_err(io_err)?;
+
+        let mut resp = [0u8; 4];
+        remote.read_exact(&mut resp).await.map_err(io_err)?;
+        if resp[0] != VER {
+            return Err((
+                Some(REP_GENERAL),
+                AetherError::Other(format!("upstream socks5 {proxy} returned bad version")),
+            ));
+        }
+        let drain_len = match resp[3] {
+            ATYP_V4 => 4 + 2,
+            ATYP_V6 => 16 + 2,
+            ATYP_DOMAIN => {
+                let mut len = [0u8; 1];
+                remote.read_exact(&mut len).await.map_err(io_err)?;
+                len[0] as usize + 2
+            }
+            atyp => {
+                return Err((
+                    Some(REP_GENERAL),
+                    AetherError::Other(format!(
+                        "upstream socks5 {proxy} returned unknown atyp {atyp}"
+                    )),
+                ));
+            }
+        };
+        let mut sink = vec![0u8; drain_len];
+        remote.read_exact(&mut sink).await.map_err(io_err)?;
+
+        if resp[1] != REP_OK {
+            return Err((
+                Some(resp[1]),
+                AetherError::Other(format!(
+                    "upstream socks5 {proxy} refused connect (rep=0x{:02x})",
+                    resp[1]
+                )),
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| (Some(REP_GENERAL), AetherError::from(SocksError::HandshakeTimeout)))??;
+
+    Ok(remote)
+}
+
+async fn handle_socks_forward(mut sock: TcpStream, to: SocketAddr) -> Result<()> {
+    let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
+        .await
+        .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
+
+    if cmd != CMD_CONNECT {
+        let _ = reply(&mut sock, REP_NOT_SUPPORTED).await;
+        return Err(AetherError::from(SocksError::NotCarried));
+    }
+
+    let mut head: Vec<u8> = Vec::new();
+    let mut replied = false;
+    let mut named: Option<String> = None;
+
+    if matches!(target, Target::Ip(_)) && sniff_enabled() && routes().has_domain_rules() {
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
+        replied = true;
+        if !read_sniff_head(&mut sock, &mut head).await {
+            return Ok(());
+        }
+        if !head.is_empty() {
+            named = crate::sniff::hostname(&head);
+        }
+    }
+
+    match decide_route(routes(), &target, named.as_deref(), port) {
+        Action::Block => {
+            log::debug!("[route] block chained socks5 {target}:{port}");
+            if !replied {
+                let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+            }
+            return Ok(());
+        }
+        Action::Direct => {
+            log::debug!("[route] direct chained socks5 {target}:{port}");
+            return handle_direct(sock, target, port, head, replied).await;
+        }
+        Action::Proxy => {}
+    }
+
+    let mut remote = match dial_upstream_socks5(to, &target, port).await {
+        Ok(remote) => remote,
+        Err((rep, err)) => {
+            if !replied {
+                let _ = reply(&mut sock, rep.unwrap_or(REP_GENERAL)).await;
+            }
+            return Err(err);
+        }
+    };
+
+    if !replied {
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
+    }
+    if !head.is_empty() {
+        remote.write_all(&head).await?;
+    }
+    relay_uncounted(sock, remote, half_close_linger()).await;
+    Ok(())
+}
+
+async fn handle_http_forward(mut sock: TcpStream, to: SocketAddr) -> Result<()> {
+    let (head, early) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_head(&mut sock))
+        .await
+        .map_err(|_| {
+            AetherError::Other("the client did not send a request head in time".into())
+        })??;
+    if crate::proxy_guard::has_bare_cr_or_lf(&head) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head contained bare CR or LF".into(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&head).to_string();
+    if crate::proxy_guard::has_http_smuggling_headers(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head rejected by request smuggling guard".into(),
+        ));
+    }
+    let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
+    if let crate::proxy_guard::AuthPolicy::Required(ref cred) = crate::proxy_guard::auth_policy() {
+        if peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+            let _ = sock
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        if !cred.verify_http_proxy_auth(&text) {
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_failure(ip);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+        if let Some(ip) = peer_ip {
+            crate::proxy_guard::auth_record_success(ip);
+        }
+    } else if matches!(crate::proxy_guard::auth_policy(), crate::proxy_guard::AuthPolicy::Invalid) {
+        let _ = sock
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                  Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    } else if crate::proxy_guard::is_browser_cross_origin_http_proxy_request(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http proxy rejected browser cross-origin request (set --proxy-auth if intended)".into(),
+        ));
+    }
+    let first_line = text.split("\r\n").next().unwrap_or_default();
+    let request = match parse_request_line(first_line) {
+        Some(value) => value,
+        None => {
+            let _ = sock
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            return Err(AetherError::Other(format!(
+                "unsupported http proxy request: {first_line}"
+            )));
+        }
+    };
+
+    let target = match request.authority.parse::<IpAddr>() {
+        Ok(ip) => Target::Ip(ip),
+        Err(_) => Target::Domain(request.authority.clone()),
+    };
+
+    let mut connect_replied = false;
+    let mut sniffed_head = Vec::new();
+    let mut http_sniff_host: Option<String> = None;
+
+    if request.rewritten.is_none()
+        && matches!(target, Target::Ip(_))
+        && sniff_enabled()
+        && routes().has_domain_rules()
+    {
+        sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await?;
+        connect_replied = true;
+        sniffed_head.extend_from_slice(&early);
+        if !read_sniff_head(&mut sock, &mut sniffed_head).await {
+            return Ok(());
+        }
+        if !sniffed_head.is_empty() {
+            http_sniff_host = crate::sniff::hostname(&sniffed_head);
+        }
+    } else if request.rewritten.is_some()
+        && matches!(target, Target::Ip(_))
+        && routes().has_domain_rules()
+    {
+        http_sniff_host = crate::sniff::hostname(&head);
+    }
+
+    match decide_route(routes(), &target, http_sniff_host.as_deref(), request.port) {
+        Action::Block => {
+            log::debug!(
+                "[route] block chained http {}:{}",
+                request.authority,
+                request.port
+            );
+            if !connect_replied {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+            return Ok(());
+        }
+        Action::Direct => {
+            let direct_host = match &target {
+                Target::Domain(domain) => domain.as_str(),
+                Target::Ip(_) => request.authority.as_str(),
+            };
+            log::debug!("[route] direct chained http {direct_host}:{}", request.port);
+            if connect_replied {
+                return handle_direct(sock, target, request.port, sniffed_head, true).await;
+            }
+            return relay_http_direct(sock, direct_host, &request, &head, &early).await;
+        }
+        Action::Proxy => {}
+    }
+
+    let mut remote = match tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(to)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            if !connect_replied {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+            return Err(AetherError::Io(err));
+        }
+        Err(_) => {
+            if !connect_replied {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+            return Err(AetherError::from(SocksError::HandshakeTimeout));
+        }
+    };
+    let _ = remote.set_nodelay(true);
+
+    if connect_replied {
+        let connect_req = build_proxy_connect(&request.authority, request.port);
+        remote.write_all(&connect_req).await?;
+        let (up_head, up_early) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_head(&mut remote))
+            .await
+            .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
+        if proxy_connect_succeeded(&up_head) != Some(true) {
+            return Err(AetherError::Other(format!(
+                "upstream http proxy {to} refused CONNECT {}:{}",
+                request.authority, request.port
+            )));
+        }
+        if !sniffed_head.is_empty() {
+            remote.write_all(&sniffed_head).await?;
+        }
+        if !up_early.is_empty() {
+            sock.write_all(&up_early).await?;
+        }
+    } else if request.rewritten.is_none() {
+        let connect_req = build_proxy_connect(&request.authority, request.port);
+        remote.write_all(&connect_req).await?;
+        if !early.is_empty() {
+            remote.write_all(&early).await?;
+        }
+    } else {
+        // Strip Proxy-Authorization and force Connection: close so a keep-alive client cannot
+        // smuggle a subsequent request for a different host past routing rules.
+        let clean = forwarded_head(&format!("{first_line}\r\n"), &text);
+        remote.write_all(clean.as_bytes()).await?;
+        if !early.is_empty() {
+            remote.write_all(&early).await?;
+        }
+    }
+
+    relay_uncounted(sock, remote, half_close_linger()).await;
+    Ok(())
+}
+
 pub(crate) async fn forward<L: Borrow<TcpListener>>(
     listener: L,
     kind: &'static str,
     to: SocketAddr,
 ) -> Result<()> {
+    let mode = forward_mode(kind);
+    match crate::proxy_guard::auth_policy() {
+        crate::proxy_guard::AuthPolicy::Invalid => {
+            return Err(AetherError::Other(format!(
+                "refusing {kind} forward with invalid --proxy-auth configuration"
+            )));
+        }
+        crate::proxy_guard::AuthPolicy::Required(_) if mode == ForwardMode::Raw => {
+            return Err(AetherError::Other(format!(
+                "refusing raw {kind} forward while --proxy-auth is enabled"
+            )));
+        }
+        _ => {}
+    }
     warn_if_world_reachable(kind, listener.borrow().local_addr()?);
     accept_clients(
         listener,
         kind,
         client_limit(),
         move |sock, peer| async move {
+            let needs_inspect = !routes().is_empty()
+                || !matches!(
+                    crate::proxy_guard::auth_policy(),
+                    crate::proxy_guard::AuthPolicy::Disabled
+                );
+            if needs_inspect {
+                match mode {
+                    ForwardMode::Socks5 => {
+                        if let Err(e) = handle_socks_forward(sock, to).await {
+                            log::debug!("{kind} client {peer} ended: {e}");
+                        }
+                        return;
+                    }
+                    ForwardMode::Http => {
+                        if let Err(e) = handle_http_forward(sock, to).await {
+                            log::debug!("{kind} client {peer} ended: {e}");
+                        }
+                        return;
+                    }
+                    ForwardMode::Raw => {}
+                }
+            }
             match TcpStream::connect(to).await {
-                Ok(remote) => relay_uncounted(sock, remote, half_close_linger()).await,
+                Ok(remote) => {
+                    let _ = remote.set_nodelay(true);
+                    relay_uncounted(sock, remote, half_close_linger()).await;
+                }
                 Err(e) => log::debug!("{kind} client {peer}: {to} did not take it: {e}"),
             }
         },
@@ -402,28 +929,7 @@ fn due(last: &mut Option<std::time::Instant>, every: Duration) -> bool {
 }
 
 fn enable_keepalive(sock: &TcpStream) {
-    let idle = crate::netstack::tcp_keepalive();
-    let probes = socket2::TcpKeepalive::new().with_time(idle);
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "windows"
-    ))]
-    let probes =
-        probes.with_interval((idle / 4).clamp(Duration::from_secs(5), Duration::from_secs(30)));
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd"
-    ))]
-    let probes = probes.with_retries(4);
-
-    if let Err(error) = socket2::SockRef::from(sock).set_tcp_keepalive(&probes) {
+    if let Err(error) = crate::egress::enable_tcp_keepalive(socket2::SockRef::from(sock)) {
         log::debug!("could not enable keep-alive on a connection: {error}");
     }
 }
@@ -517,7 +1023,7 @@ async fn read_request(sock: &mut TcpStream) -> Result<(u8, Target, u16)> {
 
     let mut head = [0u8; 4];
     sock.read_exact(&mut head).await?;
-    if head[0] != VER {
+    if head[0] != VER || head[2] != 0x00 {
         return Err(AetherError::from(SocksError::BadVersion));
     }
 
@@ -532,8 +1038,59 @@ async fn handshake(sock: &mut TcpStream) -> Result<()> {
         return Err(AetherError::from(SocksError::BadGreeting));
     }
     let nmethods = prefix[1] as usize;
+    if nmethods == 0 {
+        let _ = sock.write_all(&[VER, 0xff]).await;
+        return Err(AetherError::from(SocksError::BadGreeting));
+    }
     let mut methods = vec![0u8; nmethods];
     sock.read_exact(&mut methods).await?;
+    match crate::proxy_guard::auth_policy() {
+        crate::proxy_guard::AuthPolicy::Invalid => {
+            let _ = sock.write_all(&[VER, 0xff]).await;
+            return Err(AetherError::from(SocksError::BadGreeting));
+        }
+        crate::proxy_guard::AuthPolicy::Required(cred) => {
+            let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
+            if peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+                let _ = sock.write_all(&[VER, 0xff]).await;
+                return Err(AetherError::from(SocksError::BadGreeting));
+            }
+            if !methods.contains(&0x02) {
+                let _ = sock.write_all(&[VER, 0xff]).await;
+                return Err(AetherError::from(SocksError::BadGreeting));
+            }
+            sock.write_all(&[VER, 0x02]).await?;
+            let mut auth_head = [0u8; 2];
+            sock.read_exact(&mut auth_head).await?;
+            if auth_head[0] != 0x01 {
+                let _ = sock.write_all(&[0x01, 0x01]).await;
+                return Err(AetherError::from(SocksError::BadGreeting));
+            }
+            let mut user = vec![0u8; auth_head[1] as usize];
+            sock.read_exact(&mut user).await?;
+            let mut plen = [0u8; 1];
+            sock.read_exact(&mut plen).await?;
+            let mut pass = vec![0u8; plen[0] as usize];
+            sock.read_exact(&mut pass).await?;
+            if !cred.verify(&user, &pass) {
+                if let Some(ip) = peer_ip {
+                    crate::proxy_guard::auth_record_failure(ip);
+                }
+                let _ = sock.write_all(&[0x01, 0x01]).await;
+                return Err(AetherError::from(SocksError::BadGreeting));
+            }
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_success(ip);
+            }
+            sock.write_all(&[0x01, 0x00]).await?;
+            return Ok(());
+        }
+        crate::proxy_guard::AuthPolicy::Disabled => {}
+    }
+    if !methods.contains(&0x00) {
+        let _ = sock.write_all(&[VER, 0xff]).await;
+        return Err(AetherError::from(SocksError::BadGreeting));
+    }
     sock.write_all(&[VER, 0x00]).await?;
     Ok(())
 }
@@ -555,7 +1112,9 @@ async fn read_target(sock: &mut TcpStream, atyp: u8) -> Result<(Target, u16)> {
             sock.read_exact(&mut len).await?;
             let mut name = vec![0u8; len[0] as usize];
             sock.read_exact(&mut name).await?;
-            Target::Domain(String::from_utf8_lossy(&name).to_string())
+            let valid = crate::proxy_guard::validate_target_domain(&name)
+                .ok_or_else(|| AetherError::from(SocksError::BadAddressType))?;
+            Target::Domain(valid)
         }
         _ => return Err(AetherError::from(SocksError::BadAddressType)),
     };
@@ -588,243 +1147,195 @@ async fn reply_bound(sock: &mut TcpStream, bound: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-async fn resolve(stack: &StackHandle, target: Target) -> Result<IpAddr> {
+async fn resolve_all(stack: &StackHandle, target: Target) -> Result<Vec<IpAddr>> {
     match target {
-        Target::Ip(ip) => Ok(ip),
+        Target::Ip(ip) => Ok(vec![ip]),
         Target::Domain(name) => {
             if let Ok(ip) = name.parse::<IpAddr>() {
-                return Ok(ip);
+                return Ok(vec![ip]);
             }
-            dns_resolve(stack, &name).await
+            crate::resolver::resolve_all_global(stack, &name).await
         }
     }
+}
+
+#[cfg(test)]
+async fn resolve(stack: &StackHandle, target: Target) -> Result<IpAddr> {
+    let ips = resolve_all(stack, target).await?;
+    ips.into_iter()
+        .next()
+        .ok_or_else(|| AetherError::from(SocksError::DnsTimeout))
+}
+
+// RFC 8305 §5: 250ms Connection Attempt Delay, up to 4 staggered concurrent attempts.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const HAPPY_EYEBALLS_MAX_ATTEMPTS: usize = 4;
+const HAPPY_EYEBALLS_BUDGET: Duration = Duration::from_secs(15);
+
+async fn race_happy_eyeballs<T, F, Fut>(
+    ips: &[IpAddr],
+    delay: Duration,
+    budget: Duration,
+    mut dial: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnMut(IpAddr) -> Fut,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    let candidates = &ips[..ips.len().min(HAPPY_EYEBALLS_MAX_ATTEMPTS)];
+    if candidates.is_empty() {
+        return Err(AetherError::from(SocksError::DnsTimeout));
+    }
+    if candidates.len() == 1 {
+        return dial(candidates[0]).await;
+    }
+
+    tokio::time::timeout(budget, async {
+        let mut in_flight: tokio::task::JoinSet<Result<T>> = tokio::task::JoinSet::new();
+        in_flight.spawn(crate::context::inherit(dial(candidates[0])));
+        let mut next = 1usize;
+        let mut last_err: Option<AetherError> = None;
+
+        while !in_flight.is_empty() || next < candidates.len() {
+            if next < candidates.len() {
+                let timer = tokio::time::sleep(delay);
+                tokio::pin!(timer);
+                tokio::select! {
+                    biased;
+                    joined = in_flight.join_next(), if !in_flight.is_empty() => {
+                        match joined {
+                            Some(Ok(Ok(conn))) => {
+                                in_flight.abort_all();
+                                return Ok(conn);
+                            }
+                            Some(Ok(Err(e))) => {
+                                last_err = Some(e);
+                                // Fast failure triggers next candidate immediately (RFC 8305 §5).
+                                in_flight.spawn(crate::context::inherit(dial(candidates[next])));
+                                next += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = &mut timer => {
+                        in_flight.spawn(crate::context::inherit(dial(candidates[next])));
+                        next += 1;
+                    }
+                }
+            } else if let Some(joined) = in_flight.join_next().await {
+                match joined {
+                    Ok(Ok(conn)) => {
+                        in_flight.abort_all();
+                        return Ok(conn);
+                    }
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| AetherError::from(SocksError::DnsTimeout)))
+    })
+    .await
+    .map_err(|_| AetherError::from(SocksError::DnsTimeout))?
+}
+
+/// Resolves when the local client closes or resets its TCP socket before the upstream
+/// tunnel connect finishes. If unread pipelined bytes are present, stays pending so
+/// normal connection setup completes without consuming those bytes.
+async fn await_client_eof(sock: &TcpStream) {
+    let mut byte = [0u8; 1];
+    match sock.peek(&mut byte).await {
+        Ok(0) | Err(_) => {}
+        Ok(_) => std::future::pending::<()>().await,
+    }
+}
+
+async fn open_tcp_happy_eyeballs(
+    stack: &StackHandle,
+    ips: &[IpAddr],
+    port: u16,
+) -> Result<TcpConn> {
+    race_happy_eyeballs(ips, HAPPY_EYEBALLS_DELAY, HAPPY_EYEBALLS_BUDGET, |ip| {
+        let stack = stack.clone();
+        async move { stack.open_tcp(SocketAddr::new(ip, port)).await }
+    })
+    .await
 }
 
 pub(crate) async fn dns_resolve(stack: &StackHandle, name: &str) -> Result<IpAddr> {
-    let udp = stack.open_udp().await?;
-    let (sender, mut from_stack) = udp.into_split();
-    let outcome = resolve_preferring_v4(&sender, &mut from_stack, name).await;
-    sender.close().await;
-    outcome
+    let ips = crate::resolver::resolve_all_global(stack, name).await?;
+    pick_udp_ip(stack, &ips)
+        .ok_or_else(|| AetherError::from(SocksError::NoRecord(name.to_string())))
 }
 
-async fn resolve_preferring_v4(
-    sender: &UdpSender,
-    from_stack: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-    name: &str,
-) -> Result<IpAddr> {
-    match dns_exchange(sender, from_stack, name, QTYPE_A).await? {
-        DnsAnswer::Found(ip) => Ok(ip),
-        DnsAnswer::NoSuchName => Err(AetherError::from(SocksError::NoSuchName(name.to_string()))),
-        DnsAnswer::NoRecord => match dns_exchange(sender, from_stack, name, QTYPE_AAAA).await? {
-            DnsAnswer::Found(ip) => Ok(ip),
-            _ => Err(AetherError::from(SocksError::NoRecord(name.to_string()))),
-        },
+/// Picks the first resolved address compatible with the tunnel's active IP families so a
+/// v4-only tunnel does not pick an unroutable AAAA record (or vice versa) for UDP/QUIC.
+fn pick_udp_ip(stack: &StackHandle, ips: &[IpAddr]) -> Option<IpAddr> {
+    pick_ip_for_families(stack.has_v4(), stack.has_v6(), ips)
+}
+
+fn pick_ip_for_families(has_v4: bool, has_v6: bool, ips: &[IpAddr]) -> Option<IpAddr> {
+    if has_v4 && !has_v6 {
+        if let Some(ip) = ips.iter().copied().find(IpAddr::is_ipv4) {
+            return Some(ip);
+        }
+    } else if !has_v4 && has_v6 {
+        if let Some(ip) = ips.iter().copied().find(IpAddr::is_ipv6) {
+            return Some(ip);
+        }
     }
+    ips.first().copied()
 }
 
-enum DnsAnswer {
-    Found(IpAddr),
-    NoRecord,
-    NoSuchName,
-}
-
+#[cfg(test)]
 pub(crate) fn resolver_addresses() -> Vec<SocketAddr> {
-    let configured = crate::settings::var("AETHER_DNS").unwrap_or_default();
-    let mut servers: Vec<SocketAddr> = Vec::new();
-
-    for token in configured.split([',', ' ', ';']) {
-        let entry = token.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let parsed = entry.parse::<SocketAddr>().ok().or_else(|| {
-            entry
-                .parse::<IpAddr>()
-                .ok()
-                .map(|ip| SocketAddr::new(ip, 53))
-        });
-        if let Some(server) = parsed {
-            if !servers.contains(&server) {
-                servers.push(server);
-            }
-        }
-    }
-
-    if servers.is_empty() {
-        servers.push("1.1.1.1:53".parse().unwrap());
-        servers.push("1.0.0.1:53".parse().unwrap());
-    }
-    servers
+    crate::resolver::ResolverSpec::configured_list()
+        .into_iter()
+        .filter_map(|spec| spec.udp_addr())
+        .collect()
 }
 
-async fn dns_exchange(
-    sender: &UdpSender,
-    from_stack: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-    name: &str,
-    qtype: u16,
-) -> Result<DnsAnswer> {
-    let mut last = AetherError::from(SocksError::DnsTimeout);
-
-    for server in resolver_addresses() {
-        let (query, id) = crate::dns::build_query(name, qtype);
-        if let Err(error) = sender.send_to(server, query).await {
-            last = error;
-            continue;
-        }
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-
-        loop {
-            let resp = match tokio::time::timeout_at(deadline, from_stack.recv()).await {
-                Ok(Some(resp)) => resp,
-                Ok(None) => return Err(AetherError::from(SocksError::DnsClosed)),
-                Err(_) => {
-                    last = AetherError::from(SocksError::DnsTimeoutFrom(server));
-                    break;
-                }
-            };
-
-            if !dns_response_matches(&resp.1, id, name, qtype) {
-                continue;
-            }
-            if let Some(ip) = parse_dns_answer(&resp.1, qtype) {
-                return Ok(DnsAnswer::Found(ip));
-            }
-            if dns_rcode(&resp.1) == Some(RCODE_NXDOMAIN) {
-                return Ok(DnsAnswer::NoSuchName);
-            }
-            return Ok(DnsAnswer::NoRecord);
-        }
-    }
-
-    Err(last)
-}
-
+#[cfg(test)]
 const QTYPE_A: u16 = 1;
+#[cfg(test)]
 const QTYPE_AAAA: u16 = 28;
+#[cfg(test)]
 const RCODE_NXDOMAIN: u8 = 3;
 
+#[cfg(test)]
 fn dns_rcode(resp: &[u8]) -> Option<u8> {
-    resp.get(3).map(|flags| flags & 0x0f)
+    crate::resolver::wire_rcode(resp)
 }
 
+#[cfg(test)]
+fn parse_dns_answer(resp: &[u8], qtype: u16) -> Option<IpAddr> {
+    crate::resolver::parse_first_ip(resp, qtype)
+}
+
+#[cfg(test)]
 pub(crate) fn dns_response_matches(
     resp: &[u8],
     expected_id: u16,
     expected_name: &str,
     expected_qtype: u16,
 ) -> bool {
-    if resp.len() < 12 {
-        return false;
-    }
-    if u16::from_be_bytes([resp[0], resp[1]]) != expected_id {
-        return false;
-    }
-    if resp[2] & 0x80 == 0 {
-        return false;
-    }
-    if u16::from_be_bytes([resp[4], resp[5]]) != 1 {
-        return false;
-    }
-
-    let mut pos = 12;
-    for label in expected_name.split('.') {
-        if label.is_empty() {
-            continue;
-        }
-        let len = match resp.get(pos) {
-            Some(value) => *value as usize,
-            None => return false,
-        };
-        if len != label.len() {
-            return false;
-        }
-        pos += 1;
-        let end = match pos.checked_add(len) {
-            Some(value) if value <= resp.len() => value,
-            _ => return false,
-        };
-        if !resp[pos..end].eq_ignore_ascii_case(label.as_bytes()) {
-            return false;
-        }
-        pos = end;
-    }
-
-    if resp.get(pos) != Some(&0) {
-        return false;
-    }
-    pos += 1;
-
-    if pos + 4 > resp.len() {
-        return false;
-    }
-    u16::from_be_bytes([resp[pos], resp[pos + 1]]) == expected_qtype
+    crate::dns::response_matches(resp, expected_id, expected_name, expected_qtype)
 }
 
-fn parse_dns_answer(resp: &[u8], qtype: u16) -> Option<IpAddr> {
-    if resp.len() < 12 {
-        return None;
-    }
-    let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
-    let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
-    let mut pos = 12;
-
-    for _ in 0..qd {
-        pos = skip_name(resp, pos)?;
-        pos = pos.checked_add(4)?;
-    }
-
-    for _ in 0..an {
-        pos = skip_name(resp, pos)?;
-        if pos + 10 > resp.len() {
-            return None;
-        }
-        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
-        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
-        pos += 10;
-        if pos + rdlen > resp.len() {
-            return None;
-        }
-        if rtype == qtype && qtype == QTYPE_A && rdlen == 4 {
-            return Some(IpAddr::V4(Ipv4Addr::new(
-                resp[pos],
-                resp[pos + 1],
-                resp[pos + 2],
-                resp[pos + 3],
-            )));
-        }
-        if rtype == qtype && qtype == QTYPE_AAAA && rdlen == 16 {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&resp[pos..pos + 16]);
-            return Some(IpAddr::V6(Ipv6Addr::from(octets)));
-        }
-        pos += rdlen;
-    }
-    None
-}
-
-fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
-    loop {
-        let len = *buf.get(pos)?;
-        if len & 0xc0 == 0xc0 {
-            return Some(pos + 2);
-        }
-        if len == 0 {
-            return Some(pos + 1);
-        }
-        pos += 1 + len as usize;
-    }
-}
-
-fn decide_route(set: &RuleSet, target: &Target, sniffed: Option<&str>, port: u16) -> Action {
-    match sniffed {
-        Some(name) => match set.decide(Host::Domain(name), port) {
-            Action::Proxy => set.decide(host_of(target), port),
-            decided => decided,
-        },
-        None => set.decide(host_of(target), port),
-    }
+fn decide_route(
+    set: impl std::ops::Deref<Target = RuleSet>,
+    target: &Target,
+    sniffed: Option<&str>,
+    port: u16,
+) -> Action {
+    set.decide_with_sniff(
+        host_of(target),
+        sniffed,
+        port,
+        Some(crate::routing::TransportProto::Tcp),
+    )
 }
 
 fn sniff_enabled() -> bool {
@@ -843,18 +1354,42 @@ fn sniff_window() -> Duration {
     Duration::from_millis(ms)
 }
 
-async fn read_sniff_head(sock: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut head = vec![0u8; crate::sniff::PEEK_BUDGET];
-    match tokio::time::timeout(sniff_window(), sock.read(&mut head)).await {
-        Ok(Ok(0)) => None,
-        Ok(Ok(read)) => {
-            head.truncate(read);
-            Some(head)
+async fn read_sniff_head(sock: &mut TcpStream, head: &mut Vec<u8>) -> bool {
+    let deadline = tokio::time::Instant::now() + sniff_window();
+    let mut scratch = [0u8; 2048];
+    loop {
+        if !head.is_empty()
+            && crate::sniff::stream_read_state(head) == crate::sniff::StreamReadState::Ready
+        {
+            return true;
         }
-        Ok(Err(_)) => None,
-        Err(_) => Some(Vec::new()),
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return true;
+        }
+        let max_read = (crate::sniff::PEEK_BUDGET.saturating_sub(head.len())).min(scratch.len());
+        if max_read == 0 {
+            return true;
+        }
+        match tokio::time::timeout(remain, sock.read(&mut scratch[..max_read])).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return !head.is_empty(),
+            Ok(Ok(read)) => {
+                head.extend_from_slice(&scratch[..read]);
+                if crate::sniff::stream_read_state(head) == crate::sniff::StreamReadState::Ready {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
     }
 }
+
+const UOT_V2_MAGIC: &str = "sp.v2.udp-over-tcp.arpa";
+const UOT_V1_MAGIC: &str = "sp.udp-over-tcp.arpa";
+const UOT_ATYP_V4: u8 = 0x00;
+const UOT_ATYP_V6: u8 = 0x01;
+const UOT_ATYP_DOMAIN: u8 = 0x02;
+const MAX_UOT_RX_BUF: usize = 131_072;
 
 async fn handle_connect(
     mut sock: TcpStream,
@@ -862,18 +1397,37 @@ async fn handle_connect(
     target: Target,
     port: u16,
 ) -> Result<()> {
+    if let Target::Domain(ref name) = target {
+        if name.eq_ignore_ascii_case(UOT_V2_MAGIC) {
+            return handle_uot(sock, stack, true).await;
+        }
+        if name.eq_ignore_ascii_case(UOT_V1_MAGIC) {
+            return handle_uot(sock, stack, false).await;
+        }
+    }
+
+    let target = match target {
+        Target::Ip(ip) => match crate::local_dns::fakeip_lookup(ip) {
+            Some(domain) => Target::Domain(domain),
+            None => Target::Ip(ip),
+        },
+        other => other,
+    };
     let mut head = Vec::new();
     let mut replied = false;
     let mut named: Option<String> = None;
 
     if matches!(target, Target::Ip(_)) && sniff_enabled() && routes().has_domain_rules() {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
         replied = true;
 
-        head = match read_sniff_head(&mut sock).await {
-            Some(bytes) => bytes,
-            None => return Ok(()),
-        };
+        if !read_sniff_head(&mut sock, &mut head).await {
+            return Ok(());
+        }
 
         if head.is_empty() {
             log::trace!("[route] {target}:{port} sent nothing to read a name from");
@@ -909,59 +1463,171 @@ async fn handle_connect(
                 Target::Ip(ip) => ip.to_string(),
             };
             match open_through_gateway(&stack, proxy, &authority, port).await {
-                Ok(conn) => conn,
+                Ok(conn) => {
+                    crate::proxy_guard::gateway_mark_healthy();
+                    conn
+                }
                 Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
-                    let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    }
                     return Err(refused);
                 }
-                Err(e) => {
-                    retire_gateway(&e.to_string());
-                    let ip = match resolve(&stack, target).await {
-                        Ok(ip) => ip,
+                Err(AetherError::Socks(SocksError::GatewayNotAccepting(addr))) => {
+                    retire_gateway(&SocksError::GatewayNotAccepting(addr).to_string());
+                    let ips = match resolve_all(&stack, target).await {
+                        Ok(ips) => ips,
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            if !replied {
+                                let _ = reply(&mut sock, REP_GENERAL).await;
+                            }
                             return Err(e);
                         }
                     };
-                    let dst = SocketAddr::new(ip, port);
-                    match stack.open_tcp(dst).await {
+                    let route_set = routes();
+                    let allowed_ips: Vec<IpAddr> = ips
+                        .into_iter()
+                        .filter(|&ip| {
+                            route_set.decide_resolved_ip(
+                                ip,
+                                port,
+                                Some(crate::routing::TransportProto::Tcp),
+                            ) != Action::Block
+                        })
+                        .collect();
+                    if allowed_ips.is_empty() {
+                        log::debug!("[route] block resolved tcp :{port}");
+                        if !replied {
+                            let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                        }
+                        return Ok(());
+                    }
+                    match open_tcp_happy_eyeballs(&stack, &allowed_ips, port).await {
                         Ok(c) => {
                             let (sender, from_stack) = c.into_split();
                             (sender, from_stack, Vec::new())
                         }
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            if !replied {
+                                let _ = reply(&mut sock, REP_GENERAL).await;
+                            }
                             return Err(e);
                         }
                     }
                 }
+                // Per-target timeout/close must not disable --gateway globally or fail open.
+                Err(e) => {
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
+                    return Err(e);
+                }
             }
         }
         None => {
-            let ip = match resolve(&stack, target).await {
-                Ok(ip) => ip,
+            let trace_debug = log::log_enabled!(log::Level::Debug);
+            let target_label = if trace_debug {
+                Some(target.to_string())
+            } else {
+                None
+            };
+            let t_start = std::time::Instant::now();
+            let ips = match resolve_all(&stack, target).await {
+                Ok(ips) => ips,
                 Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                    let elapsed = t_start.elapsed();
+                    if elapsed >= Duration::from_millis(800) {
+                        stack.report_connect_stall();
+                    }
+                    if let Some(ref label) = target_label {
+                        log::debug!(
+                            "[socks] fail {label}:{port} stage=dns elapsed_ms={} err={e}",
+                            elapsed.as_millis()
+                        );
+                    }
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
                     return Err(e);
                 }
             };
+            let dns_ms = t_start.elapsed().as_millis();
+            let route_set = routes();
+            let allowed_ips: Vec<IpAddr> = ips
+                .into_iter()
+                .filter(|&ip| {
+                    route_set.decide_resolved_ip(
+                        ip,
+                        port,
+                        Some(crate::routing::TransportProto::Tcp),
+                    ) != Action::Block
+                })
+                .collect();
+            if allowed_ips.is_empty() {
+                log::debug!("[route] block resolved tcp :{port}");
+                if !replied {
+                    let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                }
+                return Ok(());
+            }
 
-            let dst = SocketAddr::new(ip, port);
-            match stack.open_tcp(dst).await {
-                Ok(c) => {
+            let t_conn = std::time::Instant::now();
+            let opened = tokio::select! {
+                biased;
+                res = open_tcp_happy_eyeballs(&stack, &allowed_ips, port) => Some(res),
+                () = await_client_eof(&sock) => None,
+            };
+            match opened {
+                Some(Ok(c)) => {
+                    if let Some(ref label) = target_label {
+                        log::debug!(
+                            "[socks] connect {label}:{port} ip={} dns_ms={dns_ms} tcp_ms={}",
+                            allowed_ips[0],
+                            t_conn.elapsed().as_millis()
+                        );
+                    }
                     let (sender, from_stack) = c.into_split();
                     (sender, from_stack, Vec::new())
                 }
-                Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                Some(Err(e)) => {
+                    let elapsed = t_conn.elapsed();
+                    if elapsed >= Duration::from_millis(800) {
+                        stack.report_connect_stall();
+                    }
+                    if let Some(ref label) = target_label {
+                        log::debug!(
+                            "[socks] fail {label}:{port} stage=tcp dns_ms={dns_ms} tcp_ms={} err={e}",
+                            elapsed.as_millis()
+                        );
+                    }
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
                     return Err(e);
+                }
+                None => {
+                    let elapsed = t_conn.elapsed();
+                    if elapsed >= Duration::from_millis(800) {
+                        stack.report_connect_stall();
+                    }
+                    if let Some(ref label) = target_label {
+                        log::debug!(
+                            "[socks] cancelled {label}:{port} stage=tcp dns_ms={dns_ms} tcp_ms={}",
+                            elapsed.as_millis()
+                        );
+                    }
+                    return Ok(());
                 }
             }
         }
     };
 
     if !replied {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
     }
 
     let (sender, from_stack, leftover) = conn;
@@ -1016,12 +1682,53 @@ where
         .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
 
     if cmd == CMD_UDP_ASSOCIATE {
-        return handle_udp_over_connector(sock, connect, target).await;
+        return handle_udp_over_connector(sock, connect, target, port).await;
     }
 
     if cmd != CMD_CONNECT {
         let _ = reply(&mut sock, REP_NOT_SUPPORTED).await;
         return Err(AetherError::from(SocksError::NotCarried));
+    }
+
+    if let Target::Domain(ref name) = target {
+        if name.eq_ignore_ascii_case(UOT_V2_MAGIC) || name.eq_ignore_ascii_case(UOT_V1_MAGIC) {
+            let _ = reply(&mut sock, REP_NOT_SUPPORTED).await;
+            return Err(AetherError::from(SocksError::NotCarried));
+        }
+    }
+
+    let mut head: Vec<u8> = Vec::new();
+    let mut replied = false;
+    let mut named: Option<String> = None;
+
+    if matches!(target, Target::Ip(_)) && sniff_enabled() && routes().has_domain_rules() {
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
+        replied = true;
+        if !read_sniff_head(&mut sock, &mut head).await {
+            return Ok(());
+        }
+        if !head.is_empty() {
+            named = crate::sniff::hostname(&head);
+        }
+    }
+
+    match decide_route(routes(), &target, named.as_deref(), port) {
+        Action::Block => {
+            log::debug!("[route] block tcp {target}:{port}");
+            if !replied {
+                let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+            }
+            return Ok(());
+        }
+        Action::Direct => {
+            log::debug!("[route] direct tcp {target}:{port}");
+            return handle_direct(sock, target, port, head, replied).await;
+        }
+        Action::Proxy => {}
     }
 
     let host = match &target {
@@ -1030,13 +1737,21 @@ where
     };
 
     match connect(host.clone(), port).await {
-        Ok(remote) => {
-            reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        Ok(mut remote) => {
+            if !replied {
+                reply_bound(&mut sock, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
+            }
+            if !head.is_empty() {
+                remote.write_all(&head).await?;
+                remote.flush().await?;
+            }
             relay_generic(sock, remote, half_close_linger()).await;
             Ok(())
         }
         Err(error) => {
-            let _ = reply(&mut sock, REP_GENERAL).await;
+            if !replied {
+                let _ = reply(&mut sock, REP_GENERAL).await;
+            }
             Err(AetherError::from(SocksError::Unreachable {
                 host: host.to_string(),
                 port,
@@ -1080,6 +1795,7 @@ async fn handle_udp_over_connector<F, Fut, S>(
     mut sock: TcpStream,
     connect: F,
     requested: Target,
+    requested_port: u16,
 ) -> Result<()>
 where
     F: Fn(String, u16) -> Fut + Clone + Send + Sync + 'static,
@@ -1088,26 +1804,54 @@ where
 {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
+    if !crate::proxy_guard::client_allowed(expected_ip) {
+        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+        return Ok(());
+    }
+    let Some(_udp_permit) = crate::proxy_guard::acquire_udp_session(control_peer.ip()) else {
+        log::warn!(
+            "[socks] UDP ASSOCIATE session cap reached for client {}",
+            control_peer.ip()
+        );
+        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+        return Ok(());
+    };
     let bind_ip = sock.local_addr()?.ip();
 
-    let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    let relay_bind_ip = crate::proxy_guard::loopback_bind_ip(
+        bind_ip,
+        sock.local_addr().map(|a| a.ip()).unwrap_or(bind_ip),
+    );
+    let relay = UdpSocket::bind(SocketAddr::new(relay_bind_ip, 0)).await?;
+    crate::proxy_guard::disable_udp_connreset(&relay);
     let relay_addr = relay.local_addr()?;
     reply_bound(&mut sock, relay_addr).await?;
 
     let (answers_tx, mut answers_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
     let in_flight = Arc::new(Semaphore::new(DNS_MAX_IN_FLIGHT));
 
-    let mut client: Option<SocketAddr> = None;
+    let mut client: Option<SocketAddr> = if requested_port != 0 {
+        Some(SocketAddr::new(expected_ip, requested_port))
+    } else {
+        None
+    };
     let mut refused: u64 = 0;
     let mut dropped_udp: u64 = 0;
+    let udp_idle = crate::proxy_guard::udp_idle_timeout();
+    let mut last_udp = tokio::time::Instant::now();
+    let idle_sleep = tokio::time::sleep_until(last_udp + udp_idle);
+    tokio::pin!(idle_sleep);
     let mut cbuf = vec![0u8; 65535];
+    let mut reply_buf = Vec::with_capacity(2048);
     let mut ctrl = [0u8; 256];
 
     loop {
         tokio::select! {
             r = relay.recv_from(&mut cbuf) => {
                 let (n, from) = match r { Ok(v) => v, Err(_) => break };
-                if !udp_source_allowed(expected_ip, client, from) {
+                if !udp_source_allowed_with_pin(expected_ip, requested_port, client, from)
+                    || !crate::proxy_guard::client_allowed(from.ip())
+                {
                     refused += 1;
                     if refused == 1 || refused.is_multiple_of(64) {
                         log::warn!(
@@ -1117,12 +1861,13 @@ where
                     }
                     continue;
                 }
-                if client.is_none() {
+                last_udp = tokio::time::Instant::now();
+                if client != Some(from) {
                     log::debug!("udp relay {relay_addr} latched to client {from}");
                     client = Some(from);
                 }
 
-                let Some((dst, (dst_port, payload))) = parse_udp_request(&cbuf[..n]) else {
+                let Some((dst, dst_port, payload)) = parse_udp_request(&cbuf[..n]) else {
                     continue;
                 };
 
@@ -1155,7 +1900,8 @@ where
 
                 let connect = connect.clone();
                 let answers_tx = answers_tx.clone();
-                tokio::spawn(async move {
+                let payload = payload.to_vec();
+                crate::context::spawn(async move {
                     let _permit = permit;
                     let exchange = async {
                         let stream = connect(resolver.ip().to_string(), resolver.port()).await?;
@@ -1173,10 +1919,18 @@ where
 
             maybe = answers_rx.recv() => {
                 let Some((src, answer)) = maybe else { break };
+                last_udp = tokio::time::Instant::now();
                 if let Some(c) = client {
-                    let pkt = build_udp_reply(src, &answer);
-                    let _ = relay.send_to(&pkt, c).await;
+                    build_udp_reply_into(src, &answer, &mut reply_buf);
+                    let _ = relay.send_to(&reply_buf, c).await;
                 }
+            }
+
+            _ = &mut idle_sleep => {
+                if last_udp.elapsed() >= udp_idle {
+                    break;
+                }
+                idle_sleep.as_mut().reset(last_udp + udp_idle);
             }
 
             r = sock.read(&mut ctrl) => {
@@ -1215,7 +1969,13 @@ where
     relay_halves(upload, download, &activity, linger).await;
 }
 
-const RELAY_CHUNK: usize = 16384;
+fn relay_chunk() -> usize {
+    match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::UltraLow => 8 * 1024,
+        crate::sysprofile::Tier::Low => 16 * 1024,
+        crate::sysprofile::Tier::Medium | crate::sysprofile::Tier::High => 64 * 1024,
+    }
+}
 
 pub(crate) fn half_close_linger() -> Duration {
     let secs = crate::settings::var("AETHER_HALF_CLOSE_SECS")
@@ -1258,18 +2018,29 @@ where
     tokio::pin!(upload);
     tokio::pin!(download);
 
-    tokio::select! {
-        _ = &mut download => return,
-        _ = &mut upload => {}
-    }
+    let upload_done = tokio::select! {
+        _ = &mut download => false,
+        _ = &mut upload => true,
+    };
 
     activity.touch();
     loop {
-        tokio::select! {
-            _ = &mut download => return,
-            _ = tokio::time::sleep_until(activity.quiet_until(linger)) => {
-                if activity.quiet_until(linger) <= tokio::time::Instant::now() {
-                    return;
+        if upload_done {
+            tokio::select! {
+                _ = &mut download => return,
+                _ = tokio::time::sleep_until(activity.quiet_until(linger)) => {
+                    if activity.quiet_until(linger) <= tokio::time::Instant::now() {
+                        return;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = &mut upload => return,
+                _ = tokio::time::sleep_until(activity.quiet_until(linger)) => {
+                    if activity.quiet_until(linger) <= tokio::time::Instant::now() {
+                        return;
+                    }
                 }
             }
         }
@@ -1284,9 +2055,10 @@ pub(crate) async fn relay_tunneled(
 ) {
     let (mut rd, mut wr) = sock.into_split();
     let activity = Activity::new();
+    let chunk_size = relay_chunk();
 
     let upload = async {
-        let mut buf = vec![0u8; RELAY_CHUNK];
+        let mut buf = vec![0u8; chunk_size];
         loop {
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -1303,11 +2075,38 @@ pub(crate) async fn relay_tunneled(
     };
 
     let download = async {
+        let mut coalesced = Vec::new();
         while let Some(chunk) = from_stack.recv().await {
-            if wr.write_all(&chunk).await.is_err() {
+            if chunk.len() >= chunk_size {
+                if wr.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                crate::stats::add_down(chunk.len());
+                activity.touch();
+                continue;
+            }
+            let Ok(second) = from_stack.try_recv() else {
+                if wr.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                crate::stats::add_down(chunk.len());
+                activity.touch();
+                continue;
+            };
+            coalesced.clear();
+            coalesced.reserve(chunk_size.min(chunk.len() + second.len()));
+            coalesced.extend_from_slice(&chunk);
+            coalesced.extend_from_slice(&second);
+            while coalesced.len() < chunk_size {
+                match from_stack.try_recv() {
+                    Ok(next) => coalesced.extend_from_slice(&next),
+                    Err(_) => break,
+                }
+            }
+            if wr.write_all(&coalesced).await.is_err() {
                 return;
             }
-            crate::stats::add_down(chunk.len());
+            crate::stats::add_down(coalesced.len());
             activity.touch();
         }
         let _ = wr.shutdown().await;
@@ -1362,7 +2161,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; RELAY_CHUNK];
+    let mut buf = vec![0u8; relay_chunk()];
     loop {
         let n = from.read(&mut buf).await?;
         if n == 0 {
@@ -1380,13 +2179,7 @@ where
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        other => other,
-    }
+    crate::proxy_guard::canonical_ip(ip)
 }
 
 fn expected_udp_source(control_peer: SocketAddr, requested: &Target) -> IpAddr {
@@ -1397,10 +2190,39 @@ fn expected_udp_source(control_peer: SocketAddr, requested: &Target) -> IpAddr {
 }
 
 fn udp_source_allowed(expected_ip: IpAddr, latched: Option<SocketAddr>, from: SocketAddr) -> bool {
+    let from = SocketAddr::new(normalize_ip(from.ip()), from.port());
     match latched {
-        Some(known) => known == from,
-        None => normalize_ip(from.ip()) == normalize_ip(expected_ip),
+        Some(known) => {
+            SocketAddr::new(normalize_ip(known.ip()), known.port()) == from
+        }
+        None => from.ip() == normalize_ip(expected_ip),
     }
+}
+
+/// Validates a SOCKS5 `UDP ASSOCIATE` datagram source:
+/// - Always requires the source IP to match `expected_ip` (normalized for IPv4-mapped IPv6).
+/// - When `pinned_port != 0` (explicit RFC 1928 §7 client port), strictly requires that port.
+/// - When `pinned_port == 0` on loopback (`127.0.0.1` / `::1`), allows port re-latching from the
+///   same loopback IP so local QUIC/VPN clients performing port migration do not get dropped.
+/// - On non-loopback peers, keeps strict single-port latching to prevent same-NAT hijacking.
+fn udp_source_allowed_with_pin(
+    expected_ip: IpAddr,
+    pinned_port: u16,
+    latched: Option<SocketAddr>,
+    from: SocketAddr,
+) -> bool {
+    let expected_ip = normalize_ip(expected_ip);
+    let from = SocketAddr::new(normalize_ip(from.ip()), from.port());
+    if from.ip() != expected_ip {
+        return false;
+    }
+    if pinned_port != 0 {
+        return from.port() == pinned_port;
+    }
+    if expected_ip.is_loopback() {
+        return true;
+    }
+    udp_source_allowed(expected_ip, latched, from)
 }
 
 async fn handle_direct(
@@ -1447,7 +2269,11 @@ async fn handle_direct(
     }
 
     if !replied {
-        reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+        let zero_addr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        ));
+        reply_bound(&mut sock, zero_addr).await?;
     }
 
     relay_direct(sock, upstream, half_close_linger()).await;
@@ -1458,7 +2284,10 @@ const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn direct_target_allowed(client: IpAddr, address: IpAddr) -> bool {
     let address = normalize_ip(address);
-    if address.is_loopback() || address.is_unspecified() {
+    if address.is_loopback()
+        || address.is_unspecified()
+        || crate::proxy_guard::is_link_local_or_metadata(address)
+    {
         return normalize_ip(client).is_loopback();
     }
     true
@@ -1466,13 +2295,31 @@ fn direct_target_allowed(client: IpAddr, address: IpAddr) -> bool {
 
 async fn connect_direct(host: &str, port: u16, client: IpAddr) -> std::io::Result<TcpStream> {
     let mut last_error = None;
-    for address in tokio::net::lookup_host((host, port)).await? {
+    let raw_addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let addrs = if host.parse::<IpAddr>().is_ok() {
+        raw_addrs
+    } else {
+        crate::resolver::filter_direct_addrs(host, raw_addrs)
+    };
+    for address in addrs {
         if !direct_target_allowed(client, address.ip()) {
             last_error = Some(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
                     "{address} is this machine's own loopback, which only local clients may reach"
                 ),
+            ));
+            continue;
+        }
+        if routes().decide_resolved_ip(
+            address.ip(),
+            port,
+            Some(crate::routing::TransportProto::Tcp),
+        ) == Action::Block
+        {
+            last_error = Some(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{address} is blocked by routing rules"),
             ));
             continue;
         }
@@ -1511,9 +2358,17 @@ async fn open_through_gateway(
     authority: &str,
     port: u16,
 ) -> Result<GatewayChannel> {
+    if !valid_gateway_authority(authority) {
+        return Err(AetherError::from(SocksError::GatewayRefused {
+            authority: authority.to_string(),
+            port,
+            status: "invalid authority".to_string(),
+        }));
+    }
     let conn = tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, stack.open_tcp(proxy))
         .await
-        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))??;
+        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))?
+        .map_err(|_| AetherError::from(SocksError::GatewayNotAccepting(proxy)))?;
     let (sender, mut from_stack) = conn.into_split();
 
     sender.send(build_proxy_connect(authority, port)).await?;
@@ -1556,36 +2411,315 @@ async fn open_through_gateway(
     }
 }
 
+/// Dual-stack lazy UDP relay for `Action::Direct` rules so IPv6 direct UDP works alongside IPv4
+/// without binding unused sockets when all traffic goes through the tunnel.
+#[derive(Default)]
+struct DirectUdpRelay {
+    v4: Option<UdpSocket>,
+    v6: Option<UdpSocket>,
+}
+
+impl DirectUdpRelay {
+    async fn send_to(&mut self, data: &[u8], dst: SocketAddr) -> std::io::Result<usize> {
+        let dst = SocketAddr::new(normalize_ip(dst.ip()), dst.port());
+        let sock = match dst.ip() {
+            IpAddr::V4(_) => match self.v4 {
+                Some(ref s) => s,
+                None => {
+                    let s = crate::egress::udp_bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
+                    crate::proxy_guard::disable_udp_connreset(&s);
+                    self.v4.insert(s)
+                }
+            },
+            IpAddr::V6(_) => match self.v6 {
+                Some(ref s) => s,
+                None => {
+                    let s = crate::egress::udp_bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))?;
+                    crate::proxy_guard::disable_udp_connreset(&s);
+                    self.v6.insert(s)
+                }
+            },
+        };
+        sock.send_to(data, dst).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        loop {
+            let is_v6 = match (&self.v4, &self.v6) {
+                (Some(v4), Some(v6)) => tokio::select! {
+                    r = v4.readable() => { r?; false }
+                    r = v6.readable() => { r?; true }
+                },
+                (Some(v4), None) => {
+                    v4.readable().await?;
+                    false
+                }
+                (None, Some(v6)) => {
+                    v6.readable().await?;
+                    true
+                }
+                (None, None) => std::future::pending().await,
+            };
+            let sock = if is_v6 { &self.v6 } else { &self.v4 };
+            let Some(sock) = sock.as_ref() else {
+                continue;
+            };
+            match sock.try_recv_from(buf) {
+                Ok((n, from)) => {
+                    return Ok((n, SocketAddr::new(normalize_ip(from.ip()), from.port())));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+struct UdpDispatchCtx<'a> {
+    control_peer_ip: IpAddr,
+    stack: &'a StackHandle,
+    sender: &'a Arc<crate::netstack::UdpSender>,
+    direct_relay: &'a mut DirectUdpRelay,
+    nat: &'a mut crate::proxy_guard::UdpNatTable,
+    fake_rev: &'a Arc<parking_lot::Mutex<std::collections::HashMap<SocketAddr, IpAddr>>>,
+    udp_dns_budget: &'a Arc<Semaphore>,
+}
+
+async fn dispatch_udp_datagram(
+    ctx: &mut UdpDispatchCtx<'_>,
+    dst: Target,
+    dst_port: u16,
+    payload: &[u8],
+) {
+    let (dst, fake_src_ip) = match dst {
+        Target::Ip(ip) => {
+            let ip = normalize_ip(ip);
+            match crate::local_dns::fakeip_lookup(ip) {
+                Some(domain) => (Target::Domain(domain), Some(ip)),
+                None => (Target::Ip(ip), None),
+            }
+        }
+        other => (other, None),
+    };
+    let udp_host = if sniff_enabled() && routes().has_domain_rules() {
+        crate::sniff::quic_sni(payload)
+    } else {
+        None
+    };
+
+    match routes().decide_with_sniff(
+        host_of(&dst),
+        udp_host.as_deref(),
+        dst_port,
+        Some(crate::routing::TransportProto::Udp),
+    ) {
+        Action::Block => {
+            log::debug!("[route] block udp {dst}:{dst_port}");
+            return;
+        }
+        Action::Direct => {
+            let outside = match &dst {
+                Target::Ip(ip) => Some(SocketAddr::new(*ip, dst_port)),
+                Target::Domain(name) => tokio::net::lookup_host((name.as_str(), dst_port))
+                    .await
+                    .ok()
+                    .and_then(|found| {
+                        crate::resolver::filter_direct_addrs(name, found.collect())
+                            .into_iter()
+                            .next()
+                    }),
+            };
+            match outside {
+                Some(addr) if !direct_target_allowed(ctx.control_peer_ip, addr.ip()) => {
+                    log::debug!(
+                        "[route] direct udp to {addr} refused: only local clients may reach this machine's loopback"
+                    );
+                }
+                Some(addr)
+                    if routes().decide_resolved_ip(
+                        addr.ip(),
+                        dst_port,
+                        Some(crate::routing::TransportProto::Udp),
+                    ) == Action::Block =>
+                {
+                    log::debug!("[route] block resolved direct udp {addr}");
+                }
+                Some(addr) => {
+                    let addr = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
+                    if let Some(fake_ip) = fake_src_ip {
+                        let mut map = ctx.fake_rev.lock();
+                        if map.len() < 512 || map.contains_key(&addr) {
+                            map.insert(addr, fake_ip);
+                        }
+                    }
+                    log::trace!("[route] direct udp {dst}:{dst_port}");
+                    ctx.nat.record_outbound(addr);
+                    if ctx.direct_relay.send_to(payload, addr).await.is_ok() {
+                        crate::control::add_udp_up(1);
+                    }
+                }
+                None => log::debug!("[route] direct udp {dst} did not resolve"),
+            }
+            return;
+        }
+        Action::Proxy => {}
+    }
+
+    match dst {
+        Target::Ip(ip) => {
+            let target_addr = SocketAddr::new(ip, dst_port);
+            if let Some(fake_ip) = fake_src_ip {
+                let mut map = ctx.fake_rev.lock();
+                if map.len() < 512 || map.contains_key(&target_addr) {
+                    map.insert(target_addr, fake_ip);
+                }
+            }
+            if ctx.sender.send_to(target_addr, payload.to_vec()).await.is_ok() {
+                crate::control::add_udp_up(1);
+            }
+        }
+        Target::Domain(name) => {
+            if let Some(ip) = crate::resolver::lookup_cached_global(ctx.stack, &name)
+                .and_then(|ips| pick_udp_ip(ctx.stack, &ips))
+            {
+                if routes().decide_resolved_ip(
+                    ip,
+                    dst_port,
+                    Some(crate::routing::TransportProto::Udp),
+                ) == Action::Block
+                {
+                    log::debug!("[route] block resolved udp {ip}:{dst_port}");
+                    return;
+                }
+                let target_addr = SocketAddr::new(ip, dst_port);
+                if let Some(fake_ip) = fake_src_ip {
+                    let mut map = ctx.fake_rev.lock();
+                    if map.len() < 512 || map.contains_key(&target_addr) {
+                        map.insert(target_addr, fake_ip);
+                    }
+                }
+                if ctx.sender.send_to(target_addr, payload.to_vec()).await.is_ok() {
+                    crate::control::add_udp_up(1);
+                }
+            } else if let Ok(permit) = Arc::clone(ctx.udp_dns_budget).try_acquire_owned() {
+                let st = ctx.stack.clone();
+                let tx = Arc::clone(ctx.sender);
+                let rev = Arc::clone(ctx.fake_rev);
+                let body = payload.to_vec();
+                let mux = crate::resolver::current_mux();
+                crate::context::spawn(async move {
+                    let _permit = permit;
+                    let fut = async {
+                        if let Ok(ip) = dns_resolve(&st, &name).await {
+                            if routes().decide_resolved_ip(
+                                ip,
+                                dst_port,
+                                Some(crate::routing::TransportProto::Udp),
+                            ) == Action::Block
+                            {
+                                log::debug!("[route] block resolved udp {ip}:{dst_port}");
+                                return;
+                            }
+                            let target_addr = SocketAddr::new(ip, dst_port);
+                            if let Some(fake_ip) = fake_src_ip {
+                                let mut map = rev.lock();
+                                if map.len() < 512 || map.contains_key(&target_addr) {
+                                    map.insert(target_addr, fake_ip);
+                                }
+                            }
+                            if tx.send_to(target_addr, body).await.is_ok() {
+                                crate::control::add_udp_up(1);
+                            }
+                        }
+                    };
+                    let fut = Box::pin(fut);
+                    match mux {
+                        Some(m) => crate::resolver::with_mux(m, fut).await,
+                        None => fut.await,
+                    }
+                });
+            }
+        }
+    }
+}
+
 async fn handle_udp_associate(
     mut sock: TcpStream,
     stack: StackHandle,
     bind_ip: IpAddr,
     requested: Target,
-    _requested_port: u16,
+    requested_port: u16,
 ) -> Result<()> {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
+    if !crate::proxy_guard::client_allowed(expected_ip) {
+        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+        return Ok(());
+    }
+    let Some(_udp_permit) = crate::proxy_guard::acquire_udp_session(control_peer.ip()) else {
+        log::warn!(
+            "[socks] UDP ASSOCIATE session cap reached for client {}",
+            control_peer.ip()
+        );
+        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+        return Ok(());
+    };
 
-    let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    let relay_bind_ip = crate::proxy_guard::loopback_bind_ip(
+        bind_ip,
+        sock.local_addr().map(|a| a.ip()).unwrap_or(bind_ip),
+    );
+    let relay = UdpSocket::bind(SocketAddr::new(relay_bind_ip, 0)).await?;
+    crate::proxy_guard::disable_udp_connreset(&relay);
     let relay_addr = relay.local_addr()?;
     reply_bound(&mut sock, relay_addr).await?;
 
     let udp = stack.open_udp().await?;
     let (sender, mut from_stack) = udp.into_split();
+    let sender = Arc::new(sender);
+    let udp_dns_budget = Arc::new(Semaphore::new(32));
 
-    let direct_relay = crate::egress::udp_bind("0.0.0.0:0".parse().expect("a wildcard address"))?;
+    let mut direct_relay = DirectUdpRelay::default();
 
-    let mut client: Option<SocketAddr> = None;
+    let mut client: Option<SocketAddr> = if requested_port != 0 {
+        Some(SocketAddr::new(expected_ip, requested_port))
+    } else {
+        None
+    };
+    let fake_rev = Arc::new(parking_lot::Mutex::new(
+        std::collections::HashMap::<SocketAddr, IpAddr>::new(),
+    ));
     let mut refused: u64 = 0;
+    let mut nat = crate::proxy_guard::UdpNatTable::default();
+    let udp_idle = crate::proxy_guard::udp_idle_timeout();
+    let mut last_udp = tokio::time::Instant::now();
+    let idle_sleep = tokio::time::sleep_until(last_udp + udp_idle);
+    tokio::pin!(idle_sleep);
     let mut cbuf = vec![0u8; 65535];
     let mut dbuf = vec![0u8; 65535];
+    let mut reply_buf = Vec::with_capacity(2048);
     let mut ctrl = [0u8; 256];
 
     loop {
         tokio::select! {
             r = relay.recv_from(&mut cbuf) => {
-                let (n, from) = match r { Ok(v) => v, Err(_) => break };
-                if !udp_source_allowed(expected_ip, client, from) {
+                let (n, from) = match r {
+                    Ok(v) => v,
+                    Err(ref e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if !udp_source_allowed_with_pin(expected_ip, requested_port, client, from)
+                    || !crate::proxy_guard::client_allowed(from.ip())
+                {
                     refused += 1;
                     if refused == 1 || refused.is_multiple_of(64) {
                         log::warn!(
@@ -1595,72 +2729,65 @@ async fn handle_udp_associate(
                     }
                     continue;
                 }
-                if client.is_none() {
+                last_udp = tokio::time::Instant::now();
+                if client != Some(from) {
                     log::debug!("udp relay {relay_addr} latched to client {from}");
                     client = Some(from);
                 }
-                if let Some((dst, payload)) = parse_udp_request(&cbuf[..n]) {
-                    let dst_port = payload.0;
-
-                    match routes().decide(host_of(&dst), dst_port) {
-                        Action::Block => {
-                            log::debug!("[route] block udp {dst}:{dst_port}");
-                            continue;
-                        }
-                        Action::Direct => {
-                            let outside = match &dst {
-                                Target::Ip(ip) => Some(SocketAddr::new(*ip, dst_port)),
-                                Target::Domain(name) => {
-                                    tokio::net::lookup_host((name.as_str(), dst_port))
-                                        .await
-                                        .ok()
-                                        .and_then(|mut found| found.next())
-                                }
-                            };
-                            match outside {
-                                Some(addr) if !direct_target_allowed(control_peer.ip(), addr.ip()) => {
-                                    log::debug!(
-                                        "[route] direct udp to {addr} refused: only local clients may reach this machine's loopback"
-                                    );
-                                }
-                                Some(addr) => {
-                                    log::trace!("[route] direct udp {dst}:{dst_port}");
-                                    let _ = direct_relay.send_to(&payload.1, addr).await;
-                                }
-                                None => log::debug!("[route] direct udp {dst} did not resolve"),
-                            }
-                            continue;
-                        }
-                        Action::Proxy => {}
-                    }
-
-                    let dst = match dst {
-                        Target::Ip(ip) => SocketAddr::new(ip, dst_port),
-                        Target::Domain(name) => {
-                            match dns_resolve(&stack, &name).await {
-                                Ok(ip) => SocketAddr::new(ip, dst_port),
-                                Err(_) => continue,
-                            }
-                        }
+                if let Some((dst, dst_port, payload)) = parse_udp_request(&cbuf[..n]) {
+                    let mut dctx = UdpDispatchCtx {
+                        control_peer_ip: control_peer.ip(),
+                        stack: &stack,
+                        sender: &sender,
+                        direct_relay: &mut direct_relay,
+                        nat: &mut nat,
+                        fake_rev: &fake_rev,
+                        udp_dns_budget: &udp_dns_budget,
                     };
-                    let _ = sender.send_to(dst, payload.1).await;
+                    dispatch_udp_datagram(&mut dctx, dst, dst_port, payload).await;
                 }
             }
 
             maybe = from_stack.recv() => {
                 let (src, data) = match maybe { Some(v) => v, None => break };
+                last_udp = tokio::time::Instant::now();
                 if let Some(c) = client {
-                    let pkt = build_udp_reply(src, &data);
-                    let _ = relay.send_to(&pkt, c).await;
+                    let reply_src = fake_rev
+                        .lock()
+                        .get(&src)
+                        .map(|&fake_ip| SocketAddr::new(fake_ip, src.port()))
+                        .unwrap_or(src);
+                    build_udp_reply_into(reply_src, &data, &mut reply_buf);
+                    if relay.send_to(&reply_buf, c).await.is_ok() {
+                        crate::control::add_udp_down(1);
+                    }
                 }
             }
 
             r = direct_relay.recv_from(&mut dbuf) => {
                 let (n, from) = match r { Ok(v) => v, Err(_) => continue };
-                if let Some(c) = client {
-                    let pkt = build_udp_reply(from, &dbuf[..n]);
-                    let _ = relay.send_to(&pkt, c).await;
+                if !nat.allow_inbound(from) {
+                    continue;
                 }
+                last_udp = tokio::time::Instant::now();
+                if let Some(c) = client {
+                    let reply_src = fake_rev
+                        .lock()
+                        .get(&from)
+                        .map(|&fake_ip| SocketAddr::new(fake_ip, from.port()))
+                        .unwrap_or(from);
+                    build_udp_reply_into(reply_src, &dbuf[..n], &mut reply_buf);
+                    if relay.send_to(&reply_buf, c).await.is_ok() {
+                        crate::control::add_udp_down(1);
+                    }
+                }
+            }
+
+            _ = &mut idle_sleep => {
+                if last_udp.elapsed() >= udp_idle {
+                    break;
+                }
+                idle_sleep.as_mut().reset(last_udp + udp_idle);
             }
 
             r = sock.read(&mut ctrl) => {
@@ -1673,7 +2800,243 @@ async fn handle_udp_associate(
     Ok(())
 }
 
-fn parse_udp_request(buf: &[u8]) -> Option<(Target, (u16, Vec<u8>))> {
+/// Reads the initial SagerNet UoT v2 header: `[isConnect: u8][Socksaddr(0x01|0x03|0x04)]`.
+async fn read_uot_v2_request(sock: &mut TcpStream) -> Result<(bool, Target, u16)> {
+    let mut hdr = [0u8; 2];
+    sock.read_exact(&mut hdr).await?;
+    let is_connect = match hdr[0] {
+        0 => false,
+        1 => true,
+        _ => return Err(AetherError::from(SocksError::BadAddressType)),
+    };
+    let (target, port) = read_target(sock, hdr[1]).await?;
+    Ok((is_connect, target, port))
+}
+
+/// Decodes one complete UoT v1/v2 packet from `buf` without consuming partial frames.
+fn try_decode_uot_frame(
+    buf: &mut BytesMut,
+    fixed_target: Option<&(Target, u16)>,
+) -> Result<Option<(Target, u16, Vec<u8>)>> {
+    if let Some((target, port)) = fixed_target {
+        if buf.len() < 2 {
+            return Ok(None);
+        }
+        let pkt_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+        if buf.len() < 2 + pkt_len {
+            return Ok(None);
+        }
+        buf.advance(2);
+        let payload = buf.split_to(pkt_len).to_vec();
+        return Ok(Some((target.clone(), *port, payload)));
+    }
+
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let atyp = buf[0];
+    let (target, pos) = match atyp {
+        UOT_ATYP_V4 => {
+            if buf.len() < 1 + 4 + 2 + 2 {
+                return Ok(None);
+            }
+            let ip = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+            (Target::Ip(IpAddr::V4(ip)), 5)
+        }
+        UOT_ATYP_V6 => {
+            if buf.len() < 1 + 16 + 2 + 2 {
+                return Ok(None);
+            }
+            let mut raw = [0u8; 16];
+            raw.copy_from_slice(&buf[1..17]);
+            (Target::Ip(IpAddr::V6(raw.into())), 17)
+        }
+        UOT_ATYP_DOMAIN => {
+            if buf.len() < 2 {
+                return Ok(None);
+            }
+            let dlen = buf[1] as usize;
+            if buf.len() < 2 + dlen + 2 + 2 {
+                return Ok(None);
+            }
+            let name = crate::proxy_guard::validate_target_domain(&buf[2..2 + dlen])
+                .ok_or_else(|| AetherError::from(SocksError::BadAddressType))?;
+            (Target::Domain(name), 2 + dlen)
+        }
+        _ => return Err(AetherError::from(SocksError::BadAddressType)),
+    };
+
+    let port = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+    let pkt_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+    let header_len = pos + 4;
+    if buf.len() < header_len + pkt_len {
+        return Ok(None);
+    }
+    buf.advance(header_len);
+    let payload = buf.split_to(pkt_len).to_vec();
+    Ok(Some((target, port, payload)))
+}
+
+/// Encodes one UoT v1/v2 reply frame into a reusable buffer (`false` if payload exceeds `u16::MAX`).
+fn encode_uot_frame_into(
+    is_connect: bool,
+    src: SocketAddr,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    let Ok(len) = u16::try_from(data.len()) else {
+        return false;
+    };
+    out.clear();
+    if !is_connect {
+        match normalize_ip(src.ip()) {
+            IpAddr::V4(v4) => {
+                out.push(UOT_ATYP_V4);
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.push(UOT_ATYP_V6);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+        out.extend_from_slice(&src.port().to_be_bytes());
+    }
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(data);
+    true
+}
+
+/// Serves SagerNet `UDP-over-TCP` (v1 `sp.udp-over-tcp.arpa` and v2 `sp.v2.udp-over-tcp.arpa`)
+/// over a SOCKS5 `CMD_CONNECT` stream, reusing the full tunnel UDP, routing, FakeIP, and NAT stack.
+async fn handle_uot(mut sock: TcpStream, stack: StackHandle, v2: bool) -> Result<()> {
+    let control_peer = sock.peer_addr()?;
+    if !crate::proxy_guard::client_allowed(control_peer.ip()) {
+        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+        return Ok(());
+    }
+    let Some(_udp_permit) = crate::proxy_guard::acquire_udp_session(control_peer.ip()) else {
+        log::warn!(
+            "[socks] UoT session cap reached for client {}",
+            control_peer.ip()
+        );
+        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+        return Ok(());
+    };
+
+    reply_bound(&mut sock, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
+
+    let fixed_target = if v2 {
+        let (is_connect, target, port) =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, read_uot_v2_request(&mut sock))
+                .await
+                .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
+        if is_connect {
+            Some((target, port))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let is_connect = fixed_target.is_some();
+
+    let udp = stack.open_udp().await?;
+    let (sender, mut from_stack) = udp.into_split();
+    let sender = Arc::new(sender);
+    let udp_dns_budget = Arc::new(Semaphore::new(32));
+
+    let mut direct_relay = DirectUdpRelay::default();
+    let fake_rev = Arc::new(parking_lot::Mutex::new(
+        std::collections::HashMap::<SocketAddr, IpAddr>::new(),
+    ));
+    let mut nat = crate::proxy_guard::UdpNatTable::default();
+    let udp_idle = crate::proxy_guard::udp_idle_timeout();
+    let mut last_udp = tokio::time::Instant::now();
+    let idle_sleep = tokio::time::sleep_until(last_udp + udp_idle);
+    tokio::pin!(idle_sleep);
+
+    let (mut tcp_r, mut tcp_w) = sock.into_split();
+    let mut rx_buf = BytesMut::with_capacity(8192);
+    let mut tx_buf = Vec::with_capacity(2048);
+    let mut dbuf = vec![0u8; 65535];
+
+    loop {
+        tokio::select! {
+            r = tcp_r.read_buf(&mut rx_buf), if rx_buf.len() < MAX_UOT_RX_BUF => {
+                match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        while let Some((dst, dst_port, payload)) =
+                            try_decode_uot_frame(&mut rx_buf, fixed_target.as_ref())?
+                        {
+                            last_udp = tokio::time::Instant::now();
+                            let mut dctx = UdpDispatchCtx {
+                                control_peer_ip: control_peer.ip(),
+                                stack: &stack,
+                                sender: &sender,
+                                direct_relay: &mut direct_relay,
+                                nat: &mut nat,
+                                fake_rev: &fake_rev,
+                                udp_dns_budget: &udp_dns_budget,
+                            };
+                            dispatch_udp_datagram(&mut dctx, dst, dst_port, &payload).await;
+                        }
+                        if rx_buf.len() >= MAX_UOT_RX_BUF {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            maybe = from_stack.recv() => {
+                let (src, data) = match maybe { Some(v) => v, None => break };
+                last_udp = tokio::time::Instant::now();
+                let reply_src = fake_rev
+                    .lock()
+                    .get(&src)
+                    .map(|&fake_ip| SocketAddr::new(fake_ip, src.port()))
+                    .unwrap_or(src);
+                if encode_uot_frame_into(is_connect, reply_src, &data, &mut tx_buf) {
+                    match tokio::time::timeout(udp_idle, tcp_w.write_all(&tx_buf)).await {
+                        Ok(Ok(())) => crate::control::add_udp_down(1),
+                        _ => break,
+                    }
+                }
+            }
+
+            r = direct_relay.recv_from(&mut dbuf) => {
+                let (n, from) = match r { Ok(v) => v, Err(_) => continue };
+                if !nat.allow_inbound(from) {
+                    continue;
+                }
+                last_udp = tokio::time::Instant::now();
+                let reply_src = fake_rev
+                    .lock()
+                    .get(&from)
+                    .map(|&fake_ip| SocketAddr::new(fake_ip, from.port()))
+                    .unwrap_or(from);
+                if encode_uot_frame_into(is_connect, reply_src, &dbuf[..n], &mut tx_buf) {
+                    match tokio::time::timeout(udp_idle, tcp_w.write_all(&tx_buf)).await {
+                        Ok(Ok(())) => crate::control::add_udp_down(1),
+                        _ => break,
+                    }
+                }
+            }
+
+            _ = &mut idle_sleep => {
+                if last_udp.elapsed() >= udp_idle {
+                    break;
+                }
+                idle_sleep.as_mut().reset(last_udp + udp_idle);
+            }
+        }
+    }
+
+    sender.close().await;
+    Ok(())
+}
+
+fn parse_udp_request(buf: &[u8]) -> Option<(Target, u16, &[u8])> {
     if buf.len() < 4 || buf[2] != 0 {
         return None;
     }
@@ -1703,7 +3066,7 @@ fn parse_udp_request(buf: &[u8]) -> Option<(Target, (u16, Vec<u8>))> {
             if buf.len() < pos + len {
                 return None;
             }
-            let name = String::from_utf8_lossy(&buf[pos..pos + len]).to_string();
+            let name = crate::proxy_guard::validate_target_domain(&buf[pos..pos + len])?;
             pos += len;
             Target::Domain(name)
         }
@@ -1715,24 +3078,24 @@ fn parse_udp_request(buf: &[u8]) -> Option<(Target, (u16, Vec<u8>))> {
     }
     let port = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
     pos += 2;
-    Some((target, (port, buf[pos..].to_vec())))
+    Some((target, port, &buf[pos..]))
 }
 
-fn build_udp_reply(src: SocketAddr, data: &[u8]) -> Vec<u8> {
-    let mut pkt = vec![0x00, 0x00, 0x00];
-    match src.ip() {
+fn build_udp_reply_into(src: SocketAddr, data: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(&[0x00, 0x00, 0x00]);
+    match normalize_ip(src.ip()) {
         IpAddr::V4(v4) => {
-            pkt.push(ATYP_V4);
-            pkt.extend_from_slice(&v4.octets());
+            out.push(ATYP_V4);
+            out.extend_from_slice(&v4.octets());
         }
         IpAddr::V6(v6) => {
-            pkt.push(ATYP_V6);
-            pkt.extend_from_slice(&v6.octets());
+            out.push(ATYP_V6);
+            out.extend_from_slice(&v6.octets());
         }
     }
-    pkt.extend_from_slice(&src.port().to_be_bytes());
-    pkt.extend_from_slice(data);
-    pkt
+    out.extend_from_slice(&src.port().to_be_bytes());
+    out.extend_from_slice(data);
 }
 
 #[cfg(test)]
@@ -2022,6 +3385,7 @@ mod relay_tests {
 
     #[tokio::test]
     async fn forward_passes_clients_on_to_the_port_behind() {
+        let _options = crate::tls::hold_options().await;
         // The proxy behind, on a port of its own, echoes what it gets.
         let behind = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let to = behind.local_addr().unwrap();
@@ -2228,8 +3592,20 @@ mod tests {
 
     #[test]
     fn a_malformed_gateway_address_is_ignored_rather_than_fatal() {
+        let _guard = GATEWAY_TEST_LOCK.lock();
+        clear_gateway_proxy();
         set_gateway_proxy("not an address");
         set_gateway_proxy("   ");
+        assert!(gateway_proxy().is_none());
+
+        set_gateway_proxy("127.0.0.1:8080");
+        assert_eq!(gateway_proxy(), Some("127.0.0.1:8080".parse().unwrap()));
+        retire_gateway("test");
+        assert!(gateway_proxy().is_none());
+        // Updating the gateway on a new session restores health.
+        set_gateway_proxy("127.0.0.1:8081");
+        assert_eq!(gateway_proxy(), Some("127.0.0.1:8081".parse().unwrap()));
+        clear_gateway_proxy();
         assert!(gateway_proxy().is_none());
     }
 
@@ -2304,6 +3680,202 @@ mod tests {
             None,
             "127.0.0.1:9000".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn udp_source_pin_and_loopback_quic_port_migration() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let latched_lo: Option<SocketAddr> = Some("127.0.0.1:40000".parse().unwrap());
+        // Wildcard requested port on loopback allows local QUIC port migration.
+        assert!(udp_source_allowed_with_pin(
+            lo,
+            0,
+            latched_lo,
+            "127.0.0.1:40001".parse().unwrap()
+        ));
+        // Still rejects different source IP even on loopback.
+        assert!(!udp_source_allowed_with_pin(
+            lo,
+            0,
+            latched_lo,
+            "192.168.1.5:40001".parse().unwrap()
+        ));
+        // Explicit RFC 1928 §7 requested port is strictly pinned even on loopback.
+        assert!(udp_source_allowed_with_pin(
+            lo,
+            40000,
+            latched_lo,
+            "127.0.0.1:40000".parse().unwrap()
+        ));
+        assert!(!udp_source_allowed_with_pin(
+            lo,
+            40000,
+            latched_lo,
+            "127.0.0.1:40001".parse().unwrap()
+        ));
+        // Non-loopback peers stay strictly latched to the first port to prevent NAT hijack.
+        let lan: IpAddr = "10.0.0.5".parse().unwrap();
+        let latched_lan: Option<SocketAddr> = Some("10.0.0.5:40000".parse().unwrap());
+        assert!(!udp_source_allowed_with_pin(
+            lan,
+            0,
+            latched_lan,
+            "10.0.0.5:40001".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn pick_ip_for_families_matches_tunnel_capabilities() {
+        let v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let v4: IpAddr = "1.1.1.1".parse().unwrap();
+        let ips = [v6, v4];
+        assert_eq!(pick_ip_for_families(true, false, &ips), Some(v4));
+        assert_eq!(pick_ip_for_families(false, true, &ips), Some(v6));
+        assert_eq!(pick_ip_for_families(true, true, &ips), Some(v6));
+        assert_eq!(pick_ip_for_families(true, false, &[v6]), Some(v6));
+    }
+
+    #[test]
+    fn build_udp_reply_into_reuses_buffer_and_unmaps_v4_mapped_v6() {
+        let mut buf = Vec::new();
+        let mapped: SocketAddr = "[::ffff:1.1.1.1]:443".parse().unwrap();
+        build_udp_reply_into(mapped, b"quic", &mut buf);
+        assert_eq!(buf[3], ATYP_V4);
+        assert_eq!(&buf[4..8], &[1, 1, 1, 1]);
+        assert_eq!(&buf[8..10], &443u16.to_be_bytes());
+        assert_eq!(&buf[10..], b"quic");
+
+        let parsed = parse_udp_request(&buf).expect("valid socks5 udp packet");
+        assert_eq!(parsed.0, Target::Ip("1.1.1.1".parse().unwrap()));
+        assert_eq!(parsed.1, 443);
+        assert_eq!(parsed.2, b"quic");
+
+        // Reusing the same buffer overwrites cleanly without leaking prior bytes.
+        let v6: SocketAddr = "[2606:4700::1111]:53".parse().unwrap();
+        build_udp_reply_into(v6, b"ok", &mut buf);
+        assert_eq!(buf[3], ATYP_V6);
+        assert_eq!(&buf[20..22], &53u16.to_be_bytes());
+        assert_eq!(&buf[22..], b"ok");
+    }
+
+    #[test]
+    fn uot_multi_dest_and_connect_framing_round_trip() {
+        let mut rx = BytesMut::new();
+        let mut frame = Vec::new();
+
+        // Multi-destination IPv4 + IPv6 pipelined in one TCP buffer.
+        assert!(encode_uot_frame_into(
+            false,
+            "1.1.1.1:443".parse().unwrap(),
+            b"hello-quic",
+            &mut frame
+        ));
+        assert_eq!(frame[0], UOT_ATYP_V4);
+        rx.extend_from_slice(&frame);
+
+        assert!(encode_uot_frame_into(
+            false,
+            "[2606:4700:4700::1111]:8443".parse().unwrap(),
+            b"v6-pkt",
+            &mut frame
+        ));
+        assert_eq!(frame[0], UOT_ATYP_V6);
+        // Feed only half the second frame first to test partial-read cancel-safety.
+        let split = frame.len() / 2;
+        rx.extend_from_slice(&frame[..split]);
+
+        let first = try_decode_uot_frame(&mut rx, None)
+            .unwrap()
+            .expect("first complete frame");
+        assert_eq!(first.0, Target::Ip("1.1.1.1".parse().unwrap()));
+        assert_eq!(first.1, 443);
+        assert_eq!(first.2, b"hello-quic");
+
+        // Second frame is incomplete: must return Ok(None) without consuming bytes.
+        assert!(try_decode_uot_frame(&mut rx, None).unwrap().is_none());
+        rx.extend_from_slice(&frame[split..]);
+        let second = try_decode_uot_frame(&mut rx, None)
+            .unwrap()
+            .expect("second frame after rest arrives");
+        assert_eq!(
+            second.0,
+            Target::Ip("2606:4700:4700::1111".parse().unwrap())
+        );
+        assert_eq!(second.1, 8443);
+        assert_eq!(second.2, b"v6-pkt");
+        assert!(rx.is_empty());
+
+        // FQDN frame (0x02) + malformed atyp rejection.
+        rx.extend_from_slice(&[UOT_ATYP_DOMAIN, 10]);
+        rx.extend_from_slice(b"dns.google");
+        rx.extend_from_slice(&443u16.to_be_bytes());
+        rx.extend_from_slice(&3u16.to_be_bytes());
+        rx.extend_from_slice(b"abc");
+        let fqdn = try_decode_uot_frame(&mut rx, None)
+            .unwrap()
+            .expect("fqdn frame");
+        assert_eq!(fqdn.0, Target::Domain("dns.google".to_string()));
+        assert_eq!(fqdn.1, 443);
+        assert_eq!(fqdn.2, b"abc");
+
+        rx.extend_from_slice(&[0x99, 0x00, 0x00]);
+        assert!(try_decode_uot_frame(&mut rx, None).is_err());
+
+        // UoT v2 connected mode (is_connect = true): length-prefixed only.
+        rx.clear();
+        let fixed = (Target::Domain("cloudflare.com".to_string()), 443u16);
+        assert!(encode_uot_frame_into(
+            true,
+            "1.1.1.1:443".parse().unwrap(),
+            b"connected-dgram",
+            &mut frame
+        ));
+        assert_eq!(frame.len(), 2 + b"connected-dgram".len());
+        rx.extend_from_slice(&frame);
+        let conn_pkt = try_decode_uot_frame(&mut rx, Some(&fixed))
+            .unwrap()
+            .expect("connected frame");
+        assert_eq!(conn_pkt.0, fixed.0);
+        assert_eq!(conn_pkt.1, 443);
+        assert_eq!(conn_pkt.2, b"connected-dgram");
+
+        // Oversized payload > u16::MAX must return false cleanly without truncating.
+        let huge = vec![0u8; (u16::MAX as usize) + 1];
+        assert!(!encode_uot_frame_into(
+            true,
+            "1.1.1.1:443".parse().unwrap(),
+            &huge,
+            &mut frame
+        ));
+    }
+
+    #[tokio::test]
+    async fn direct_udp_relay_supports_ipv4_and_ipv6_loopback() {
+        let mut relay = DirectUdpRelay::default();
+        let mut buf = vec![0u8; 2048];
+
+        // IPv4 echo server on loopback.
+        let v4_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = v4_echo.local_addr().unwrap();
+        relay.send_to(b"ping-v4", v4_addr).await.unwrap();
+        let mut ebuf = [0u8; 64];
+        let (en, from) = v4_echo.recv_from(&mut ebuf).await.unwrap();
+        v4_echo.send_to(&ebuf[..en], from).await.unwrap();
+        let (rn, rfrom) = relay.recv_from(&mut buf).await.unwrap();
+        assert_eq!(rfrom, v4_addr);
+        assert_eq!(&buf[..rn], b"ping-v4");
+
+        // IPv6 echo server on loopback (skip gracefully if runner has IPv6 disabled).
+        if let Ok(v6_echo) = UdpSocket::bind("[::1]:0").await {
+            let v6_addr = v6_echo.local_addr().unwrap();
+            if relay.send_to(b"ping-v6", v6_addr).await.is_ok() {
+                let (en, from) = v6_echo.recv_from(&mut ebuf).await.unwrap();
+                v6_echo.send_to(&ebuf[..en], from).await.unwrap();
+                let (rn, rfrom) = relay.recv_from(&mut buf).await.unwrap();
+                assert_eq!(rfrom, v6_addr);
+                assert_eq!(&buf[..rn], b"ping-v6");
+            }
+        }
     }
 
     #[test]
@@ -2627,10 +4199,47 @@ pub async fn serve_http<L: Borrow<TcpListener>>(listener: L, stack: StackHandle)
     let listen = listener.borrow().local_addr()?;
     log::info!("[+] http proxy listening on {listen}");
     warn_if_world_reachable("http proxy", listen);
+    let dns_mux = crate::resolver::MuxUdp::open(&stack)
+        .await
+        .ok()
+        .map(Arc::new);
 
     accept_clients(listener, "http proxy", client_limit(), move |sock, peer| {
         let stack = stack.clone();
+        let dns_mux = dns_mux.clone();
         async move {
+            let fut = Box::pin(async move {
+                if let Err(e) = handle_http_client(sock, stack).await {
+                    log::debug!("http proxy client {peer} ended: {e}");
+                }
+            });
+            match dns_mux {
+                Some(mux) => crate::resolver::with_mux(mux, fut).await,
+                None => fut.await,
+            }
+        }
+    })
+    .await
+}
+
+pub(crate) async fn serve_http_pool<L: Borrow<TcpListener>>(
+    listener: L,
+    pool: crate::h2_pool::StackPool,
+) -> Result<()> {
+    let listen = listener.borrow().local_addr()?;
+    log::info!(
+        "[+] http proxy listening on {listen} (pool size {})",
+        pool.len()
+    );
+    warn_if_world_reachable("http proxy", listen);
+
+    accept_clients(listener, "http proxy", client_limit(), move |sock, peer| {
+        let picked = pool.pick();
+        async move {
+            let Some((stack, _guard)) = picked else {
+                log::debug!("http proxy client {peer}: no live tunnel in pool");
+                return;
+            };
             if let Err(e) = handle_http_client(sock, stack).await {
                 log::debug!("http proxy client {peer} ended: {e}");
             }
@@ -2677,8 +4286,65 @@ where
         .map_err(|_| {
             AetherError::Other("the client did not send a request head in time".into())
         })??;
+    if has_bare_cr_or_lf(&head) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head contained bare CR or LF".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&head).to_string();
-    let first_line = text.lines().next().unwrap_or_default();
+    if crate::proxy_guard::has_http_smuggling_headers(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head rejected by request smuggling guard".into(),
+        ));
+    }
+    let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
+    if let crate::proxy_guard::AuthPolicy::Required(ref cred) = crate::proxy_guard::auth_policy() {
+        if peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+            let _ = sock
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        if !cred.verify_http_proxy_auth(&text) {
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_failure(ip);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+        if let Some(ip) = peer_ip {
+            crate::proxy_guard::auth_record_success(ip);
+        }
+    } else if matches!(crate::proxy_guard::auth_policy(), crate::proxy_guard::AuthPolicy::Invalid) {
+        let _ = sock
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                  Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    } else if crate::proxy_guard::is_browser_cross_origin_http_proxy_request(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http proxy rejected browser cross-origin request (set --proxy-auth if intended)".into(),
+        ));
+    }
+    let first_line = text.split("\r\n").next().unwrap_or_default();
 
     let request = match parse_request_line(first_line) {
         Some(value) => value,
@@ -2693,31 +4359,75 @@ where
     };
 
     let target = match request.authority.parse::<IpAddr>() {
-        Ok(ip) => Target::Ip(ip),
+        Ok(ip) => match crate::local_dns::fakeip_lookup(ip) {
+            Some(domain) => Target::Domain(domain),
+            None => Target::Ip(ip),
+        },
         Err(_) => Target::Domain(request.authority.clone()),
     };
 
-    match routes().decide(host_of(&target), request.port) {
+    let mut connect_replied = false;
+    let mut sniffed_head = Vec::new();
+    let mut host_sniff: Option<String> = None;
+
+    if request.rewritten.is_none()
+        && matches!(target, Target::Ip(_))
+        && sniff_enabled()
+        && routes().has_domain_rules()
+    {
+        sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await?;
+        connect_replied = true;
+        sniffed_head.extend_from_slice(&early);
+        if !read_sniff_head(&mut sock, &mut sniffed_head).await {
+            return Ok(());
+        }
+        if !sniffed_head.is_empty() {
+            host_sniff = crate::sniff::hostname(&sniffed_head);
+        }
+    } else if request.rewritten.is_some()
+        && matches!(target, Target::Ip(_))
+        && routes().has_domain_rules()
+    {
+        host_sniff = crate::sniff::hostname(&head);
+    }
+
+    match decide_route(routes(), &target, host_sniff.as_deref(), request.port) {
         Action::Block => {
             log::debug!("[route] block http {}:{}", request.authority, request.port);
-            let _ = sock
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                .await;
+            if !connect_replied {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
             return Ok(());
         }
         Action::Direct => {
-            log::debug!("[route] direct http {}:{}", request.authority, request.port);
-            return relay_http_direct(sock, &request, &head, &early).await;
+            let direct_host = match &target {
+                Target::Domain(domain) => domain.as_str(),
+                Target::Ip(_) => request.authority.as_str(),
+            };
+            log::debug!("[route] direct http {direct_host}:{}", request.port);
+            if connect_replied {
+                return handle_direct(sock, target, request.port, sniffed_head, true).await;
+            }
+            return relay_http_direct(sock, direct_host, &request, &head, &early).await;
         }
         Action::Proxy => {}
     }
 
-    let remote = match connect(request.authority.clone(), request.port).await {
+    let connect_host = match &target {
+        Target::Domain(domain) => domain.clone(),
+        Target::Ip(_) => request.authority.clone(),
+    };
+    let remote = match connect(connect_host, request.port).await {
         Ok(remote) => remote,
         Err(error) => {
-            let _ = sock
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                .await;
+            if !connect_replied {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
             return Err(AetherError::Other(format!(
                 "{}:{}: {error}",
                 request.authority, request.port
@@ -2732,15 +4442,21 @@ where
             remote
                 .write_all(forwarded_head(line, &text).as_bytes())
                 .await?;
+            if !early.is_empty() {
+                remote.write_all(&early).await?;
+            }
         }
         None => {
-            sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await?;
+            if !connect_replied {
+                sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await?;
+                if !early.is_empty() {
+                    remote.write_all(&early).await?;
+                }
+            } else if !sniffed_head.is_empty() {
+                remote.write_all(&sniffed_head).await?;
+            }
         }
-    }
-
-    if !early.is_empty() {
-        remote.write_all(&early).await?;
     }
     remote.flush().await?;
 
@@ -2767,9 +4483,11 @@ pub fn parse_authority(raw: &str, default_port: u16) -> Option<(String, u16)> {
         if host.is_empty() {
             return None;
         }
-        let port = match tail.strip_prefix(':') {
-            Some(value) => value.parse().ok()?,
-            None => default_port,
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let value = tail.strip_prefix(':')?;
+            value.parse().ok()?
         };
         return Some((host.to_string(), port));
     }
@@ -2801,20 +4519,37 @@ pub fn parse_request_line(line: &str) -> Option<HttpRequestLine> {
         });
     }
 
-    let without_scheme = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("HTTP://"))?;
-    let (authority_part, path) = match without_scheme.find('/') {
+    if !target
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        return None;
+    }
+    let without_scheme = &target[7..];
+    let (authority_raw, tail) = match without_scheme.find(['/', '?', '#']) {
         Some(index) => (&without_scheme[..index], &without_scheme[index..]),
         None => (without_scheme, "/"),
     };
+    let authority_part = match authority_raw.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority_raw,
+    };
     let (authority, port) = parse_authority(authority_part, 80)?;
+    let path_without_frag = tail.split('#').next().unwrap_or(tail);
+    let rewritten_path = if path_without_frag.is_empty() {
+        "/".to_string()
+    } else if path_without_frag.starts_with('?') {
+        format!("/{path_without_frag}")
+    } else {
+        path_without_frag.to_string()
+    };
 
     Some(HttpRequestLine {
         method: method.clone(),
         authority,
         port,
-        rewritten: Some(format!("{method} {path} {version}\r\n")),
+        rewritten: Some(format!("{method} {rewritten_path} {version}\r\n")),
     })
 }
 
@@ -2829,29 +4564,66 @@ fn forwarded_head(line: &str, head: &str) -> String {
             .split_once(':')
             .map(|(name, _)| name.trim().to_string())
     };
-    let upgrades = fields.iter().any(|field| {
-        field.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("connection")
-                && value.to_ascii_lowercase().contains("upgrade")
-        })
-    });
-    if upgrades {
-        return format!("{line}{rest}");
+    let mut connection_tokens: Vec<String> = Vec::new();
+    let mut wants_upgrade = false;
+    let mut has_upgrade_header = false;
+    for field in &fields {
+        if let Some((name, value)) = field.split_once(':') {
+            let trimmed = name.trim();
+            if trimmed.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty() {
+                has_upgrade_header = true;
+            }
+            if trimmed.eq_ignore_ascii_case("connection") {
+                for tok in value.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if t == "upgrade" {
+                        wants_upgrade = true;
+                    }
+                    if !t.is_empty() {
+                        connection_tokens.push(t);
+                    }
+                }
+            }
+        }
     }
+    let upgrades = wants_upgrade && has_upgrade_header;
 
     let mut out = String::from(line);
     for field in fields {
-        let hop = field_name(field).is_some_and(|name| {
-            ["connection", "proxy-connection", "keep-alive"]
+        let Some(name) = field_name(field) else {
+            continue;
+        };
+        let is_proxy_hdr = name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("proxy-authenticate")
+            || name.eq_ignore_ascii_case("proxy-connection");
+        if is_proxy_hdr {
+            continue;
+        }
+        if upgrades {
+            out.push_str(field);
+            out.push_str("\r\n");
+            continue;
+        }
+        let protected = name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("host");
+        let standard_hop = ["connection", "keep-alive", "te"]
+            .iter()
+            .any(|hop| name.eq_ignore_ascii_case(hop));
+        let listed_hop = !protected
+            && connection_tokens
                 .iter()
-                .any(|hop| name.eq_ignore_ascii_case(hop))
-        });
-        if !hop {
+                .any(|tok| name.eq_ignore_ascii_case(tok));
+        if !standard_hop && !listed_hop {
             out.push_str(field);
             out.push_str("\r\n");
         }
     }
-    out.push_str("Connection: close\r\n\r\n");
+    if upgrades {
+        out.push_str("\r\n");
+    } else {
+        out.push_str("Connection: close\r\n\r\n");
+    }
     out
 }
 
@@ -2890,16 +4662,50 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
             Target::Ip(ip) => ip.to_string(),
         };
         match open_through_gateway(stack, proxy, &authority, port).await {
-            Ok(conn) => return Ok(conn),
-            Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
-                return Err(refused)
+            Ok(conn) => {
+                crate::proxy_guard::gateway_mark_healthy();
+                return Ok(conn);
             }
-            Err(e) => retire_gateway(&e.to_string()),
+            Err(AetherError::Socks(SocksError::GatewayNotAccepting(addr))) => {
+                retire_gateway(&SocksError::GatewayNotAccepting(addr).to_string());
+            }
+            Err(e) => return Err(e),
         }
     }
 
-    let ip = resolve(stack, target).await?;
-    let conn = stack.open_tcp(SocketAddr::new(ip, port)).await?;
+    let t_dns = std::time::Instant::now();
+    let ips = match resolve_all(stack, target).await {
+        Ok(ips) => ips,
+        Err(e) => {
+            if t_dns.elapsed() >= Duration::from_millis(800) {
+                stack.report_connect_stall();
+            }
+            return Err(e);
+        }
+    };
+    let route_set = routes();
+    let allowed_ips: Vec<IpAddr> = ips
+        .into_iter()
+        .filter(|&ip| {
+            route_set.decide_resolved_ip(ip, port, Some(crate::routing::TransportProto::Tcp))
+                != Action::Block
+        })
+        .collect();
+    if allowed_ips.is_empty() {
+        return Err(AetherError::Other(format!(
+            "resolved address for port {port} is blocked by routing rules"
+        )));
+    }
+    let t_tcp = std::time::Instant::now();
+    let conn = match open_tcp_happy_eyeballs(stack, &allowed_ips, port).await {
+        Ok(c) => c,
+        Err(e) => {
+            if t_tcp.elapsed() >= Duration::from_millis(800) {
+                stack.report_connect_stall();
+            }
+            return Err(e);
+        }
+    };
     let (sender, from_stack) = conn.into_split();
     Ok((sender, from_stack, Vec::new()))
 }
@@ -2910,8 +4716,65 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         .map_err(|_| {
             AetherError::Other("the client did not send a request head in time".into())
         })??;
+    if has_bare_cr_or_lf(&head) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head contained bare CR or LF".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&head).to_string();
-    let first_line = text.lines().next().unwrap_or_default();
+    if crate::proxy_guard::has_http_smuggling_headers(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http request head rejected by request smuggling guard".into(),
+        ));
+    }
+    let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
+    if let crate::proxy_guard::AuthPolicy::Required(ref cred) = crate::proxy_guard::auth_policy() {
+        if peer_ip.is_some_and(crate::proxy_guard::auth_rate_limited) {
+            let _ = sock
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        if !cred.verify_http_proxy_auth(&text) {
+            if let Some(ip) = peer_ip {
+                crate::proxy_guard::auth_record_failure(ip);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+        if let Some(ip) = peer_ip {
+            crate::proxy_guard::auth_record_success(ip);
+        }
+    } else if matches!(crate::proxy_guard::auth_policy(), crate::proxy_guard::AuthPolicy::Invalid) {
+        let _ = sock
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                  Proxy-Authenticate: Basic realm=\"Aether\"\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    } else if crate::proxy_guard::is_browser_cross_origin_http_proxy_request(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "http proxy rejected browser cross-origin request (set --proxy-auth if intended)".into(),
+        ));
+    }
+    let first_line = text.split("\r\n").next().unwrap_or_default();
 
     let request = match parse_request_line(first_line) {
         Some(value) => value,
@@ -2926,31 +4789,112 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
     };
 
     let target = match request.authority.parse::<IpAddr>() {
-        Ok(ip) => Target::Ip(ip),
+        Ok(ip) => match crate::local_dns::fakeip_lookup(ip) {
+            Some(domain) => Target::Domain(domain),
+            None => Target::Ip(ip),
+        },
         Err(_) => Target::Domain(request.authority.clone()),
     };
 
-    let channel = match routes().decide(host_of(&target), request.port) {
+    let mut connect_replied = false;
+    let mut sniffed_head = Vec::new();
+    let mut http_sniff_host: Option<String> = None;
+
+    if request.rewritten.is_none()
+        && matches!(target, Target::Ip(_))
+        && sniff_enabled()
+        && routes().has_domain_rules()
+    {
+        sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await?;
+        connect_replied = true;
+
+        let mut combined = early.clone();
+        if !read_sniff_head(&mut sock, &mut combined).await {
+            return Ok(());
+        }
+        if !combined.is_empty() {
+            http_sniff_host = crate::sniff::hostname(&combined);
+        }
+        sniffed_head = combined;
+    } else if request.rewritten.is_some()
+        && matches!(target, Target::Ip(_))
+        && routes().has_domain_rules()
+    {
+        // Plain-HTTP IP-literal requests still carry a Host header that domain block rules must see.
+        http_sniff_host = crate::sniff::hostname(&head);
+    }
+    let early = if connect_replied { Vec::new() } else { early };
+
+    let channel = match decide_route(routes(), &target, http_sniff_host.as_deref(), request.port) {
         Action::Block => {
             log::debug!("[route] block http {}:{}", request.authority, request.port);
-            let _ = sock
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                .await;
+            if !connect_replied {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
             return Ok(());
         }
         Action::Direct => {
-            log::debug!("[route] direct http {}:{}", request.authority, request.port);
-            return relay_http_direct(sock, &request, &head, &early).await;
-        }
-        Action::Proxy => match open_tunneled(&stack, target, request.port).await {
-            Ok(channel) => channel,
-            Err(error) => {
-                let _ = sock
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                    .await;
-                return Err(error);
+            let direct_host = match &target {
+                Target::Domain(domain) => domain.as_str(),
+                Target::Ip(_) => request.authority.as_str(),
+            };
+            log::debug!("[route] direct http {direct_host}:{}", request.port);
+            if connect_replied {
+                return handle_direct(sock, target, request.port, sniffed_head, true).await;
             }
-        },
+            return relay_http_direct(sock, direct_host, &request, &head, &early).await;
+        }
+        Action::Proxy => {
+            let t_open = std::time::Instant::now();
+            let opened = tokio::select! {
+                biased;
+                res = open_tunneled(&stack, target, request.port) => Some(res),
+                () = await_client_eof(&sock) => None,
+            };
+            match opened {
+                Some(Ok(channel)) => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "[http] connect {}:{} open_ms={}",
+                            request.authority,
+                            request.port,
+                            t_open.elapsed().as_millis()
+                        );
+                    }
+                    channel
+                }
+                Some(Err(error)) => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "[http] fail {}:{} open_ms={} err={error}",
+                            request.authority,
+                            request.port,
+                            t_open.elapsed().as_millis()
+                        );
+                    }
+                    if !connect_replied {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    return Err(error);
+                }
+                None => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "[http] cancelled {}:{} open_ms={}",
+                            request.authority,
+                            request.port,
+                            t_open.elapsed().as_millis()
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
     };
 
     let (sender, from_stack, leftover) = channel;
@@ -2960,7 +4904,7 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         .as_deref()
         .map(|line| forwarded_head(line, &text).into_bytes());
 
-    if request.rewritten.is_none() {
+    if request.rewritten.is_none() && !connect_replied {
         sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
     }
@@ -2973,6 +4917,9 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
             return Ok(());
         }
     }
+    if !sniffed_head.is_empty() && sender.send(sniffed_head).await.is_err() {
+        return Ok(());
+    }
     if !early.is_empty() && sender.send(early).await.is_err() {
         return Ok(());
     }
@@ -2983,6 +4930,7 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
 
 async fn relay_http_direct(
     mut sock: TcpStream,
+    host: &str,
     request: &HttpRequestLine,
     head: &[u8],
     early: &[u8],
@@ -2990,16 +4938,13 @@ async fn relay_http_direct(
     let client = sock.peer_addr()?.ip();
     let upstream = tokio::time::timeout(
         DIRECT_CONNECT_TIMEOUT,
-        connect_direct(&request.authority, request.port, client),
+        connect_direct(host, request.port, client),
     )
     .await
     .unwrap_or_else(|_| {
         Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!(
-                "direct connect to {}:{} timed out",
-                request.authority, request.port
-            ),
+            format!("direct connect to {host}:{} timed out", request.port),
         ))
     });
 
@@ -3166,6 +5111,89 @@ mod http_proxy_tests {
 
         let bare = parse_authority("[2606:4700::1]", 443).expect("parsed");
         assert_eq!(bare, ("2606:4700::1".to_string(), 443));
+        assert!(parse_authority("[2606:4700::1]garbage", 443).is_none());
+
+        let q =
+            parse_request_line("GET HtTp://user:pass@example.com?a=1 HTTP/1.1").expect("query url");
+        assert_eq!(q.authority, "example.com");
+        assert_eq!(q.port, 80);
+        assert_eq!(q.rewritten.as_deref(), Some("GET /?a=1 HTTP/1.1\r\n"));
+
+        let leak = "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\
+                    Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
+                    Connection: X-Custom-Hop\r\nX-Custom-Hop: secret\r\nTE: trailers\r\n\r\n";
+        let clean = forwarded_head("GET /a HTTP/1.1\r\n", leak);
+        assert!(!clean.contains("Proxy-Authorization"));
+        assert!(!clean.contains("X-Custom-Hop"));
+        assert!(!clean.contains("TE:"));
+
+        let upg = "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n\
+                   Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
+                   Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let clean_upg = forwarded_head("GET /ws HTTP/1.1\r\n", upg);
+        assert!(!clean_upg.contains("Proxy-Authorization"));
+        assert!(clean_upg.contains("Upgrade: websocket"));
+    }
+
+    #[test]
+    fn metadata_and_link_local_targets_are_blocked_for_remote_clients() {
+        let lan: std::net::IpAddr = "192.168.1.50".parse().unwrap();
+        let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(!super::direct_target_allowed(
+            lan,
+            "169.254.169.254".parse().unwrap()
+        ));
+        assert!(!super::direct_target_allowed(
+            lan,
+            "fe80::1".parse().unwrap()
+        ));
+        assert!(super::direct_target_allowed(
+            local,
+            "169.254.169.254".parse().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn socks5_rfc1929_auth_and_method_rejection_are_enforced() {
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_PROXY_AUTH", "admin:pass123");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let r1 = super::handshake(&mut s1).await;
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let r2 = super::handshake(&mut s2).await;
+            (r1.is_err(), r2.is_ok())
+        });
+
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        c1.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut rep1 = [0u8; 2];
+        c1.read_exact(&mut rep1).await.unwrap();
+        assert_eq!(rep1, [0x05, 0xff]);
+        drop(c1);
+
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        c2.write_all(&[0x05, 0x02, 0x00, 0x02]).await.unwrap();
+        let mut rep2 = [0u8; 2];
+        c2.read_exact(&mut rep2).await.unwrap();
+        assert_eq!(rep2, [0x05, 0x02]);
+        let mut auth = vec![0x01, 5];
+        auth.extend_from_slice(b"admin");
+        auth.push(7);
+        auth.extend_from_slice(b"pass123");
+        c2.write_all(&auth).await.unwrap();
+        let mut rep_auth = [0u8; 2];
+        c2.read_exact(&mut rep_auth).await.unwrap();
+        assert_eq!(rep_auth, [0x01, 0x00]);
+        drop(c2);
+
+        let (rejected, accepted) = srv.await.unwrap();
+        crate::settings::remove("AETHER_PROXY_AUTH");
+        assert!(rejected);
+        assert!(accepted);
     }
 
     #[test]
@@ -3182,8 +5210,129 @@ mod http_proxy_tests {
     fn a_malformed_line_is_rejected() {
         assert!(parse_request_line("").is_none());
         assert!(parse_request_line("CONNECT").is_none());
+        assert!(parse_authority("[2606:4700::1]garbage", 443).is_none());
+        assert!(parse_request_line("GET \u{FFFD}\u{FFFD}\u{FFFD} HTTP/1.1").is_none());
+    }
+
+    #[test]
+    fn mixed_case_userinfo_query_and_hop_headers_are_handled() {
+        let parsed = parse_request_line("GET HtTp://user:pass@example.com?a=1#frag HTTP/1.1")
+            .expect("parsed");
+        assert_eq!(parsed.authority, "example.com");
+        assert_eq!(parsed.port, 80);
+        assert_eq!(parsed.rewritten.as_deref(), Some("GET /?a=1 HTTP/1.1\r\n"));
+
+        let head = "GET http://example.com/u HTTP/1.1\r\nHost: example.com\r\n\
+                    Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
+                    Connection: X-Hop, Transfer-Encoding, Content-Length, Host\r\n\
+                    X-Hop: secret\r\nTE: trailers\r\nTransfer-Encoding: chunked\r\n\
+                    Content-Length: 5\r\n\r\n";
+        let clean = forwarded_head("GET /u HTTP/1.1\r\n", head);
+        assert!(!clean.contains("Proxy-Authorization"));
+        assert!(!clean.contains("X-Hop"));
+        assert!(!clean.contains("TE:"));
+        assert!(clean.contains("Transfer-Encoding: chunked"));
+        assert!(clean.contains("Content-Length: 5"));
+        assert!(clean.contains("Host: example.com"));
+
+        let upg = "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n\
+                   Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
+                   Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let clean_upg = forwarded_head("GET /ws HTTP/1.1\r\n", upg);
+        assert!(!clean_upg.contains("Proxy-Authorization"));
+        assert!(clean_upg.contains("Upgrade: websocket"));
+    }
+
+    #[tokio::test]
+    async fn socks5_greeting_rejects_unacceptable_methods_and_request_rejects_nonzero_rsv() {
+        let _options = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_PROXY_AUTH");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let client1 = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.expect("connect");
+            s.write_all(&[0x05, 0x01, 0x02]).await.expect("write");
+            let mut rep = [0u8; 2];
+            s.read_exact(&mut rep).await.expect("reply");
+            rep
+        });
+        let (mut server1, _) = listener.accept().await.expect("accept");
+        assert!(super::handshake(&mut server1).await.is_err());
+        assert_eq!(client1.await.expect("client1"), [0x05, 0xff]);
+
+        let client2 = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.expect("connect");
+            s.write_all(&[0x05, 0x01, 0x00]).await.expect("greet");
+            let mut rep = [0u8; 2];
+            s.read_exact(&mut rep).await.expect("reply");
+            assert_eq!(rep, [0x05, 0x00]);
+            s.write_all(&[0x05, 0x01, 0x01, 0x01, 1, 1, 1, 1, 0x00, 0x50])
+                .await
+                .expect("write");
+        });
+        let (mut server2, _) = listener.accept().await.expect("accept");
+        assert!(super::read_request(&mut server2).await.is_err());
+        client2.await.expect("client2");
+    }
+
+    #[tokio::test]
+    async fn handle_connect_does_not_double_reply_after_sniff_when_stack_fails() {
+        struct RouteGuard;
+        impl Drop for RouteGuard {
+            fn drop(&mut self) {
+                crate::settings::remove("AETHER_ROUTE_BLOCK");
+                super::reload_routes();
+            }
+        }
+
+        let _options = crate::tls::hold_options().await;
+        let _cleanup = RouteGuard;
+        crate::settings::set("AETHER_ROUTE_BLOCK", "blocked.example");
+        super::reload_routes();
+
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(1);
+        let (out_tx, _out_rx) = tokio::sync::mpsc::channel(1);
+        let stack = crate::netstack::spawn("172.16.0.2/32", "", 1280, in_rx, out_tx).unwrap();
+        // Closing inbound stops the netstack task so open_tcp fails deterministically.
+        drop(in_tx);
+        tokio::task::yield_now().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.expect("connect");
+            let mut first_reply = [0u8; 10];
+            s.read_exact(&mut first_reply).await.expect("initial reply");
+            assert_eq!(first_reply[0..2], [super::VER, super::REP_OK]);
+            // Send benign bytes so sniff finishes and routes to Action::Proxy -> stack.open_tcp fails.
+            s.write_all(b"GET / HTTP/1.1\r\nHost: ok.example\r\n\r\n")
+                .await
+                .expect("write");
+            let mut trailing = Vec::new();
+            s.read_to_end(&mut trailing).await.expect("eof");
+            trailing
+        });
+
+        let (server, _) = listener.accept().await.expect("accept");
+        let _ = super::handle_connect(
+            server,
+            stack,
+            super::Target::Ip("93.184.216.34".parse().unwrap()),
+            80,
+        )
+        .await;
+
+        let trailing = client.await.expect("client");
+        assert!(
+            trailing.is_empty(),
+            "must not inject a second SOCKS5 reply after sniff already replied: {trailing:?}"
+        );
     }
 }
+
+#[cfg(test)]
+static GATEWAY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[cfg(test)]
 mod sniff_route_tests {
@@ -3256,12 +5405,12 @@ mod sniff_route_tests {
         });
 
         let (mut server, _) = listener.accept().await.unwrap();
-        let head = read_sniff_head(&mut server).await;
+        let mut head = Vec::new();
+        let ok = read_sniff_head(&mut server, &mut head).await;
         crate::settings::remove("AETHER_ROUTE_SNIFF_MS");
 
-        assert_eq!(
-            head,
-            Some(Vec::new()),
+        assert!(
+            ok && head.is_empty(),
             "a client that waits for a greeting must not be treated as gone"
         );
         quiet.abort();
@@ -3278,7 +5427,40 @@ mod sniff_route_tests {
         });
 
         let (mut server, _) = listener.accept().await.unwrap();
-        assert_eq!(read_sniff_head(&mut server).await, None);
+        let mut head = Vec::new();
+        assert!(!read_sniff_head(&mut server, &mut head).await);
+    }
+
+    #[test]
+    fn http_head_rejects_bare_lf_cr_fake_upgrade_and_gateway_crlf_authority() {
+        assert!(!has_bare_cr_or_lf(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        ));
+        assert!(has_bare_cr_or_lf(
+            b"GET http://example.com/ HTTP/1.1\r\nX-Foo: a\nProxy-Authorization: Basic secret\r\n\r\n"
+        ));
+        assert!(has_bare_cr_or_lf(
+            b"GET http://example.com/ HTTP/1.1\r\nX-Foo: a\rProxy-Authorization: Basic secret\r\n\r\n"
+        ));
+
+        // Connection: Upgrade without an Upgrade header must still strip hop-by-hop headers.
+        let fake_upgrade = "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, Keep-Alive\r\nKeep-Alive: timeout=5\r\n\r\n";
+        let forwarded = forwarded_head("GET / HTTP/1.1\r\n", fake_upgrade);
+        assert!(forwarded.contains("Connection: close\r\n"), "{forwarded}");
+        assert!(!forwarded.contains("Keep-Alive:"), "{forwarded}");
+
+        // Genuine WebSocket upgrade preserves Upgrade + Connection: Upgrade.
+        let real_upgrade = "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let forwarded_ws = forwarded_head("GET /ws HTTP/1.1\r\n", real_upgrade);
+        assert!(forwarded_ws.contains("Upgrade: websocket\r\n"), "{forwarded_ws}");
+        assert!(forwarded_ws.contains("Connection: Upgrade\r\n"), "{forwarded_ws}");
+
+        assert!(valid_gateway_authority("example.com"));
+        assert!(valid_gateway_authority("2606:4700::1"));
+        assert!(!valid_gateway_authority(""));
+        assert!(!valid_gateway_authority("evil.com\r\nX-Inject: 1"));
+        assert!(!valid_gateway_authority("evil.com HTTP/1.1"));
+        assert!(!valid_gateway_authority("evil.com/admin"));
     }
 
     #[test]
@@ -3292,5 +5474,315 @@ mod sniff_route_tests {
         crate::settings::set("AETHER_ROUTE_SNIFF", "1");
         assert!(sniff_enabled());
         crate::settings::remove("AETHER_ROUTE_SNIFF");
+    }
+
+    #[tokio::test]
+    async fn psiphon_socks5_forward_applies_direct_block_and_proxy_routes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _options = crate::tls::hold_options().await;
+
+        // Local direct target server (echoes "DIRECT:" + payload).
+        let direct_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_srv.local_addr().unwrap();
+        let direct_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(b"DIR:").await;
+                        let _ = s.write_all(&buf).await;
+                    }
+                });
+            }
+        });
+
+        // Mock Psiphon upstream SOCKS5 server (counts hits and echoes "UP:" + payload).
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+        let upstream_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_srv.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream_srv.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut greet = [0u8; 3];
+                    if s.read_exact(&mut greet).await.is_err() {
+                        return;
+                    }
+                    let _ = s.write_all(&[0x05, 0x00]).await;
+                    let mut hdr = [0u8; 4];
+                    if s.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let skip = match hdr[3] {
+                        0x01 => 6,
+                        0x04 => 18,
+                        0x03 => {
+                            let mut n = [0u8; 1];
+                            if s.read_exact(&mut n).await.is_err() {
+                                return;
+                            }
+                            n[0] as usize + 2
+                        }
+                        _ => return,
+                    };
+                    let mut rest = vec![0u8; skip];
+                    if s.read_exact(&mut rest).await.is_err() {
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = s
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await;
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(b"UP_:").await;
+                        let _ = s.write_all(&buf).await;
+                    }
+                });
+            }
+        });
+
+        crate::settings::set("AETHER_ROUTE_DIRECT", "127.0.0.1");
+        crate::settings::set("AETHER_ROUTE_BLOCK", "blocked.example");
+        crate::settings::remove("AETHER_PROXY_AUTH");
+        crate::routing::reload();
+
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let fwd_task = tokio::spawn(forward(front, "psiphon socks5", upstream_addr));
+
+        // 1. Direct target -> hits direct_srv directly, upstream_hits remains 0.
+        {
+            let mut c = TcpStream::connect(front_addr).await.unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x00]);
+            let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+            req.extend_from_slice(&direct_addr.port().to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+            c.write_all(b"ping").await.unwrap();
+            let mut out = [0u8; 8];
+            c.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"DIR:ping");
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Blocked domain -> REP_NOT_ALLOWED (0x02), upstream_hits remains 0.
+        {
+            let mut c = TcpStream::connect(front_addr).await.unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            let host = b"blocked.example";
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+            req.extend_from_slice(host);
+            req.extend_from_slice(&443u16.to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], REP_NOT_ALLOWED);
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+        }
+
+        // 3. Proxied domain -> forwarded through mock upstream SOCKS5, upstream_hits == 1.
+        {
+            let mut c = TcpStream::connect(front_addr).await.unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            let host = b"proxied.example";
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+            req.extend_from_slice(host);
+            req.extend_from_slice(&443u16.to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+            c.write_all(b"pong").await.unwrap();
+            let mut out = [0u8; 8];
+            c.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"UP_:pong");
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        }
+
+        fwd_task.abort();
+        direct_task.abort();
+        upstream_task.abort();
+        crate::settings::remove("AETHER_ROUTE_DIRECT");
+        crate::settings::remove("AETHER_ROUTE_BLOCK");
+        crate::routing::reload();
+    }
+
+    #[tokio::test]
+    async fn psiphon_http_forward_enforces_routes_and_auth_and_strips_credentials() {
+        let _options = crate::tls::hold_options().await;
+
+        let direct_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_srv.local_addr().unwrap();
+        let direct_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_srv.accept().await {
+                tokio::spawn(async move {
+                    let _ = read_head(&mut s).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nDIRECT")
+                        .await;
+                });
+            }
+        });
+
+        let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured);
+        let upstream_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_srv.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream_srv.accept().await {
+                let cap = Arc::clone(&captured_clone);
+                tokio::spawn(async move {
+                    if let Ok((head, _)) = read_head(&mut s).await {
+                        *cap.lock().await = String::from_utf8_lossy(&head).to_string();
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nUPSTREAM")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        crate::settings::set("AETHER_ROUTE_DIRECT", "127.0.0.1");
+        crate::settings::set("AETHER_ROUTE_BLOCK", "blocked.example");
+        crate::settings::set("AETHER_PROXY_AUTH", "alice:secret");
+        crate::routing::reload();
+
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let fwd_task = tokio::spawn(forward(front, "psiphon http proxy", upstream_addr));
+
+        // 1. Missing Proxy-Authorization -> 407.
+        {
+            let mut c = TcpStream::connect(front_addr).await.unwrap();
+            c.write_all(b"GET http://proxied.example/ HTTP/1.1\r\nHost: proxied.example\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 407"));
+        }
+
+        // Basic base64("alice:secret") = "YWxpY2U6c2VjcmV0"
+        let auth_hdr = "Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n";
+
+        // 2. Blocked host -> 403.
+        {
+            let mut c = TcpStream::connect(front_addr).await.unwrap();
+            let req = format!(
+                "GET http://blocked.example/ HTTP/1.1\r\nHost: blocked.example\r\n{auth_hdr}\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403"));
+        }
+
+        // 3. Direct target -> hits direct_srv directly.
+        {
+            let mut c = TcpStream::connect(front_addr).await.unwrap();
+            let req = format!(
+                "GET http://127.0.0.1:{}/test HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_hdr}\r\n",
+                direct_addr.port(),
+                direct_addr.port()
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp).ends_with("DIRECT"));
+        }
+
+        // 4. Proxied target -> reaches upstream with Proxy-Authorization stripped & Connection: close.
+        {
+            let mut c = TcpStream::connect(front_addr).await.unwrap();
+            let req = format!(
+                "GET http://proxied.example/ok HTTP/1.1\r\nHost: proxied.example\r\n\
+                 Proxy-Connection: keep-alive\r\n{auth_hdr}\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp).ends_with("UPSTREAM"));
+            let seen = captured.lock().await.clone();
+            assert!(!seen.contains("Proxy-Authorization"), "credentials leaked: {seen}");
+            assert!(seen.contains("Connection: close"), "missing Connection: close: {seen}");
+        }
+
+        fwd_task.abort();
+        direct_task.abort();
+        upstream_task.abort();
+        crate::settings::remove("AETHER_ROUTE_DIRECT");
+        crate::settings::remove("AETHER_ROUTE_BLOCK");
+        crate::settings::remove("AETHER_PROXY_AUTH");
+        crate::routing::reload();
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_races_past_two_blackholed_ips_to_third() {
+        let ips: Vec<IpAddr> = vec![
+            "192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+            "192.0.2.3".parse().unwrap(),
+        ];
+        let started = tokio::time::Instant::now();
+        let winner = race_happy_eyeballs(
+            &ips,
+            Duration::from_millis(40),
+            Duration::from_secs(2),
+            |ip| async move {
+                if ip == "192.0.2.3".parse::<IpAddr>().unwrap() {
+                    Ok(ip)
+                } else {
+                    std::future::pending::<Result<IpAddr>>().await
+                }
+            },
+        )
+        .await
+        .expect("third IP should win even when first two blackhole");
+        assert_eq!(winner, "192.0.2.3".parse::<IpAddr>().unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "must stagger to third IP without waiting on blackholed attempts"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_client_eof_cancels_on_close_and_preserves_pipelined_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Case 1: client closes immediately -> await_client_eof resolves promptly.
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let client = client.unwrap();
+        let (server, _) = server.unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), await_client_eof(&server))
+            .await
+            .expect("closed client must trigger EOF promptly");
+
+        // Case 2: client pipelines bytes -> await_client_eof stays pending and leaves bytes unread.
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), await_client_eof(&server))
+                .await
+                .is_err(),
+            "pipelined unread bytes must not cancel connect"
+        );
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET ");
     }
 }

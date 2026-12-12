@@ -3,8 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
 use super::{
-    count_tunnel_end, edge_network, exit_policy_guard, masque_tunnel_mtu, noize_config,
-    verified_scan_selected, Listeners, TunnelError, TUNNEL_MTU,
+    count_tunnel_end, edge_prefix, exit_policy_guard, masque_tunnel_mtu, noize_config,
+    verified_scan_selected, Listeners, TunnelError,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::mim_endpoints_from_env;
@@ -16,7 +16,7 @@ use crate::prompt::{select_ip_version, select_scan_mode_str, MIM_MANUAL_TIP};
 use crate::relay::{join_outcome, spawn_tcp_forwarder, spawn_udp_forwarder, TaskGuard};
 use crate::{account, exitloc, masque_h2, prober, quic, tls};
 
-const MASQUE_DATAGRAM_OVERHEAD: usize = quic::MAX_DATAGRAM_SIZE - TUNNEL_MTU;
+const MASQUE_DATAGRAM_OVERHEAD: usize = 70;
 
 fn mim_inner_budget(outer_mtu: usize, inner_peer: SocketAddr, h2: bool) -> (usize, usize) {
     if h2 {
@@ -49,7 +49,7 @@ fn masque_verified_ladder(outer: SocketAddr, count: usize) -> Vec<SocketAddr> {
 
     let mut out: Vec<SocketAddr> = Vec::new();
     let mut seen: HashSet<SocketAddr> = HashSet::new();
-    let outer_network = edge_network(outer.ip());
+    let outer_network = edge_prefix(outer.ip());
 
     let verified: Vec<IpAddr> = prober::MASQUE_VERIFIED_GATEWAYS
         .iter()
@@ -66,7 +66,7 @@ fn masque_verified_ladder(outer: SocketAddr, count: usize) -> Vec<SocketAddr> {
 
     for ip in verified
         .iter()
-        .filter(|ip| edge_network(**ip) != outer_network)
+        .filter(|ip| edge_prefix(**ip) != outer_network)
     {
         push(&mut out, &mut seen, *ip, MASQUE_INNER_PORT);
     }
@@ -149,6 +149,10 @@ fn sibling_candidates(outer: SocketAddr, count: usize) -> Vec<SocketAddr> {
     out
 }
 
+fn mim_inner_h2(outer_h2: bool) -> bool {
+    outer_h2 && !crate::settings::flag("AETHER_MIM_INNER_H3")
+}
+
 async fn run_masque_in_masque(
     primary: &account::Identity,
     secondary: &account::Identity,
@@ -171,29 +175,33 @@ async fn run_masque_in_masque(
             mtu: outer_mtu,
             datagram: quic::MAX_DATAGRAM_SIZE,
             version_bait: true,
+            fragment: true,
             startup: masque_startup_timeout(),
             label: "outer",
+            tun: None,
         },
     )
     .await?;
 
     let mut chosen: Option<(SocketAddr, MasqueHop, TaskGuard)> = None;
+    let inner_h2 = mim_inner_h2(h2);
 
     for inner_peer in inner_peers
         .iter()
         .copied()
         .filter(|candidate| candidate.ip() != peer.ip())
     {
-        let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, inner_peer, h2);
+        let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, inner_peer, inner_h2);
+        let headers = if inner_peer.is_ipv4() { 28 } else { 48 };
 
-        if !h2 && inner_datagram + 28 > outer_mtu {
+        if !inner_h2 && inner_datagram + headers > outer_mtu {
             log::warn!(
                 "[-] the outer link carries {outer_mtu} bytes, too little for an inner quic \
                  datagram; raise AETHER_MASQUE_MTU or use --h2 for both hops"
             );
         }
 
-        let (forwarder, forwarder_guard) = if h2 {
+        let (forwarder, forwarder_guard) = if inner_h2 {
             spawn_tcp_forwarder(&outer.stack, inner_peer).await?
         } else {
             spawn_udp_forwarder(&outer.stack, inner_peer).await?
@@ -207,13 +215,15 @@ async fn run_masque_in_masque(
             Hop {
                 peer: forwarder,
                 ech: None,
-                noize: noize_config(),
-                h2,
+                noize: crate::noize::NoizeConfig::off(),
+                h2: inner_h2,
                 mtu: inner_mtu,
                 datagram: inner_datagram,
                 version_bait: false,
+                fragment: false,
                 startup: mim_inner_startup(),
                 label: "inner",
+                tun: listeners.tun(),
             },
         )
         .await
@@ -235,6 +245,10 @@ async fn run_masque_in_masque(
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&inner.stack, &policy, "masque-in-masque").await?;
+
+    if let Some(ref tun_guard) = inner.tun_guard {
+        tun_guard.activate_routes(peer.ip())?;
+    }
 
     log::info!("[+] masque-in-masque ready: {peer} (outer) and {inner_peer} (inner)");
 
@@ -285,24 +299,20 @@ pub(crate) async fn run_mim(
     }
 
     let mut outer_peer = pinned.outer;
-    let mut inner_peer = pinned.inner;
+    let inner_peer = pinned.inner;
     let mut consecutive_fails: u32 = 0;
     let mut scan_settings: Option<(String, prober::IpScan)> = None;
+    let mut cooldown = crate::watchdog::PeerCooldown::from_env();
+    let mut backoff = crate::watchdog::ReconnectBackoff::new(masque_reconnect_delay());
     const MAX_CONSECUTIVE_FAILS: u32 = 2;
 
     loop {
         if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
             if pinned.outer.is_none() {
                 if let Some(peer) = outer_peer.take() {
+                    cooldown.ban(peer.ip());
                     log::warn!(
-                        "[-] outer edge {peer} failed {consecutive_fails} times in a row; rescanning"
-                    );
-                }
-            }
-            if pinned.inner.is_none() {
-                if let Some(peer) = inner_peer.take() {
-                    log::warn!(
-                        "[-] inner edge {peer} failed {consecutive_fails} times in a row; trying another"
+                        "[-] outer edge {peer} failed {consecutive_fails} times in a row; blacklisting and rescanning"
                     );
                 }
             }
@@ -321,13 +331,15 @@ pub(crate) async fn run_mim(
                     }
                 };
 
-                let avoid: HashSet<IpAddr> =
-                    pinned.inner.map(|peer| peer.ip()).into_iter().collect();
+                let mut avoid: HashSet<IpAddr> = cooldown.active_set();
+                if let Some(peer) = pinned.inner {
+                    avoid.insert(peer.ip());
+                }
                 match hunt_masque_peer(&primary, &mode_str, ip, &avoid).await {
                     Ok(peer) => peer,
                     Err(e) => {
                         log::warn!("[-] no usable MASQUE gateway found: {e}; rescanning shortly");
-                        tokio::time::sleep(masque_reconnect_delay()).await;
+                        tokio::time::sleep(backoff.next_delay()).await;
                         continue;
                     }
                 }
@@ -363,16 +375,21 @@ pub(crate) async fn run_mim(
             Ok(()) => log::warn!("[-] masque-in-masque tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] masque-in-masque tunnel ended: {e}; reconnecting"),
         }
-        consecutive_fails = count_tunnel_end(consecutive_fails, started.elapsed());
+        let lasted = started.elapsed();
+        consecutive_fails = count_tunnel_end(consecutive_fails, lasted);
+        crate::control::inc_reconnects();
+        if consecutive_fails == 0 {
+            backoff.reset();
+        }
 
-        tokio::time::sleep(masque_reconnect_delay()).await;
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modes::H2_TUNNEL_MTU;
+    use crate::modes::{H2_TUNNEL_MTU, TUNNEL_MTU};
 
     #[test]
     fn an_inner_quic_datagram_fits_inside_the_outer_link() {
@@ -462,8 +479,8 @@ mod tests {
 
         let first = candidates[0];
         assert_ne!(
-            edge_network(first.ip()),
-            edge_network(outer.ip()),
+            edge_prefix(first.ip()),
+            edge_prefix(outer.ip()),
             "the first inner candidate must leave the outer range"
         );
 
@@ -501,5 +518,23 @@ mod tests {
         assert!(candidates
             .iter()
             .all(|candidate| candidate.ip() != outer.ip()));
+    }
+
+    #[tokio::test]
+    async fn mim_inner_h3_overrides_inner_hop_when_outer_is_h2() {
+        let _options = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_MIM_INNER_H3");
+        assert!(!mim_inner_h2(false));
+        assert!(mim_inner_h2(true));
+
+        crate::settings::set("AETHER_MIM_INNER_H3", "1");
+        assert!(!mim_inner_h2(false));
+        assert!(!mim_inner_h2(true));
+
+        let v4_peer: SocketAddr = "162.159.198.2:443".parse().unwrap();
+        let (dgram_h3, mtu_h3) = mim_inner_budget(1400, v4_peer, mim_inner_h2(true));
+        assert!(dgram_h3 + 28 <= 1400 && mtu_h3 < dgram_h3);
+
+        crate::settings::remove("AETHER_MIM_INNER_H3");
     }
 }

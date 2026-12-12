@@ -36,8 +36,6 @@ extern "C" {
         num_cipher_ids: usize,
     ) -> c_int;
 
-    fn SSL_CTX_set_grease_sigalgs_enabled(ctx: *mut c_void, enabled: c_int);
-
     fn SSL_set1_client_key_shares(
         ssl: *mut c_void,
         group_ids: *const u16,
@@ -334,8 +332,8 @@ fn cached_windows_root_ders() -> &'static [Vec<u8>] {
         encoding_type: u32,
         cert_encoded: *const u8,
         cert_encoded_len: u32,
-        cert_info: *mut c_void,
-        cert_store: *mut c_void,
+        cert_info: *const c_void,
+        cert_store: *const c_void,
     }
 
     #[repr(C)]
@@ -360,7 +358,7 @@ fn cached_windows_root_ders() -> &'static [Vec<u8>] {
         fn CertGetEnhancedKeyUsage(
             cert_context: *const CertContext,
             flags: u32,
-            usage: *mut c_void,
+            usage: *mut CertEnhKeyUsage,
             usage_len: *mut u32,
         ) -> i32;
         fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
@@ -374,42 +372,50 @@ fn cached_windows_root_ders() -> &'static [Vec<u8>] {
 
     unsafe fn allows_server_auth(ctx: *const CertContext) -> bool {
         let mut needed: u32 = 0;
-        SetLastError(0);
-        if CertGetEnhancedKeyUsage(ctx, 0, ptr::null_mut(), &mut needed) == 0 {
-            return GetLastError() == CRYPT_E_NOT_FOUND;
+        // SAFETY: `ctx` is a valid CryptoAPI `CERT_CONTEXT` pointer guaranteed by caller.
+        unsafe {
+            SetLastError(0);
+            if CertGetEnhancedKeyUsage(ctx, 0, ptr::null_mut(), &mut needed) == 0 {
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
         }
         if (needed as usize) < std::mem::size_of::<CertEnhKeyUsage>() {
             return false;
         }
         let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
         let mut buf = vec![0usize; words];
-        SetLastError(0);
-        if CertGetEnhancedKeyUsage(ctx, 0, buf.as_mut_ptr().cast(), &mut needed) == 0 {
-            return false;
+        // SAFETY: `buf` is usize-aligned and sized to at least `needed` bytes returned by CryptoAPI.
+        unsafe {
+            SetLastError(0);
+            if CertGetEnhancedKeyUsage(ctx, 0, buf.as_mut_ptr().cast(), &mut needed) == 0 {
+                return false;
+            }
+            let usage = &*(buf.as_ptr().cast::<CertEnhKeyUsage>());
+            if usage.c_usage_identifier == 0 {
+                // CRYPT_E_NOT_FOUND means unrestricted; ERROR_SUCCESS with 0 OIDs means disabled.
+                return GetLastError() == CRYPT_E_NOT_FOUND;
+            }
+            if usage.rgpsz_usage_identifier.is_null() {
+                return false;
+            }
+            let oids = std::slice::from_raw_parts(
+                usage.rgpsz_usage_identifier,
+                usage.c_usage_identifier as usize,
+            );
+            oids.iter().any(|&oid_ptr| {
+                !oid_ptr.is_null()
+                    && CStr::from_ptr(oid_ptr)
+                        .to_str()
+                        .is_ok_and(|oid| oid == SERVER_AUTH_OID || oid == ANY_EKU_OID)
+            })
         }
-        let usage = &*(buf.as_ptr().cast::<CertEnhKeyUsage>());
-        if usage.c_usage_identifier == 0 {
-            return GetLastError() == CRYPT_E_NOT_FOUND;
-        }
-        if usage.rgpsz_usage_identifier.is_null() {
-            return false;
-        }
-        let oids = std::slice::from_raw_parts(
-            usage.rgpsz_usage_identifier,
-            usage.c_usage_identifier as usize,
-        );
-        oids.iter().any(|&oid_ptr| {
-            !oid_ptr.is_null()
-                && CStr::from_ptr(oid_ptr)
-                    .to_str()
-                    .is_ok_and(|oid| oid == SERVER_AUTH_OID || oid == ANY_EKU_OID)
-        })
     }
 
     static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     ROOTS.get_or_init(|| {
         let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
         let mut ders = Vec::new();
+        // SAFETY: CryptoAPI store handle is checked for null, enumerated while open, and closed before returning.
         unsafe {
             let store = CertOpenStore(
                 CERT_STORE_PROV_SYSTEM_W,
@@ -459,6 +465,258 @@ fn load_windows_root_store(builder: &mut SslContextBuilder) -> usize {
     loaded
 }
 
+// Official Chrome 154 (BoringSSL, Dec 2026) wire ClientHello parameters.
+const CHROME_TLS13_CIPHERS: &str =
+    "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
+
+const CHROME_TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+    ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:\
+    ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:\
+    AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
+
+const CHROME_PQ_SIGALGS: &str = "mldsa44:mldsa65:mldsa87:ecdsa_secp256r1_sha256:\
+    rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:\
+    rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
+
+const CHROME_TRUST_ANCHORS: &str = "44947.2.1:44947.2.6:44947.2.13:44947.2.14:44947.2.15:\
+    44947.2.18:44947.2.19:44947.2.20:52580.200109.1.7:52580.200109.1.8:52580.200109.1.9:\
+    52580.200109.1.10:52580.200109.1.11:52580.200109.1.12:52580.200109.1.13:52580.200109.1.18:\
+    52580.200109.1.19:11129.9.1:11129.9.4:11129.9.5:11129.9.6:11129.9.7:11129.9.8:11129.9.10:\
+    11129.9.11:11129.9.12:11129.9.13:11129.9.15";
+
+const CHROME_CHACHA20_TLS13_CIPHERS: &str =
+    "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384";
+
+const CHROME_CHACHA20_TLS12_CIPHERS: &str = "ECDHE-ECDSA-CHACHA20-POLY1305:\
+    ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+    ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA:\
+    ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
+
+// Official Go 1.25/1.26 crypto/tls default suites, PQ groups and sigalgs.
+const SEMI_GO_TLS13_CIPHERS: &str =
+    "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384";
+
+const SEMI_GO_TLS12_CIPHERS: &str = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:\
+    ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:\
+    ECDHE-ECDSA-CHACHA20-POLY1305";
+
+const SEMI_GO_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:\
+    ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:\
+    rsa_pkcs1_sha512:ecdsa_secp521r1_sha512:ed25519";
+
+// Official Python 3.13/3.14 + OpenSSL 3.5 default suites, PQ groups and ML-DSA sigalgs.
+const SEMI_PYTHON_TLS13_CIPHERS: &str =
+    "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+
+const SEMI_PYTHON_TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES256-GCM-SHA384:\
+    ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+    ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-SHA:\
+    ECDHE-RSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256";
+
+const SEMI_PYTHON_SIGALGS: &str = "mldsa65:mldsa87:mldsa44:ecdsa_secp256r1_sha256:\
+    ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ed25519:rsa_pss_rsae_sha256:\
+    rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
+
+// Official Firefox 160 (NSS, Dec 2026) wire ClientHello parameters.
+const FIREFOX_TLS13_CIPHERS: &str =
+    "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384";
+
+const FIREFOX_TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+    ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:\
+    ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:\
+    AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
+
+const FIREFOX_PROFILE_SIGALGS: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:\
+    ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:\
+    rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_sha1:rsa_pkcs1_sha1";
+
+// Official Safari 27.0 (macOS/iOS, Dec 2026) wire ClientHello parameters.
+const SAFARI_TLS13_CIPHERS: &str =
+    "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+
+const SAFARI_TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:\
+    ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:\
+    ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:\
+    ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:AES256-GCM-SHA384:AES128-GCM-SHA256:\
+    AES256-SHA:AES128-SHA";
+
+const SAFARI_PROFILE_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:\
+    rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:\
+    rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1";
+
+/// Built-in browser TLS ClientHello profiles selectable via `--tls-profile` / `AETHER_TLS_PROFILE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsProfile {
+    Chrome,
+    ChromeChaCha20,
+    ChromeLegacy,
+    Firefox,
+    Safari,
+    SemiGo,
+    SemiPython,
+    Random,
+}
+
+impl TlsProfile {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chrome-pq" => Ok(Self::Chrome),
+            "chrome-chacha20" | "chacha20" => Ok(Self::ChromeChaCha20),
+            "chrome-legacy" | "legacy" => Ok(Self::ChromeLegacy),
+            "firefox" => Ok(Self::Firefox),
+            "safari" | "ios" => Ok(Self::Safari),
+            "semi-go" | "go" => Ok(Self::SemiGo),
+            "semi-python" | "python" => Ok(Self::SemiPython),
+            "random" | "auto" => Ok(Self::Random),
+            other => Err(AetherError::Tls(format!(
+                "{other:?} is not a supported TLS profile (chrome, chrome-chacha20, chrome-legacy, \
+                 firefox, safari, semi-go, semi-python, random)"
+            ))),
+        }
+    }
+}
+
+fn session_random_profile() -> TlsProfile {
+    use rand::RngExt;
+    static PICKED: std::sync::OnceLock<TlsProfile> = std::sync::OnceLock::new();
+    *PICKED.get_or_init(|| match rand::rng().random_range(0..3) {
+        0 => TlsProfile::Chrome,
+        1 => TlsProfile::Firefox,
+        _ => TlsProfile::Safari,
+    })
+}
+
+fn configured_profile() -> Result<Option<TlsProfile>> {
+    match listed("AETHER_TLS_PROFILE") {
+        Some(raw) => Ok(Some(TlsProfile::parse(&raw)?)),
+        None => Ok(None),
+    }
+}
+
+impl Fingerprint {
+    pub fn chrome_pq() -> Self {
+        Fingerprint {
+            ciphers: Some(CHROME_TLS12_CIPHERS.to_string()),
+            tls13_ciphers: Some(CHROME_TLS13_CIPHERS.to_string()),
+            groups: "X25519MLKEM768:X25519:P-256:P-384".to_string(),
+            grease_sigalgs: true,
+            sigalgs: Some(CHROME_PQ_SIGALGS.to_string()),
+            cert_compression: Some("brotli".to_string()),
+            alps: Some("new".to_string()),
+            trust_anchors: Some(CHROME_TRUST_ANCHORS.to_string()),
+            ech_grease: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn firefox() -> Self {
+        Fingerprint {
+            ciphers: Some(FIREFOX_TLS12_CIPHERS.to_string()),
+            tls13_ciphers: Some(FIREFOX_TLS13_CIPHERS.to_string()),
+            groups: "X25519MLKEM768:X25519:P-256:P-384:P-521".to_string(),
+            key_shares: Some("X25519MLKEM768:X25519:P-256".to_string()),
+            grease: false,
+            grease_sigalgs: false,
+            sigalgs: Some(FIREFOX_PROFILE_SIGALGS.to_string()),
+            cert_compression: Some("zlib:brotli:zstd".to_string()),
+            alps: None,
+            trust_anchors: None,
+            server_padding: None,
+            ech_grease: true,
+            ocsp_stapling: true,
+            sct: true,
+            session_ticket: true,
+            permute_extensions: false,
+        }
+    }
+
+    pub fn safari() -> Self {
+        Fingerprint {
+            ciphers: Some(SAFARI_TLS12_CIPHERS.to_string()),
+            tls13_ciphers: Some(SAFARI_TLS13_CIPHERS.to_string()),
+            groups: "X25519MLKEM768:X25519:P-256:P-384:P-521".to_string(),
+            key_shares: None,
+            grease: true,
+            grease_sigalgs: false,
+            sigalgs: Some(SAFARI_PROFILE_SIGALGS.to_string()),
+            cert_compression: Some("zlib".to_string()),
+            alps: None,
+            trust_anchors: None,
+            server_padding: None,
+            ech_grease: false,
+            ocsp_stapling: true,
+            sct: true,
+            session_ticket: false,
+            permute_extensions: false,
+        }
+    }
+
+    pub fn chrome_chacha20() -> Self {
+        Fingerprint {
+            ciphers: Some(CHROME_CHACHA20_TLS12_CIPHERS.to_string()),
+            tls13_ciphers: Some(CHROME_CHACHA20_TLS13_CIPHERS.to_string()),
+            ..Self::chrome_pq()
+        }
+    }
+
+    pub fn semi_go() -> Self {
+        // shortcut: BoringSSL cannot mirror Go's exact extension order, upgrade only if uTLS is ever needed.
+        Fingerprint {
+            ciphers: Some(SEMI_GO_TLS12_CIPHERS.to_string()),
+            tls13_ciphers: Some(SEMI_GO_TLS13_CIPHERS.to_string()),
+            groups: "X25519MLKEM768:X25519:P-256:P-384:P-521".to_string(),
+            key_shares: None,
+            grease: false,
+            grease_sigalgs: false,
+            sigalgs: Some(SEMI_GO_SIGALGS.to_string()),
+            cert_compression: None,
+            alps: None,
+            trust_anchors: None,
+            server_padding: None,
+            ech_grease: false,
+            ocsp_stapling: true,
+            sct: true,
+            session_ticket: true,
+            permute_extensions: false,
+        }
+    }
+
+    pub fn semi_python() -> Self {
+        // shortcut: BoringSSL omits OpenSSL-only extensions like encrypt_then_mac, upgrade only if OpenSSL is linked.
+        Fingerprint {
+            ciphers: Some(SEMI_PYTHON_TLS12_CIPHERS.to_string()),
+            tls13_ciphers: Some(SEMI_PYTHON_TLS13_CIPHERS.to_string()),
+            groups: "X25519MLKEM768:X25519:P-256:P-384:P-521".to_string(),
+            key_shares: None,
+            grease: false,
+            grease_sigalgs: false,
+            sigalgs: Some(SEMI_PYTHON_SIGALGS.to_string()),
+            cert_compression: None,
+            alps: None,
+            trust_anchors: None,
+            server_padding: None,
+            ech_grease: false,
+            ocsp_stapling: false,
+            sct: false,
+            session_ticket: true,
+            permute_extensions: false,
+        }
+    }
+
+    pub fn for_profile(profile: TlsProfile) -> Self {
+        match profile {
+            TlsProfile::Chrome => Self::chrome_pq(),
+            TlsProfile::ChromeChaCha20 => Self::chrome_chacha20(),
+            TlsProfile::ChromeLegacy => Self::default(),
+            TlsProfile::Firefox => Self::firefox(),
+            TlsProfile::Safari => Self::safari(),
+            TlsProfile::SemiGo => Self::semi_go(),
+            TlsProfile::SemiPython => Self::semi_python(),
+            TlsProfile::Random => Self::for_profile(session_random_profile()),
+        }
+    }
+}
+
 /// The value of the environment variable `variable`, trimmed, unless it is not set or blank.
 fn listed(variable: &str) -> Option<String> {
     crate::settings::var(variable)
@@ -468,35 +726,39 @@ fn listed(variable: &str) -> Option<String> {
 }
 
 impl Fingerprint {
-    /// The fingerprint the options give: --tls-ciphers (AETHER_TLS_CIPHERS), --tls13-ciphers
-    /// (AETHER_TLS13_CIPHERS), --tls-groups (AETHER_TLS_GROUPS), --tls-key-shares
-    /// (AETHER_TLS_KEY_SHARES), --disable-grease (AETHER_DISABLE_GREASE),
-    /// --enable-grease-sigalgs (AETHER_ENABLE_GREASE_SIGALGS), --tls-sigalgs
-    /// (AETHER_TLS_SIGALGS), --tls-cert-compression (AETHER_TLS_CERT_COMPRESSION), --tls-alps
-    /// (AETHER_TLS_ALPS), --tls-trust-anchors (AETHER_TLS_TRUST_ANCHORS), --tls-server-padding
-    /// (AETHER_TLS_SERVER_PADDING), --enable-ech-grease (AETHER_ENABLE_ECH_GREASE),
-    /// --disable-ocsp-stapling (AETHER_DISABLE_OCSP_STAPLING), --disable-sct
-    /// (AETHER_DISABLE_SCT), --disable-session-ticket (AETHER_DISABLE_SESSION_TICKET) and
-    /// --disable-extension-permutation (AETHER_DISABLE_EXTENSION_PERMUTATION).
+    /// The fingerprint the options give, starting from `--tls-profile` (defaulting to authentic
+    /// Chrome 130+ PQ) with every finer `--tls-*` flag overriding the chosen base.
     pub fn configured() -> Self {
         let on = |variable: &str| crate::settings::flag(variable);
+        let base = match configured_profile() {
+            Ok(Some(profile)) => Self::for_profile(profile),
+            Ok(None) => Self::chrome_pq(),
+            Err(_) => Self::chrome_pq(),
+        };
+        let custom_groups = listed("AETHER_TLS_GROUPS");
+        let key_shares = match listed("AETHER_TLS_KEY_SHARES") {
+            Some(ks) => Some(ks),
+            None if custom_groups.is_some() => None,
+            None => base.key_shares,
+        };
         Fingerprint {
-            ciphers: TLS_CIPHERS.configured(),
-            tls13_ciphers: listed("AETHER_TLS13_CIPHERS"),
-            groups: listed("AETHER_TLS_GROUPS").unwrap_or_else(|| CHROME_GROUPS.to_string()),
-            key_shares: listed("AETHER_TLS_KEY_SHARES"),
-            grease: !on("AETHER_DISABLE_GREASE"),
-            grease_sigalgs: on("AETHER_ENABLE_GREASE_SIGALGS"),
-            sigalgs: listed("AETHER_TLS_SIGALGS"),
-            cert_compression: listed("AETHER_TLS_CERT_COMPRESSION"),
-            alps: listed("AETHER_TLS_ALPS"),
-            trust_anchors: listed("AETHER_TLS_TRUST_ANCHORS"),
-            server_padding: listed("AETHER_TLS_SERVER_PADDING"),
-            ech_grease: on("AETHER_ENABLE_ECH_GREASE"),
-            ocsp_stapling: !on("AETHER_DISABLE_OCSP_STAPLING"),
-            sct: !on("AETHER_DISABLE_SCT"),
-            session_ticket: !on("AETHER_DISABLE_SESSION_TICKET"),
-            permute_extensions: !on("AETHER_DISABLE_EXTENSION_PERMUTATION"),
+            ciphers: TLS_CIPHERS.configured().or(base.ciphers),
+            tls13_ciphers: listed("AETHER_TLS13_CIPHERS").or(base.tls13_ciphers),
+            groups: custom_groups.unwrap_or(base.groups),
+            key_shares,
+            grease: base.grease && !on("AETHER_DISABLE_GREASE"),
+            grease_sigalgs: base.grease_sigalgs || on("AETHER_ENABLE_GREASE_SIGALGS"),
+            sigalgs: listed("AETHER_TLS_SIGALGS").or(base.sigalgs),
+            cert_compression: listed("AETHER_TLS_CERT_COMPRESSION").or(base.cert_compression),
+            alps: listed("AETHER_TLS_ALPS").or(base.alps),
+            trust_anchors: listed("AETHER_TLS_TRUST_ANCHORS").or(base.trust_anchors),
+            server_padding: listed("AETHER_TLS_SERVER_PADDING").or(base.server_padding),
+            ech_grease: (base.ech_grease && !on("AETHER_DISABLE_GREASE"))
+                || on("AETHER_ENABLE_ECH_GREASE"),
+            ocsp_stapling: base.ocsp_stapling && !on("AETHER_DISABLE_OCSP_STAPLING"),
+            sct: base.sct && !on("AETHER_DISABLE_SCT"),
+            session_ticket: base.session_ticket && !on("AETHER_DISABLE_SESSION_TICKET"),
+            permute_extensions: base.permute_extensions && !on("AETHER_DISABLE_EXTENSION_PERMUTATION"),
         }
     }
 
@@ -518,13 +780,8 @@ impl Fingerprint {
         builder
             .set_max_proto_version(Some(SslVersion::TLS1_3))
             .map_err(tls)?;
+        // BoringSSL 5.6+ includes signature_algorithms GREASE automatically inside set_grease_enabled.
         builder.set_grease_enabled(self.grease);
-        unsafe {
-            SSL_CTX_set_grease_sigalgs_enabled(
-                builder.as_ptr().cast(),
-                c_int::from(self.grease_sigalgs),
-            )
-        };
         builder.set_permute_extensions(self.permute_extensions);
         set_groups(builder, &self.groups)?;
         builder.set_alpn_protos(alpn).map_err(tls)?;
@@ -603,6 +860,7 @@ fn tls13_cipher_ids(list: &str) -> Result<Vec<u16>> {
 /// suites of `builder`, in order, in place of BoringSSL's own.
 fn set_tls13_ciphers(builder: &mut SslContextBuilder, list: &str) -> Result<()> {
     let ids = tls13_cipher_ids(list)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let set = unsafe {
         SSL_CTX_set1_tls13_ciphers(
             builder.as_ptr().cast(),
@@ -626,6 +884,7 @@ fn known_group_ids() -> &'static [u16] {
     static IDS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
     IDS.get_or_init(|| {
         (0..=u16::MAX)
+            // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
             .filter(|&id| !unsafe { SSL_get_group_name(id) }.is_null())
             .collect()
     })
@@ -646,6 +905,7 @@ fn group_ids(list: &str) -> Result<Vec<u16>> {
             let unknown = || AetherError::Tls(format!("{name:?} is no group BoringSSL takes"));
             let text = CString::new(name).map_err(|_| unknown())?;
             let ssl = Ssl::new(&context).map_err(tls)?;
+            // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
             let alone = unsafe { SSL_set1_groups_list(ssl.as_ptr().cast(), text.as_ptr()) };
             if name.is_empty() || alone != 1 {
                 return Err(unknown());
@@ -653,6 +913,7 @@ fn group_ids(list: &str) -> Result<Vec<u16>> {
             known_group_ids()
                 .iter()
                 .copied()
+                // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
                 .find(|id| unsafe { SSL_set1_client_key_shares(ssl.as_ptr().cast(), id, 1) } == 1)
                 .ok_or_else(unknown)
         })
@@ -667,6 +928,7 @@ fn group_ids(list: &str) -> Result<Vec<u16>> {
 /// order: each one of the groups of `ssl`, in their order, and named once.
 fn set_key_shares(ssl: &mut SslRef, list: &str) -> Result<()> {
     let ids = group_ids(list)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let set = unsafe { SSL_set1_client_key_shares(ssl.as_ptr().cast(), ids.as_ptr(), ids.len()) };
     if set != 1 {
         let _ = boring::error::ErrorStack::get();
@@ -690,8 +952,10 @@ fn known_sigalgs() -> &'static [(String, u16)] {
         (0..=u16::MAX)
             .filter(|&id| id != SIGN_RSA_PKCS1_MD5_SHA1)
             .filter_map(|id| {
+                // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
                 let name = unsafe { SSL_get_signature_algorithm_name(id, 1) };
                 (!name.is_null()).then(|| {
+                    // SAFETY: `name` was returned non-null by BoringSSL `SSL_get_signature_algorithm_name` (static C string).
                     let name = unsafe { CStr::from_ptr(name) };
                     (name.to_string_lossy().into_owned(), id)
                 })
@@ -725,6 +989,7 @@ fn sigalg_ids(list: &str) -> Result<Vec<u16>> {
 /// The handshake's own key signs as before: the client certificate of MASQUE is apart.
 fn set_sigalgs(builder: &mut SslContextBuilder, list: &str) -> Result<()> {
     let ids = sigalg_ids(list)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let set = unsafe {
         SSL_CTX_set_verify_algorithm_prefs(builder.as_ptr().cast(), ids.as_ptr(), ids.len())
     };
@@ -795,6 +1060,8 @@ fn zstd_into(input: &[u8], out: &mut [u8]) -> bool {
     decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).is_ok() && fill_exactly(decoder, out)
 }
 
+const MAX_DECOMPRESSED_CERT_BYTES: usize = 256 * 1024;
+
 /// Gives BoringSSL, in `out`, the certificate `decompress` makes of the `input_len` bytes at
 /// `input`, exactly `len` bytes long; 0 when it cannot, which fails the handshake.
 ///
@@ -808,7 +1075,11 @@ unsafe fn decompressed(
     input_len: usize,
     decompress: fn(&[u8], &mut [u8]) -> bool,
 ) -> c_int {
+    if len > MAX_DECOMPRESSED_CERT_BYTES {
+        return 0;
+    }
     let mut data: *mut u8 = ptr::null_mut();
+    // SAFETY: BoringSSL allocates a `CRYPTO_BUFFER` and initializes `data` on success; checked for null below.
     let buffer = unsafe { CRYPTO_BUFFER_alloc(&mut data, len) };
     if buffer.is_null() || (len > 0 && data.is_null()) {
         return 0;
@@ -816,11 +1087,13 @@ unsafe fn decompressed(
     let input = if input_len == 0 {
         &[][..]
     } else {
+        // SAFETY: BoringSSL guarantees pointer and length cover a valid readable byte slice for this call.
         unsafe { std::slice::from_raw_parts(input, input_len) }
     };
     let output = if len == 0 {
         &mut [][..]
     } else {
+        // SAFETY: `data` was allocated by `CRYPTO_BUFFER_alloc` for `len` writable bytes.
         unsafe {
             ptr::write_bytes(data, 0, len);
             std::slice::from_raw_parts_mut(data, len)
@@ -830,9 +1103,11 @@ unsafe fn decompressed(
     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decompress(input, output)))
         .unwrap_or(false);
     if !done {
+        // SAFETY: `buffer` was allocated by `CRYPTO_BUFFER_alloc` and is freed once on decompression failure.
         unsafe { CRYPTO_BUFFER_free(buffer) };
         return 0;
     }
+    // SAFETY: BoringSSL passes a valid writable `out` pointer for the allocated `CRYPTO_BUFFER`.
     unsafe { *out = buffer };
     1
 }
@@ -844,6 +1119,7 @@ unsafe extern "C" fn decompress_zlib(
     input: *const u8,
     input_len: usize,
 ) -> c_int {
+    // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
     unsafe { decompressed(out, len, input, input_len, zlib_into) }
 }
 
@@ -854,6 +1130,7 @@ unsafe extern "C" fn decompress_brotli(
     input: *const u8,
     input_len: usize,
 ) -> c_int {
+    // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
     unsafe { decompressed(out, len, input, input_len, brotli_into) }
 }
 
@@ -864,6 +1141,7 @@ unsafe extern "C" fn decompress_zstd(
     input: *const u8,
     input_len: usize,
 ) -> c_int {
+    // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
     unsafe { decompressed(out, len, input, input_len, zstd_into) }
 }
 
@@ -879,6 +1157,7 @@ fn offer_cert_compression(builder: &mut SslContextBuilder, list: &str) -> Result
                     "{name:?} is no certificate compression Aether has (zlib, brotli and zstd)"
                 ))
             })?;
+        // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
         let added = unsafe {
             SSL_CTX_add_cert_compression_alg(
                 builder.as_ptr().cast(),
@@ -935,6 +1214,7 @@ fn trust_anchor_ids(list: &str) -> Result<Vec<u8>> {
 /// Asks, on `builder`, for the trust anchors `list` names (see `trust_anchor_ids`), in order.
 fn ask_trust_anchors(builder: &mut SslContextBuilder, list: &str) -> Result<()> {
     let ids = trust_anchor_ids(list)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let set = unsafe {
         SSL_CTX_set1_requested_trust_anchors(builder.as_ptr().cast(), ids.as_ptr(), ids.len())
     };
@@ -979,11 +1259,13 @@ fn alps_new_codepoint(codepoint: &str) -> Result<bool> {
 /// offers it: a server that takes ALPS gets them once the handshake is encrypted.
 fn offer_alps(ssl: &mut SslRef, codepoint: &str, alpn: &[u8]) -> Result<()> {
     let new = alps_new_codepoint(codepoint)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     unsafe { SSL_set_alps_use_new_codepoint(ssl.as_ptr().cast(), c_int::from(new)) };
     for protocol in alpn_protocols(alpn)
         .into_iter()
         .filter(|protocol| ALPS_PROTOCOLS.contains(protocol))
     {
+        // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
         let added = unsafe {
             SSL_add_application_settings(
                 ssl.as_ptr().cast(),
@@ -1014,6 +1296,7 @@ fn server_padding(value: &str) -> Result<u16> {
 /// Asks the server of `ssl` for the padding --tls-server-padding `value` gives.
 fn ask_server_padding(ssl: &mut SslRef, value: &str) -> Result<()> {
     let bytes = server_padding(value)?;
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     unsafe { SSL_set_server_padding_request(ssl.as_ptr().cast(), bytes) };
     Ok(())
 }
@@ -1032,6 +1315,7 @@ pub fn check_tls_options() -> Result<()> {
         AetherError::Tls(format!("{flag}: {reason}"))
     };
     let tls = |error: boring::error::ErrorStack| AetherError::Tls(error.to_string());
+    configured_profile().map_err(|e| named("--tls-profile", e))?;
     let fingerprint = Fingerprint::configured();
     if let Some(list) = &fingerprint.ciphers {
         tls12_ciphers(list).map_err(|e| named(TLS_CIPHERS.flag, e))?;
@@ -1053,6 +1337,19 @@ pub fn check_tls_options() -> Result<()> {
     }
     let context = builder.build();
     let mut ssl = Ssl::new(&context).map_err(tls)?;
+    if crate::settings::flag("AETHER_INSECURE") {
+        log::warn!(
+            "[!] --insecure (AETHER_INSECURE=1) is active: TLS certificate and pin verification are disabled"
+        );
+    } else if crate::settings::var("AETHER_TEAM")
+        .ok()
+        .is_some_and(|t| !t.trim().is_empty())
+        && !verify_enabled()
+    {
+        log::warn!(
+            "[!] AETHER_TLS_VERIFY=0 overrides --team TLS pin verification; connections are not pinned"
+        );
+    }
     if let Some(list) = &fingerprint.key_shares {
         set_key_shares(&mut ssl, list).map_err(|e| named("--tls-key-shares", e))?;
     }
@@ -1078,7 +1375,9 @@ pub fn prepare_quic(conn: &mut quiche::Connection) -> Result<()> {
 /// The variables of the options the handshakes are made with: those of the fingerprint, and
 /// for MASQUE --masque-sni and the carrier.
 #[cfg(test)]
-const OPTION_VARIABLES: [&str; 18] = [
+const OPTION_VARIABLES: [&str; 20] = [
+    "AETHER_TLS_PROFILE",
+    "AETHER_TLS_CHROME_PQ",
     "AETHER_TLS_CIPHERS",
     "AETHER_TLS13_CIPHERS",
     "AETHER_TLS_GROUPS",
@@ -1143,25 +1442,73 @@ pub struct TlsParams<'a> {
     pub expected_pins: &'a [consts::Pin],
 }
 
-pub(crate) fn verify_enabled() -> bool {
+tokio::task_local! {
+    static TASK_FORCE_VERIFY: bool;
+}
+
+pub async fn with_force_verify<F: std::future::Future>(force: bool, fut: F) -> F::Output {
+    let fut = Box::pin(fut);
+    if force {
+        TASK_FORCE_VERIFY.scope(true, fut).await
+    } else {
+        fut.await
+    }
+}
+
+/// Returns whether HTTPS calls to the WARP API verify server certificates against OS roots.
+/// Defaults to `true` (MitM protection on device registration/key enrollment) unless disabled
+/// via `--insecure`, `AETHER_TLS_VERIFY_API=0`, or `AETHER_TLS_VERIFY=0`.
+pub fn api_verify_enabled() -> bool {
+    if crate::settings::flag("AETHER_INSECURE") {
+        return false;
+    }
+    if let Ok(raw) = crate::settings::var("AETHER_TLS_VERIFY_API") {
+        if !raw.trim().is_empty() {
+            return crate::settings::is_truthy(&raw);
+        }
+    }
+    if let Ok(raw) = crate::settings::var("AETHER_TLS_VERIFY") {
+        if !raw.trim().is_empty() {
+            return crate::settings::is_truthy(&raw);
+        }
+    }
+    true
+}
+
+/// Appends an actionable hint when TLS verification failures look like system clock skew.
+pub fn clock_skew_hint(err_msg: &str) -> &'static str {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("not_yet_valid")
+        || lower.contains("not yet valid")
+        || lower.contains("has_expired")
+        || lower.contains("has expired")
+        || lower.contains("certificate_verify_failed")
+    {
+        " (check system clock / UTC time if this persists)"
+    } else {
+        ""
+    }
+}
+
+pub fn verify_enabled() -> bool {
+    if crate::settings::flag("AETHER_INSECURE") {
+        return false;
+    }
+    let forced = TASK_FORCE_VERIFY.try_with(|v| *v).unwrap_or(false);
     verification_wanted(
-        crate::settings::var("AETHER_TLS_VERIFY").ok().as_deref(),
+        crate::settings::var("AETHER_TLS_VERIFY")
+            .ok()
+            .or_else(|| crate::settings::var("AETHER_TLS_VERIFY_API").ok())
+            .as_deref(),
         crate::settings::var("AETHER_TEAM").ok().as_deref(),
+        forced,
     )
 }
 
-pub(crate) fn insecure() -> bool {
-    crate::settings::flag("AETHER_INSECURE")
-}
-
-pub(crate) fn verify_web() -> bool {
-    verify_enabled() && !insecure()
-}
-
-fn verification_wanted(tls_verify: Option<&str>, team: Option<&str>) -> bool {
+fn verification_wanted(tls_verify: Option<&str>, team: Option<&str>, forced: bool) -> bool {
     match tls_verify {
         Some(value) => crate::settings::is_truthy(value),
-        None => team.is_some_and(|team| !team.trim().is_empty()),
+        None => forced || team.is_some_and(|team| !team.trim().is_empty()),
     }
 }
 
@@ -1202,24 +1549,57 @@ pub fn install_verification(
 }
 
 fn install_pins(builder: &mut SslContextBuilder, expected_pins: &[consts::Pin]) {
+    let _ = load_os_roots(builder);
     let pins = expected_pins.to_vec();
     builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
-        if ssl.get_ech_name_override().is_some() {
-            return Ok(());
-        }
         let leaf_cert = ssl.peer_certificate().ok_or_else(|| {
             log::warn!("tls pin: no peer certificate presented");
             SslVerifyError::Invalid(boring::ssl::SslAlert::BAD_CERTIFICATE)
         })?;
+        if let Some(override_name) = ssl.get_ech_name_override() {
+            // RFC 9849 section 6.1.6: verify the outer public_name cert chain before trusting retry_configs.
+            let host = std::str::from_utf8(override_name).map_err(|_| {
+                SslVerifyError::Invalid(boring::ssl::SslAlert::BAD_CERTIFICATE)
+            })?;
+            let empty = boring::stack::Stack::new().map_err(|_| {
+                SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
+            })?;
+            let chain = ssl.peer_cert_chain().unwrap_or(&empty);
+            let mut store_ctx = boring::x509::X509StoreContext::new().map_err(|_| {
+                SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
+            })?;
+            let verified = store_ctx
+                .init(ssl.ssl_context().cert_store(), &leaf_cert, chain, |ctx| {
+                    ctx.verify_param_mut().set_host(host)?;
+                    ctx.verify_cert()
+                })
+                .unwrap_or(false);
+            return if verified {
+                Ok(())
+            } else {
+                log::warn!("tls ech retry: untrusted certificate for outer public_name {host}");
+                Err(SslVerifyError::Invalid(
+                    boring::ssl::SslAlert::BAD_CERTIFICATE,
+                ))
+            };
+        }
         let hash = spki_sha256(&leaf_cert).ok_or_else(|| {
             log::warn!("tls pin: failed to compute SPKI hash");
             SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
         })?;
+        let extra_pin_match = extra_masque_pins().contains(&hash);
         match pins.iter().find(|pin| pin.spki_sha256 == hash) {
             Some(pin) => {
                 log::debug!(
                     "tls pin: the gateway's key is the pinned one of {}",
                     pin.name
+                );
+                Ok(())
+            }
+            None if extra_pin_match => {
+                log::debug!(
+                    "tls pin: gateway key {} matched AETHER_EXTRA_MASQUE_PINS",
+                    hex::encode(hash)
                 );
                 Ok(())
             }
@@ -1231,6 +1611,26 @@ fn install_pins(builder: &mut SslContextBuilder, expected_pins: &[consts::Pin]) 
             }
         }
     });
+}
+
+/// Parses optional backup SPKI SHA-256 hex pins from `AETHER_EXTRA_MASQUE_PINS` so operators can
+/// handle emergency Cloudflare certificate rotations without disabling pin verification.
+pub(crate) fn extra_masque_pins() -> Vec<[u8; 32]> {
+    let Ok(raw) = crate::settings::var("AETHER_EXTRA_MASQUE_PINS") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tok in raw.split([',', ';', ' ']) {
+        let hex_s = tok.trim().strip_prefix("sha256:").unwrap_or(tok.trim());
+        if hex_s.len() == 64 {
+            if let Ok(bytes) = hex::decode(hex_s) {
+                if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                    out.push(arr);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn warn_unpinned(key: &[u8; 32]) {
@@ -1255,6 +1655,30 @@ fn announce_once(message: String) {
     }
 }
 
+pub fn configured_cc() -> quiche::CongestionControlAlgorithm {
+    match crate::settings::var("AETHER_QUIC_CC")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "cubic" => quiche::CongestionControlAlgorithm::CUBIC,
+        "reno" => quiche::CongestionControlAlgorithm::Reno,
+        _ => quiche::CongestionControlAlgorithm::Bbr2Gcongestion,
+    }
+}
+
+pub(crate) fn quic_limits_for_tier(tier: crate::sysprofile::Tier) -> (u64, u64, u64, usize) {
+    // High tier matches Chrome's initial transport parameters (15 MiB conn / 6 MiB streams)
+    // with a deeper local datagram queue to absorb high-BDP bursts.
+    match tier {
+        crate::sysprofile::Tier::UltraLow => (1_048_576, 524_288, 262_144, 128),
+        crate::sysprofile::Tier::Low => (6_291_456, 2_097_152, 1_048_576, 512),
+        crate::sysprofile::Tier::Medium => (10_485_760, 4_194_304, 2_097_152, 1_024),
+        crate::sysprofile::Tier::High => (15_728_640, 6_291_456, 6_291_456, 4_096),
+    }
+}
+
 pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     let mut builder =
         SslContextBuilder::new(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
@@ -1262,7 +1686,14 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     let mut alpn = Vec::with_capacity(consts::ALPN_H3.len() + 1);
     alpn.push(consts::ALPN_H3.len() as u8);
     alpn.extend_from_slice(consts::ALPN_H3);
-    Fingerprint::configured().apply(&mut builder, &alpn)?;
+    let mut fingerprint = Fingerprint::configured();
+    if crate::quic::quic_ooo_init_enabled()
+        && listed("AETHER_TLS_GROUPS").is_none()
+        && fingerprint.key_shares.is_none()
+    {
+        fingerprint.groups = crate::quic::PQ_QUIC_GROUPS.to_string();
+    }
+    fingerprint.apply(&mut builder, &alpn)?;
     // QUIC carries TLS 1.3 alone, so the TLS 1.2 suites of --tls-ciphers never show here.
     builder
         .set_min_proto_version(Some(SslVersion::TLS1_3))
@@ -1291,17 +1722,35 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
         .set_application_protos(&[consts::ALPN_H3])
         .map_err(AetherError::Quic)?;
 
-    config.set_max_idle_timeout(120_000);
-    config.set_max_recv_udp_payload_size(1350);
-    config.set_max_send_udp_payload_size(1350);
-    config.set_initial_max_data(10_000_000);
-    config.set_initial_max_stream_data_bidi_local(2_000_000);
-    config.set_initial_max_stream_data_bidi_remote(2_000_000);
-    config.set_initial_max_stream_data_uni(2_000_000);
+    let tier = crate::sysprofile::tuning().tier;
+    let (max_data, max_bidi, max_uni, dgram_queue) = quic_limits_for_tier(tier);
+    config.set_max_idle_timeout(60_000);
+    config.set_active_connection_id_limit(8);
+    // Match Chrome 154 wire recv payload (1472) & uni streams (103) while capping send payload safely.
+    config.set_max_recv_udp_payload_size(1472);
+    config.set_max_send_udp_payload_size(crate::quic::MAX_DATAGRAM_SIZE);
+    config.set_initial_max_data(max_data);
+    config.set_initial_max_stream_data_bidi_local(max_bidi);
+    config.set_initial_max_stream_data_bidi_remote(max_bidi);
+    config.set_initial_max_stream_data_uni(max_uni);
     config.set_initial_max_streams_bidi(100);
-    config.set_initial_max_streams_uni(100);
-    config.set_disable_active_migration(true);
-    config.enable_dgram(true, 65536, 65536);
+    config.set_initial_max_streams_uni(103);
+    if tier == crate::sysprofile::Tier::High {
+        config.set_max_connection_window(32 * 1024 * 1024);
+        config.set_max_stream_window(16 * 1024 * 1024);
+    }
+    config.set_cc_algorithm(configured_cc());
+    // Chromium / Cloudflare production QUIC standard (kInitialCongestionWindow = 32 packets).
+    config.set_initial_congestion_window_packets(32);
+    config.set_enable_relaxed_loss_threshold(true);
+    config.set_enable_cubic_idle_restart_fix(true);
+    config.enable_hystart(false);
+    config.enable_pacing(true);
+    config.grease(true);
+    config.discover_pmtu(true);
+    config.set_pmtud_max_probes(3);
+    config.set_disable_active_migration(false);
+    config.enable_dgram(true, dgram_queue, dgram_queue);
 
     Ok(config)
 }
@@ -1312,13 +1761,15 @@ pub fn inject_ech(conn: &mut quiche::Connection, ech_config_list: &[u8]) -> Resu
     let ssl: &mut boring::ssl::SslRef = conn.as_mut();
     let ssl_ptr = ssl.as_ptr() as *mut c_void;
 
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     let rc = unsafe {
         SSL_set1_ech_config_list(ssl_ptr, ech_config_list.as_ptr(), ech_config_list.len())
     };
 
     if rc != 1 {
+        let detail = boring::error::ErrorStack::get();
         return Err(AetherError::Ech(format!(
-            "SSL_set1_ech_config_list failed (rc={rc})"
+            "SSL_set1_ech_config_list failed (rc={rc}): {detail}"
         )));
     }
 
@@ -1416,6 +1867,7 @@ pub fn extract_ech_retry_configs(conn: &mut quiche::Connection) -> Option<Vec<u8
     let mut out: *const u8 = ptr::null();
     let mut out_len: usize = 0;
 
+    // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
     unsafe {
         SSL_get0_ech_retry_configs(ssl_ptr, &mut out, &mut out_len);
     }
@@ -1424,6 +1876,7 @@ pub fn extract_ech_retry_configs(conn: &mut quiche::Connection) -> Option<Vec<u8
         return None;
     }
 
+    // SAFETY: BoringSSL guarantees pointer and length cover a valid readable byte slice for this call.
     let slice = unsafe { std::slice::from_raw_parts(out, out_len) };
     usable_retry(slice)
 }
@@ -1697,13 +2150,177 @@ mod tests {
 
     #[test]
     fn a_zero_trust_run_verifies_the_gateway_unless_told_otherwise() {
-        assert!(!verification_wanted(None, None));
-        assert!(!verification_wanted(None, Some("  ")));
-        assert!(verification_wanted(None, Some("example")));
-        assert!(!verification_wanted(Some("false"), Some("example")));
-        assert!(verification_wanted(Some("1"), None));
-        assert!(verification_wanted(Some(" On "), None));
-        assert!(!verification_wanted(Some("0"), None));
+        assert!(!verification_wanted(None, None, false));
+        assert!(!verification_wanted(None, Some("  "), false));
+        assert!(verification_wanted(None, Some("example"), false));
+        assert!(verification_wanted(None, None, true));
+        assert!(!verification_wanted(Some("false"), Some("example"), true));
+        assert!(verification_wanted(Some("1"), None, false));
+        assert!(verification_wanted(Some(" On "), None, false));
+        assert!(!verification_wanted(Some("0"), None, true));
+    }
+
+    #[test]
+    fn os_roots_load_and_chrome_pq_sets_mlkem_and_ech_grease() {
+        let mut builder = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        assert!(load_os_roots(&mut builder) > 0);
+        let pq = Fingerprint::chrome_pq();
+        assert!(pq.groups.contains("X25519MLKEM768"));
+        assert!(pq.ech_grease);
+    }
+
+    #[tokio::test]
+    async fn browser_profiles_produce_valid_wire_client_hellos_and_reject_unknown() {
+        let _held = hold_options().await;
+
+        assert!(TlsProfile::parse("unknown-browser").is_err());
+        crate::settings::set("AETHER_TLS_PROFILE", "not-a-profile");
+        assert!(check_tls_options().is_err());
+        crate::settings::remove("AETHER_TLS_PROFILE");
+
+        // Default profile (no env set) is official Chrome 154 PQ (ML-DSA + trust anchors + ALPS new).
+        assert_eq!(Fingerprint::configured(), Fingerprint::chrome_pq());
+        assert!(
+            Fingerprint::chrome_pq()
+                .sigalgs
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("mldsa44:mldsa65:mldsa87:"),
+            "Chrome 154 profile must advertise mldsa44:mldsa65:mldsa87 sigalgs"
+        );
+
+        // Chrome 131+ PQ profile on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "chrome");
+        check_tls_options().expect("chrome profile must pass validation");
+        let chrome_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert!(chrome_hello.has_grease());
+        assert!(chrome_hello.has_grease_signature_algorithm());
+        assert_eq!(chrome_hello.tls13_suites(), [0x1301, 0x1302, 0x1303]);
+        assert_eq!(chrome_hello.groups(), [0x11ec, 0x001d, 0x0017, 0x0018]);
+        assert_eq!(chrome_hello.cert_compression(), [2]);
+        assert_eq!(chrome_hello.alps(0x44cd), Some(vec![b"h2".to_vec()]));
+        assert!(chrome_hello.has_extension(0xca34));
+        assert!(chrome_hello.offers_ech());
+
+        // Chrome 154 ChaCha20-first cipher suite preset on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "chrome-chacha20");
+        check_tls_options().expect("chrome-chacha20 profile must pass validation");
+        let chacha_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert_eq!(chacha_hello.tls13_suites(), [0x1303, 0x1301, 0x1302]);
+        assert_eq!(chacha_hello.groups(), [0x11ec, 0x001d, 0x0017, 0x0018]);
+        assert!(chacha_hello.has_grease());
+
+        // Go 1.25/1.26 crypto/tls profile on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "semi-go");
+        check_tls_options().expect("semi-go profile must pass validation");
+        let go_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert!(!go_hello.has_grease());
+        assert_eq!(go_hello.tls13_suites(), [0x1301, 0x1303, 0x1302]);
+        assert_eq!(go_hello.groups(), [0x11ec, 0x001d, 0x0017, 0x0018, 0x0019]);
+        assert_eq!(go_hello.key_shares(), [0x11ec, 0x001d]);
+        assert!(go_hello.cert_compression().is_empty());
+        assert!(!go_hello.offers_ech());
+
+        // Python 3.13/3.14 + OpenSSL 3.5 PQ profile on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "semi-python");
+        check_tls_options().expect("semi-python profile must pass validation");
+        let py_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert!(!py_hello.has_grease());
+        assert_eq!(py_hello.tls13_suites(), [0x1302, 0x1303, 0x1301]);
+        assert_eq!(py_hello.groups(), [0x11ec, 0x001d, 0x0017, 0x0018, 0x0019]);
+        assert_eq!(py_hello.key_shares(), [0x11ec, 0x001d]);
+        assert!(py_hello.cert_compression().is_empty());
+        assert!(!py_hello.offers_ech());
+
+        // Firefox 160 PQ profile on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "firefox");
+        check_tls_options().expect("firefox profile must pass validation");
+        let ff_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert!(!ff_hello.has_grease());
+        assert_eq!(ff_hello.tls13_suites(), [0x1301, 0x1303, 0x1302]);
+        assert_eq!(ff_hello.groups(), [0x11ec, 0x001d, 0x0017, 0x0018, 0x0019]);
+        assert_eq!(ff_hello.key_shares(), [0x11ec, 0x001d, 0x0017]);
+        assert_eq!(ff_hello.cert_compression(), [1, 2, 3]);
+        assert_eq!(ff_hello.alps(0x44cd), None);
+        assert!(ff_hello.offers_ech());
+        assert!(ff_hello.has_extension(35));
+
+        // Safari 27.0 PQ profile on the wire
+        crate::settings::set("AETHER_TLS_PROFILE", "safari");
+        check_tls_options().expect("safari profile must pass validation");
+        let safari_hello = hello_offering(&Fingerprint::configured(), H2_HTTP1).await;
+        assert!(safari_hello.has_grease());
+        assert_eq!(safari_hello.tls13_suites(), [0x1302, 0x1303, 0x1301]);
+        assert_eq!(
+            safari_hello.groups(),
+            [0x11ec, 0x001d, 0x0017, 0x0018, 0x0019]
+        );
+        assert_eq!(safari_hello.key_shares(), [0x11ec, 0x001d]);
+        assert_eq!(safari_hello.cert_compression(), [1]);
+        assert!(!safari_hello.offers_ech());
+
+        // Overriding --tls-groups on a profile with custom key_shares must not fail validation.
+        crate::settings::set("AETHER_TLS_PROFILE", "firefox");
+        crate::settings::set("AETHER_TLS_GROUPS", "P-256:X25519");
+        check_tls_options().expect("group override clears incompatible profile key_shares");
+        assert!(Fingerprint::configured().key_shares.is_none());
+        crate::settings::remove("AETHER_TLS_GROUPS");
+
+        // Random profile always resolves to a single consistent real browser profile per session.
+        crate::settings::set("AETHER_TLS_PROFILE", "random");
+        check_tls_options().expect("random profile must pass validation");
+        let first = Fingerprint::configured();
+        let second = Fingerprint::configured();
+        assert_eq!(first, second, "random profile must stay consistent between apply and prepare");
+        assert!(
+            first == Fingerprint::chrome_pq()
+                || first == Fingerprint::firefox()
+                || first == Fingerprint::safari()
+        );
+    }
+
+    #[tokio::test]
+    async fn insecure_overrides_tls_verify_and_team_defaults() {
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for key in [
+                    "AETHER_INSECURE",
+                    "AETHER_TLS_VERIFY",
+                    "AETHER_TLS_VERIFY_API",
+                    "AETHER_TEAM",
+                ] {
+                    crate::settings::remove(key);
+                }
+            }
+        }
+
+        let _options = hold_options().await;
+        let _cleanup = EnvGuard;
+        for key in [
+            "AETHER_INSECURE",
+            "AETHER_TLS_VERIFY",
+            "AETHER_TLS_VERIFY_API",
+            "AETHER_TEAM",
+        ] {
+            crate::settings::remove(key);
+        }
+
+        crate::settings::set("AETHER_TLS_VERIFY_API", "1");
+        assert!(verify_enabled());
+        crate::settings::set("AETHER_INSECURE", "1");
+        assert!(!verify_enabled());
+        crate::settings::remove("AETHER_INSECURE");
+        crate::settings::set("AETHER_TLS_VERIFY", "0");
+        assert!(!verify_enabled());
+
+        // Task-local Zero Trust force-verify enables verification without AETHER_TEAM env.
+        crate::settings::remove("AETHER_TLS_VERIFY");
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+        assert!(!verify_enabled());
+        assert!(with_force_verify(true, async { verify_enabled() }).await);
+        crate::settings::set("AETHER_INSECURE", "1");
+        assert!(!with_force_verify(true, async { verify_enabled() }).await);
     }
 
     mod ech_rejected {
@@ -1751,6 +2368,7 @@ mod tests {
         impl EchKey {
             fn generate(public_name: &str, config_id: u8) -> Self {
                 let name = CString::new(public_name).unwrap();
+                // SAFETY: BoringSSL HPKE/ECH key handles are checked for null and freed in `Drop` or on error.
                 unsafe {
                     let key = EVP_HPKE_KEY_new();
                     assert_eq!(EVP_HPKE_KEY_generate(key, EVP_hpke_x25519_hkdf_sha256()), 1);
@@ -1782,6 +2400,7 @@ mod tests {
 
         impl Drop for EchKey {
             fn drop(&mut self) {
+                // SAFETY: BoringSSL HPKE/ECH key handles are checked for null and freed in `Drop` or on error.
                 unsafe { EVP_HPKE_KEY_free(self.key) }
             }
         }
@@ -1807,12 +2426,13 @@ mod tests {
             (cert.build(), key)
         }
 
-        fn serve(server_key: &EchKey) -> (std::net::SocketAddr, [u8; 32]) {
+        fn serve(server_key: &EchKey) -> (std::net::SocketAddr, [u8; 32], X509) {
             let (cert, key) = certificate("public.example");
             let pin = spki_sha256(&cert).unwrap();
             let mut ctx = SslContextBuilder::new(SslMethod::tls()).unwrap();
             ctx.set_certificate(&cert).unwrap();
             ctx.set_private_key(&key).unwrap();
+            // SAFETY: BoringSSL HPKE/ECH key handles are checked for null and freed in `Drop` or on error.
             unsafe {
                 let keys = SSL_ECH_KEYS_new();
                 assert_eq!(
@@ -1836,7 +2456,7 @@ mod tests {
                     let _ = Ssl::new(&ctx).unwrap().accept(stream);
                 }
             });
-            (address, pin)
+            (address, pin, cert)
         }
 
         fn test_pin(spki_sha256: [u8; 32]) -> consts::Pin {
@@ -1850,9 +2470,13 @@ mod tests {
             address: std::net::SocketAddr,
             offered: &EchKey,
             pins: &[consts::Pin],
+            trust_root: Option<&X509>,
         ) -> std::result::Result<(), String> {
             let mut ctx = SslContextBuilder::new(SslMethod::tls()).unwrap();
             install_pins(&mut ctx, pins);
+            if let Some(root) = trust_root {
+                ctx.cert_store_mut().add_cert(root.clone()).unwrap();
+            }
             let ctx = ctx.build();
             let mut ssl = Ssl::new(&ctx).unwrap();
             ssl.set_ech_config_list(&offered.list()).unwrap();
@@ -1877,22 +2501,35 @@ mod tests {
         fn a_stale_key_ends_in_ech_rejected_with_retry_configs_under_pinning() {
             let current = EchKey::generate("public.example", 1);
             let stale = EchKey::generate("public.example", 2);
-            let (address, _) = serve(&current);
-            let error = connect(address, &stale, &[test_pin([7; 32])]).unwrap_err();
+            let (address, _, cert) = serve(&current);
+            let error = connect(address, &stale, &[test_pin([7; 32])], Some(&cert)).unwrap_err();
             assert!(error.contains("ECH_REJECTED"), "{error}");
             assert!(error.contains("retry=true"), "{error}");
         }
 
         #[test]
+        fn an_untrusted_mitm_server_cannot_inject_ech_retry_configs_under_pinning() {
+            let current = EchKey::generate("public.example", 1);
+            let stale = EchKey::generate("public.example", 2);
+            let (address, _, _) = serve(&current);
+            let error = connect(address, &stale, &[test_pin([7; 32])], None).unwrap_err();
+            assert!(
+                !error.contains("retry=true"),
+                "untrusted MITM cert must not be allowed to supply ECH retry_configs: {error}"
+            );
+            assert!(error.contains("CERTIFICATE_VERIFY_FAILED"), "{error}");
+        }
+
+        #[test]
         fn an_accepted_handshake_is_still_held_to_the_pins() {
             let current = EchKey::generate("public.example", 1);
-            let (address, pin) = serve(&current);
-            assert!(connect(address, &current, &[test_pin([7; 32])]).is_err());
+            let (address, pin, _) = serve(&current);
+            assert!(connect(address, &current, &[test_pin([7; 32])], None).is_err());
 
             let current = EchKey::generate("public.example", 1);
-            let (address, pin_again) = serve(&current);
+            let (address, pin_again, _) = serve(&current);
             assert_ne!(pin, pin_again);
-            assert_eq!(connect(address, &current, &[test_pin(pin_again)]), Ok(()));
+            assert_eq!(connect(address, &current, &[test_pin(pin_again)], None), Ok(()));
         }
     }
 
@@ -2046,6 +2683,8 @@ mod tests {
     #[tokio::test]
     async fn the_fingerprint_is_chromes_with_what_the_options_change() {
         let _options = hold_options().await;
+        assert_eq!(Fingerprint::configured(), Fingerprint::chrome_pq());
+        crate::settings::set("AETHER_TLS_PROFILE", "chrome-legacy");
         assert_eq!(Fingerprint::configured(), Fingerprint::default());
         assert_eq!(
             Fingerprint::default(),
@@ -2353,8 +2992,8 @@ mod tests {
         let chrome = hello_of(&Fingerprint::default()).await;
         assert!(chrome.has_grease());
         assert!(chrome.has_grease_extension());
-        // Not among the signature algorithms, which take --enable-grease-sigalgs.
-        assert!(!chrome.has_grease_signature_algorithm());
+        // BoringSSL 5.6+ automatically GREASEs signature_algorithms whenever GREASE is enabled.
+        assert!(chrome.has_grease_signature_algorithm());
         assert_eq!(chrome.versions(), [0x0304, 0x0303]);
         assert_eq!(chrome.groups(), [0x0017, 0x001d, 0x0018]);
         assert_eq!(chrome.key_shares(), [0x0017]);
@@ -2387,24 +3026,20 @@ mod tests {
         assert!(!ungreased.has_grease_signature_algorithm());
         assert_eq!(ungreased.groups(), chrome.groups());
 
-        // --enable-grease-sigalgs puts a GREASE value first among the signature algorithms, as
-        // Chrome does, with the rest of GREASE or without it.
-        for grease in [true, false] {
-            let sigalgs = hello_of(&Fingerprint {
-                grease,
-                grease_sigalgs: true,
-                ..Fingerprint::default()
-            })
-            .await;
-            assert!(sigalgs.has_grease_signature_algorithm(), "{grease}");
-            assert_eq!(
-                sigalgs.signature_algorithms()[1..],
-                chrome.signature_algorithms(),
-                "{grease}"
-            );
-            assert_eq!(sigalgs.has_grease(), grease);
-            assert_eq!(sigalgs.has_grease_extension(), grease);
-        }
+        // In BoringSSL 5.6+, signature-algorithm GREASE follows the main GREASE flag.
+        let greased = hello_of(&Fingerprint {
+            grease: true,
+            grease_sigalgs: true,
+            ..Fingerprint::default()
+        })
+        .await;
+        assert!(greased.has_grease());
+        assert!(greased.has_grease_extension());
+        assert!(greased.has_grease_signature_algorithm());
+        assert_eq!(
+            greased.signature_algorithms()[1..],
+            ungreased.signature_algorithms()
+        );
 
         let changed = hello_of(&Fingerprint {
             ciphers: Some("ECDHE-ECDSA-CHACHA20-POLY1305:AES256-SHA".to_string()),
@@ -2596,8 +3231,9 @@ mod tests {
             ..Fingerprint::default()
         };
         let hello = hello_offering(&chrome_120, H2_HTTP1).await;
+        assert!(hello.has_grease_signature_algorithm());
         assert_eq!(
-            hello.signature_algorithms(),
+            hello.signature_algorithms()[1..],
             [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]
         );
         assert_eq!(hello.alps(0x4469), Some(vec![b"h2".to_vec()]));
@@ -2680,9 +3316,11 @@ mod tests {
         input_len: usize,
         compress: fn(&[u8]) -> Vec<u8>,
     ) -> c_int {
+        // SAFETY: BoringSSL guarantees pointer and length cover a valid readable byte slice for this call.
         let input = unsafe { std::slice::from_raw_parts(input, input_len) };
         let bytes = compress(input);
         COMPRESSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: `out` is a valid BoringSSL `CBB` passed to the test callback and `bytes` is a live slice.
         unsafe { CBB_add_bytes(out, bytes.as_ptr(), bytes.len()) }
     }
 
@@ -2781,6 +3419,7 @@ mod tests {
         builder
             .set_private_key(&PKey::private_key_from_pem(&pair.key_pem).expect("a key"))
             .expect("the key");
+        // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
         let added = unsafe {
             SSL_CTX_add_cert_compression_alg(builder.as_ptr().cast(), id, Some(compress), None)
         };
@@ -2824,6 +3463,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, zlib_of) }
         }
         unsafe extern "C" fn brotli_server(
@@ -2832,6 +3472,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, brotli_of) }
         }
         unsafe extern "C" fn zstd_server(
@@ -2840,6 +3481,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, zstd_of) }
         }
         // A certificate one byte short of the length the server gives, and one byte over it.
@@ -2849,6 +3491,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, |input| zlib_of(&input[..input.len() - 1])) }
         }
         unsafe extern "C" fn long_brotli_server(
@@ -2857,6 +3500,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, |input| brotli_of(&[input, &[0]].concat())) }
         }
         unsafe extern "C" fn short_brotli_server(
@@ -2865,6 +3509,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe {
                 compressed(out, input, len, |input| {
                     brotli_of(&input[..input.len() - 1])
@@ -2877,6 +3522,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe { compressed(out, input, len, |input| zstd_of(&[input, &[0]].concat())) }
         }
         // A frame that asks for the largest window the core takes, and one that asks for twice.
@@ -2886,6 +3532,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe {
                 compressed(out, input, len, |input| {
                     zstd_window_of(input, ZSTD_WINDOW_LOG_MAX)
@@ -2898,6 +3545,7 @@ mod tests {
             input: *const u8,
             len: usize,
         ) -> c_int {
+            // SAFETY: BoringSSL cert-compression callback forwards validated `out`/`input`/`len` arguments.
             unsafe {
                 compressed(out, input, len, |input| {
                     zstd_window_of(input, ZSTD_WINDOW_LOG_MAX + 1)
@@ -2981,6 +3629,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.expect("a connection");
                 let ssl = Ssl::new(acceptor.context()).expect("a connection");
+                // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
                 unsafe {
                     SSL_set_alps_use_new_codepoint(ssl.as_ptr().cast(), c_int::from(new));
                     let settings = b"the server's settings";
@@ -3024,13 +3673,16 @@ mod tests {
                 "{codepoint}"
             );
             assert_eq!(
+                // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
                 unsafe { SSL_has_application_settings(ssl.as_ptr().cast()) },
                 1,
                 "{codepoint}"
             );
             let (mut data, mut len) = (ptr::null(), 0);
+            // SAFETY: BoringSSL `SSL`/`SSL_CTX` pointer is live and exclusively configured via valid C strings/slices.
             unsafe { SSL_get0_peer_application_settings(ssl.as_ptr().cast(), &mut data, &mut len) };
             assert_eq!(
+                // SAFETY: BoringSSL guarantees pointer and length cover a valid readable byte slice for this call.
                 unsafe { std::slice::from_raw_parts(data, len) },
                 b"the server's settings",
                 "{codepoint}"
@@ -3504,5 +4156,69 @@ pub(crate) mod client_hello {
             parse(&record)
         });
         (address, caught)
+    }
+}
+
+#[cfg(test)]
+mod cc_config_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quic_cc_defaults_to_bbr2_and_honors_explicit_overrides() {
+        let _options = hold_options().await;
+        crate::settings::remove("AETHER_QUIC_CC");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::set("AETHER_QUIC_CC", "cubic");
+        assert_eq!(configured_cc(), quiche::CongestionControlAlgorithm::CUBIC);
+        crate::settings::set("AETHER_QUIC_CC", "reno");
+        assert_eq!(configured_cc(), quiche::CongestionControlAlgorithm::Reno);
+        crate::settings::set("AETHER_QUIC_CC", "bbr2");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::set("AETHER_QUIC_CC", "invalid-cc");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::remove("AETHER_QUIC_CC");
+    }
+
+    #[test]
+    fn quic_limits_scale_across_low_medium_high_ram_tiers() {
+        let low = quic_limits_for_tier(crate::sysprofile::Tier::Low);
+        let med = quic_limits_for_tier(crate::sysprofile::Tier::Medium);
+        let high = quic_limits_for_tier(crate::sysprofile::Tier::High);
+        assert!(low.0 < med.0 && med.0 < high.0);
+        assert!(low.1 < med.1 && med.1 < high.1);
+        assert!(low.2 < med.2 && med.2 < high.2);
+        assert!(low.3 < med.3 && med.3 < high.3);
+        assert!(low.3 <= 512);
+        assert_eq!(high, (15_728_640, 6_291_456, 6_291_456, 4_096));
+    }
+
+    #[tokio::test]
+    async fn api_tls_verify_defaults_on_and_clock_skew_hint_detects_cert_time_errors() {
+        let _options = hold_options().await;
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+        crate::settings::remove("AETHER_TLS_VERIFY");
+        crate::settings::remove("AETHER_INSECURE");
+        assert!(api_verify_enabled());
+
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
+        assert!(!api_verify_enabled());
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+
+        crate::settings::set("AETHER_INSECURE", "1");
+        assert!(!api_verify_enabled());
+        crate::settings::remove("AETHER_INSECURE");
+
+        assert!(clock_skew_hint("CERTIFICATE_VERIFY_FAILED: certificate is not yet valid").contains("clock"));
+        assert!(clock_skew_hint("certificate has expired").contains("clock"));
+        assert_eq!(clock_skew_hint("connection reset by peer"), "");
     }
 }

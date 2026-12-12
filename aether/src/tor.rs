@@ -146,14 +146,44 @@ pub fn read_bridge_lines(text: &str) -> Vec<String> {
         .map(|line| line.trim())
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {
-            line.strip_prefix("Bridge ")
-                .or_else(|| line.strip_prefix("bridge "))
-                .unwrap_or(line)
-                .trim()
-                .to_string()
+            let bytes = line.as_bytes();
+            if bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"bridge") {
+                let rest = &line[6..];
+                if rest.starts_with(char::is_whitespace) {
+                    return rest.trim().to_string();
+                }
+            }
+            line.to_string()
         })
         .filter(|line| !line.is_empty())
         .collect()
+}
+
+#[cfg(any(feature = "tor", test))]
+fn parse_proof_target(raw: &str) -> (String, u16) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return ("check.torproject.org".to_string(), 443);
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(443);
+            if !host.is_empty() {
+                return (host.to_string(), port);
+            }
+        }
+    }
+    // Unbracketed IPv6 literal has no port suffix.
+    if raw.matches(':').count() > 1 {
+        return (raw.to_string(), 443);
+    }
+    match raw.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => (host.to_string(), port.parse().unwrap_or(443)),
+        _ => (raw.to_string(), 443),
+    }
 }
 
 pub fn bridges() -> Bridges {
@@ -370,7 +400,7 @@ mod with_tor {
     async fn auto_plan(state: &Path, through: Option<SocketAddr>) -> Plan {
         let (lines, source) = crate::bridges::fetch(state, through).await;
         let lines = crate::bridges::keep_reachable(lines, through).await;
-        let plan = crate::bridges::plan(lines, source, manual_transports());
+        let plan = crate::bridges::plan_async(lines, source, manual_transports()).await;
         announce(&plan);
         plan
     }
@@ -399,6 +429,13 @@ mod with_tor {
         builder
             .storage()
             .state_dir(CfgPath::new(data.to_string_lossy().to_string()));
+        #[cfg(target_os = "android")]
+        {
+            // Android ancestor paths (/data/local/tmp, /data/user/0) carry system/group bits that
+            // fs-mistrust rejects even when our state/cache dirs are 0700; SELinux/UID sandboxing
+            // enforces per-app isolation on Android.
+            builder.storage().permissions().dangerously_trust_everyone();
+        }
 
         // Without a tunnel to dial through, tor leaves through the upstream proxy, if there is one.
         let proxy = match through {
@@ -487,7 +524,7 @@ mod with_tor {
         seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
         started: std::time::Instant,
     ) -> AbortOnDrop {
-        let task = tokio::spawn(async move {
+        let task = crate::context::spawn(async move {
             use futures::StreamExt;
             use std::sync::atomic::Ordering;
 
@@ -579,16 +616,7 @@ mod with_tor {
 
     fn proof_target() -> (String, u16) {
         let raw = crate::settings::var("AETHER_TOR_CHECK").unwrap_or_default();
-        let raw = raw.trim();
-
-        if raw.is_empty() {
-            return ("check.torproject.org".to_string(), 443);
-        }
-
-        match raw.rsplit_once(':') {
-            Some((host, port)) => (host.to_string(), port.parse().unwrap_or(443)),
-            None => (raw.to_string(), 443),
-        }
+        super::parse_proof_target(&raw)
     }
 
     async fn prove(client: &Client, label: &'static str) -> Result<()> {
@@ -663,7 +691,9 @@ mod with_tor {
         let policy = bridges();
 
         if let Bridges::Manual(lines) = &policy {
-            let plan = crate::bridges::plan(lines.clone(), "given by hand", manual_transports());
+            let plan =
+                crate::bridges::plan_async(lines.clone(), "given by hand", manual_transports())
+                    .await;
             announce(&plan);
             if plan.is_empty() {
                 return Err(TorError::TransportMissing(crate::bridges::install_hint()).into());
@@ -828,7 +858,7 @@ mod with_tor {
 
     fn announce_exit(proxy: SocketAddr, what: &'static str) {
         let proxy = crate::socks::dialable(proxy);
-        tokio::spawn(async move {
+        crate::context::spawn(async move {
             crate::exitloc::report_through_socks(proxy, what).await;
         });
     }
@@ -955,6 +985,7 @@ mod with_tor {
         let client = establish(&state, None, FOREVER).await?;
         log::info!("[+] tor is ready; {listen} leaves through tor");
         announce_exit(listen, "tor");
+        let _ready = crate::control::ReadyGuard::acquire();
 
         serve(listener, http, client, "tor socks5").await
     }
@@ -979,7 +1010,7 @@ mod with_tor {
         announce_exit(dialled, "tor");
 
         let serving =
-            tokio::spawn(async move { serve(listener, http, client, "tor socks5").await });
+            crate::context::spawn(async move { serve(listener, http, client, "tor socks5").await });
 
         Ok((dialled, serving))
     }
@@ -1167,5 +1198,35 @@ bridge obfs4 5.6.7.8:80 EF01 cert=yy iat-mode=0
     #[test]
     fn comments_and_blank_lines_carry_nothing() {
         assert!(read_bridge_lines("\n  \n# only a comment\n").is_empty());
+    }
+
+    #[test]
+    fn bridge_prefix_is_case_insensitive_and_utf8_safe() {
+        let lines = read_bridge_lines("BRIDGE\tobfs4 1.2.3.4:443 ABCD\n€€€€ 1.2.3.4:443\n");
+        assert_eq!(lines, vec!["obfs4 1.2.3.4:443 ABCD", "€€€€ 1.2.3.4:443"]);
+    }
+
+    #[test]
+    fn proof_target_handles_ipv6_and_ports() {
+        assert_eq!(
+            parse_proof_target(""),
+            ("check.torproject.org".to_string(), 443)
+        );
+        assert_eq!(
+            parse_proof_target("example.com:8443"),
+            ("example.com".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_proof_target("[2606:4700::1]:8443"),
+            ("2606:4700::1".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_proof_target("[2606:4700::1]"),
+            ("2606:4700::1".to_string(), 443)
+        );
+        assert_eq!(
+            parse_proof_target("2606:4700::1"),
+            ("2606:4700::1".to_string(), 443)
+        );
     }
 }

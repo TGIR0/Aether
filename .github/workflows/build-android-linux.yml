@@ -1,0 +1,406 @@
+name: build-release-dev
+
+on:
+  push:
+    branches:
+      - "build/android-linux"
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Targets to build"
+        type: choice
+        default: "windows"
+        options:
+          - "windows"
+          - "test-only"
+          - "linux"
+          - "android"
+          - "all"
+      profile:
+        description: "Release LTO profile (fast = thin LTO + 16 cgu, fat = full LTO + 1 cgu)"
+        type: choice
+        default: "fast"
+        options:
+          - "fast"
+          - "fat"
+      run_tests:
+        description: "Run clippy + cargo-nextest in parallel on ubuntu-24.04"
+        type: boolean
+        default: true
+      publish:
+        description: "Publish built binaries to dev-android-linux release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fast-dev-${{ github.ref }}-${{ inputs.targets || 'all' }}-${{ inputs.profile || 'fast' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  test:
+    name: Fast Test + Clippy (ubuntu-24.04)
+    if: github.event_name == 'push' || inputs.run_tests == true || inputs.targets == 'test-only'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: aether
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Ensure CMake and Ninja
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build
+          fi
+      - name: Install mold + cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold,nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aether
+          shared-key: "aether-test-ubuntu24-v2"
+          cache-on-failure: true
+      - name: Clippy
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo clippy --all-targets -- -D warnings -D clippy::await_holding_lock
+      - name: Nextest
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo nextest run --no-fail-fast --all-targets
+      - name: Verify C99 aether.h + sdk_smoke.c
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -fsyntax-only -Iinclude examples/sdk_smoke.c
+          echo "C99 header + sdk_smoke syntax check: OK"
+
+  windows:
+    name: Build Windows x86_64 (${{ inputs.profile || 'fast' }})
+    if: github.event_name == 'push' || inputs.targets == 'windows' || inputs.targets == 'all'
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: aether
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup")
+          foreach ($p in $paths) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue } catch {}
+          }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Ensure CMake, Ninja, NASM, and lld-link
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install nasm --no-progress -y
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+              "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8NoBOM -Append
+            }
+          }
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $lld = Get-Command lld-link -ErrorAction SilentlyContinue
+          if (-not $lld -and (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8NoBOM -Append
+            $lld = "C:\Program Files\LLVM\bin\lld-link.exe"
+          }
+          if ($lld) {
+            "AETHER_WIN_RUSTFLAGS=-C linker=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+            Write-Output "Using fast linker: lld-link"
+          } else {
+            "AETHER_WIN_RUSTFLAGS=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+            Write-Output "Using default MSVC link.exe"
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aether
+          shared-key: "aether-win-v3-${{ inputs.profile || 'fast' }}"
+          cache-on-failure: true
+      - name: Build release binary
+        shell: pwsh
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'fast' }}
+        run: |
+          if ($env:AETHER_WIN_RUSTFLAGS) { $env:RUSTFLAGS = $env:AETHER_WIN_RUSTFLAGS }
+          if ($env:BUILD_PROFILE -eq 'fast') {
+            $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = '2'
+            $env:CARGO_PROFILE_RELEASE_LTO = 'off'
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
+          }
+          cargo build --release --locked --bin aether --target x86_64-pc-windows-msvc
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item -Force target/x86_64-pc-windows-msvc/release/aether.exe aether-windows-x86_64.exe
+          Compress-Archive -Force -Path target/x86_64-pc-windows-msvc/release/aether.exe,../LICENSE -DestinationPath aether-windows-x86_64.zip
+          (Get-FileHash aether-windows-x86_64.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii aether-windows-x86_64.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x86_64
+          path: |
+            aether/aether-windows-x86_64.exe
+            aether/aether-windows-x86_64.zip
+            aether/aether-windows-x86_64.sha256
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux x86_64 (${{ inputs.profile || 'fast' }})
+    if: github.event_name == 'push' || inputs.targets == 'linux' || inputs.targets == 'all'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: aether
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: Ensure CMake and Ninja
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build
+          fi
+      - name: Install mold
+        uses: taiki-e/install-action@mold
+      - name: Cache Go transports (lyrebird + psiphon)
+        id: pt-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            aether/pt
+            aether/LICENSES
+          key: linux-x86_64-pt-v1-${{ hashFiles('pt-build.sh', 'psiphon-build.sh') }}
+      - name: Build transports (cache miss only)
+        if: steps.pt-cache.outputs.cache-hit != 'true'
+        run: |
+          bash ../pt-build.sh linux amd64 "$PWD/pt" "" "$PWD/LICENSES"
+          bash ../psiphon-build.sh linux amd64 "$PWD/pt" "" "$PWD/LICENSES"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aether
+          shared-key: "aether-linux-v3-${{ inputs.profile || 'fast' }}"
+          cache-on-failure: true
+      - name: Build release binary (glibc)
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'fast' }}
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          if [ "$BUILD_PROFILE" = "fast" ]; then
+            export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          cargo build --release --locked --bin aether --features tor --target x86_64-unknown-linux-gnu
+      - name: Package
+        run: |
+          cp ../LICENSE LICENSES/aether-LICENSE.txt
+          cp -R pt target/x86_64-unknown-linux-gnu/release/pt
+          cp -R LICENSES target/x86_64-unknown-linux-gnu/release/LICENSES
+          cd target/x86_64-unknown-linux-gnu/release
+          tar -czf ../../../aether-linux-x86_64.tar.gz aether pt LICENSES
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x86_64
+          path: aether/aether-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  android:
+    name: Build Android ${{ matrix.abi }} (${{ inputs.profile || 'fast' }})
+    if: github.event_name == 'push' || inputs.targets == 'android' || inputs.targets == 'all'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+            goarch: arm64
+            goarm: ""
+            ndk_clang: aarch64-linux-android29-clang
+            archive: aether-android-arm64.tar.gz
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+            goarch: arm
+            goarm: "7"
+            ndk_clang: armv7a-linux-androideabi29-clang
+            archive: aether-android-armv7.tar.gz
+          - abi: x86_64
+            target: x86_64-linux-android
+            goarch: amd64
+            goarm: ""
+            ndk_clang: x86_64-linux-android29-clang
+            archive: aether-android-x86_64.tar.gz
+    defaults:
+      run:
+        working-directory: aether
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: Ensure CMake and Ninja
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build
+          fi
+      - id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+      - name: Cache cargo-ndk binary
+        id: ndk-bin-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-bin-ubuntu24-v1
+      - name: Install cargo-ndk (cache miss only)
+        if: steps.ndk-bin-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --locked
+      - name: Cache Android PIE transports
+        id: pt-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            aether/pt
+            aether/LICENSES
+          key: android-pt-${{ matrix.abi }}-v2-${{ hashFiles('pt-build.sh', 'psiphon-build.sh') }}
+      - name: Build Android PIE transports (cache miss only)
+        if: steps.pt-cache.outputs.cache-hit != 'true'
+        env:
+          NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          export CC="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.ndk_clang }}"
+          bash ../pt-build.sh android ${{ matrix.goarch }} "$PWD/pt" "${{ matrix.goarm }}" "$PWD/LICENSES"
+          bash ../psiphon-build.sh android ${{ matrix.goarch }} "$PWD/pt" "${{ matrix.goarm }}" "$PWD/LICENSES"
+          for bin in "$PWD/pt/lyrebird" "$PWD/pt/psiphon-tunnel-core"; do
+            etype=$(readelf -h "$bin" | awk '/Type:/ {print $2}')
+            echo "[android ${{ matrix.abi }}] $(basename "$bin") ELF type: $etype"
+            [ "$etype" = "DYN" ] || exit 1
+          done
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aether
+          shared-key: "aether-android-v4-${{ matrix.abi }}-${{ inputs.profile || 'fast' }}"
+          cache-on-failure: false
+      - name: Build release binary + libaether.so (16KB page aligned)
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'fast' }}
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          if [ "$BUILD_PROFILE" = "fast" ]; then
+            export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          under=$(echo "${{ matrix.target }}" | tr '-' '_')
+          upper=$(echo "$under" | tr '[:lower:]' '[:upper:]')
+          export "BORING_BSSL_RUST_CPPLIB_${under}=static:-bundle=c++"
+          export "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
+          cargo ndk -t ${{ matrix.abi }} --platform 29 build --release --locked --bin aether --lib --features tor
+          for elf in "target/${{ matrix.target }}/release/aether" "target/${{ matrix.target }}/release/libaether.so"; do
+            [ -f "$elf" ] || { echo "ERROR: missing $elf"; exit 1; }
+            needed=$(readelf -d "$elf" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+            echo "[android ${{ matrix.abi }}] $(basename "$elf") NEEDED: $needed"
+            if grep -qx 'libc++_shared.so' <<<"$needed"; then
+              echo "ERROR: libc++_shared.so still needed by $elf"; exit 1
+            fi
+            if [ "${{ matrix.abi }}" = "arm64-v8a" ] || [ "${{ matrix.abi }}" = "x86_64" ]; then
+              aligns=$(readelf -lW "$elf" | awk '/LOAD/ {print $NF}')
+              echo "[android ${{ matrix.abi }}] $(basename "$elf") LOAD alignments: $aligns"
+              for a in $aligns; do
+                if [ "$((a))" -lt 16384 ]; then
+                  echo "ERROR: $elf LOAD alignment $a < 16384 (16KB)"; exit 1
+                fi
+              done
+            fi
+          done
+      - name: Package
+        env:
+          NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.ndk_clang }}" \
+            -std=c99 -Wall -Wextra -Werror -O2 -Iinclude examples/sdk_smoke.c \
+            -ldl -o "target/${{ matrix.target }}/release/aether_sdk_smoke"
+          cp ../LICENSE LICENSES/aether-LICENSE.txt
+          cp -R pt target/${{ matrix.target }}/release/pt
+          cp -R LICENSES target/${{ matrix.target }}/release/LICENSES
+          mkdir -p target/${{ matrix.target }}/release/include
+          cp include/aether.h target/${{ matrix.target }}/release/include/aether.h
+          cd target/${{ matrix.target }}/release
+          tar -czf ../../../${{ matrix.archive }} aether libaether.so aether_sdk_smoke include pt LICENSES
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-${{ matrix.abi }}
+          path: aether/${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish to dev-android-linux
+    needs: [windows, linux, android]
+    if: >
+      always() && !cancelled() &&
+      (github.event_name == 'push' || inputs.publish == true) &&
+      (needs.windows.result == 'success' || needs.linux.result == 'success' || needs.android.result == 'success') &&
+      needs.windows.result != 'failure' && needs.linux.result != 'failure' && needs.android.result != 'failure'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * | tee SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: dev-android-linux
+          name: "Aether dev build (Windows + Android PIE + Linux)"
+          body: "Automated fast cloud builds from TGIR0/Aether build/android-linux."
+          prerelease: true
+          make_latest: "false"
+          files: dist/*

@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::error::{AetherError, Result};
-use crate::fragment::{FragmentConfig, FragmentingStream};
+use crate::fragment::{FragmentConfig, TcpFragmentStream};
 use crate::tls::{Fingerprint, ALPN_H2_HTTP1};
 
 /// The most of an answer that is read.
@@ -88,11 +88,13 @@ pub async fn send_fragmented(
         ech,
         timeout,
         fragment,
-        crate::tls::verify_web(),
+        crate::tls::api_verify_enabled(),
     )
     .await
 }
 
+/// Like `send_fragmented`, with explicit control over OS-root CA and hostname verification
+/// (used by Zero Trust sign-in so certificate checks stay on by default unless `--insecure`).
 pub async fn send_with_verify(
     request: &Request<'_>,
     fingerprint: &Fingerprint,
@@ -103,7 +105,7 @@ pub async fn send_with_verify(
 ) -> Result<Response> {
     tokio::time::timeout(
         timeout,
-        exchange(request, fingerprint, ech, fragment, verify),
+        exchange(request, fingerprint, ech, fragment, false, verify),
     )
     .await
     .map_err(|_| {
@@ -115,17 +117,56 @@ pub async fn send_with_verify(
     })?
 }
 
+pub(crate) async fn send_record_split(
+    request: &Request<'_>,
+    fingerprint: &Fingerprint,
+    timeout: Duration,
+) -> Result<Response> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let first_budget = timeout.min(Duration::from_secs(4));
+    match send_fragmented(
+        request,
+        fingerprint,
+        None,
+        first_budget,
+        FragmentConfig::tcp_header_only(1),
+    )
+    .await
+    {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining < Duration::from_millis(300) {
+                return Err(first_err);
+            }
+            send_fragmented(
+                request,
+                fingerprint,
+                None,
+                remaining,
+                FragmentConfig::tls_record_byte1(),
+            )
+            .await
+        }
+    }
+}
+
 async fn exchange(
     request: &Request<'_>,
     fingerprint: &Fingerprint,
     mut ech: Option<&mut Vec<u8>>,
     fragment: FragmentConfig,
+    force_record_split: bool,
     verify: bool,
 ) -> Result<Response> {
     let (address, port) = request.address.unwrap_or((request.host, request.port));
     let mut retried = false;
+    // Auto-split stages when ECH is used without explicit fragmentation:
+    // 0 = configured/plain, 1 = TCP byte-1 split, 2 = TLS-record byte-1 fallback.
+    let mut split_stage: u8 = if force_record_split { 2 } else { 0 };
+    let allow_oob = crate::upstream::configured().is_none() && !crate::ech::is_loopback_host(address);
     let tls = loop {
-        let mut config = configuration(fingerprint, verify.then_some(request.host))?;
+        let mut config = configuration(fingerprint, verify)?;
         if let Some(list) = ech.as_deref() {
             // BoringSSL takes a key it offers nothing from, and the name would go in the clear.
             crate::tls::ensure_offerable(list)?;
@@ -135,11 +176,45 @@ async fn exchange(
         }
         let tcp = dial(address, port).await?;
         let _ = tcp.set_nodelay(true);
-        let stream = FragmentingStream::new(tcp, fragment);
-        match tokio_boring::connect(config, request.sni.unwrap_or(request.host), stream).await {
+        let active_fragment = match split_stage {
+            1 => FragmentConfig::tcp_header_only(1),
+            2 => FragmentConfig::tls_record_byte1(),
+            _ => fragment,
+        };
+        let stream = TcpFragmentStream::new(tcp, active_fragment, allow_oob);
+        let can_auto_split = ech.is_some()
+            && !fragment.enabled
+            && split_stage < 2
+            && !crate::ech::is_loopback_host(address);
+        let connect_fut =
+            tokio_boring::connect(config, request.sni.unwrap_or(request.host), stream);
+        let connect_res = if can_auto_split && crate::upstream::configured().is_none() {
+            match tokio::time::timeout(Duration::from_millis(2500), connect_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    split_stage += 1;
+                    log::debug!(
+                        "[https] ECH handshake with {} timed out; escalating to split stage {split_stage}",
+                        authority(address, port)
+                    );
+                    continue;
+                }
+            }
+        } else {
+            connect_fut.await
+        };
+        match connect_res {
             Ok(tls) => break tls,
             Err(e) => {
                 let message = e.to_string();
+                if can_auto_split && crate::fragment::is_dpi_handshake_error(&message) {
+                    split_stage += 1;
+                    log::debug!(
+                        "[https] ECH handshake with {} failed ({message}); escalating to split stage {split_stage}",
+                        authority(address, port)
+                    );
+                    continue;
+                }
                 // BoringSSL reports a key the server turned down as ECH_REJECTED, and only then
                 // hands out the key the server sent back.
                 let retry = match ech.as_deref_mut() {
@@ -153,8 +228,9 @@ async fn exchange(
                 };
                 let Some((list, retry)) = retry else {
                     return Err(AetherError::Tls(format!(
-                        "handshake with {}: {message}",
-                        authority(address, port)
+                        "handshake with {}: {message}{}",
+                        authority(address, port),
+                        crate::tls::clock_skew_hint(&message),
                     )));
                 };
                 log::debug!(
@@ -179,17 +255,14 @@ async fn exchange(
 }
 
 /// The TLS of a request: the fingerprint, offering HTTP/2 then HTTP/1.1.
-fn configuration(
-    fingerprint: &Fingerprint,
-    verify_host: Option<&str>,
-) -> Result<ConnectConfiguration> {
+fn configuration(fingerprint: &Fingerprint, verify: bool) -> Result<ConnectConfiguration> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
     fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
-    if verify_host.is_some() {
+    if verify {
         if crate::tls::load_os_roots(&mut builder) == 0 {
             return Err(AetherError::Tls(
-                "certificates are to be checked, but no root certificates of the system could be loaded; --insecure skips the check".into(),
+                "TLS verification enabled but no OS root CA certificates could be loaded".into(),
             ));
         }
         builder.set_verify(boring::ssl::SslVerifyMode::PEER);
@@ -198,14 +271,8 @@ fn configuration(
         .build()
         .configure()
         .map_err(|e| AetherError::Tls(e.to_string()))?;
-    if let Some(host) = verify_host {
-        config.set_verify_hostname(false);
-        let param = config.param_mut();
-        match host.parse::<std::net::IpAddr>() {
-            Ok(ip) => param.set_ip(ip),
-            Err(_) => param.set_host(host),
-        }
-        .map_err(|e| AetherError::Tls(format!("the name to check, {host}: {e}")))?;
+    if verify {
+        config.set_verify_hostname(true);
     }
     fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
     Ok(config)
@@ -251,7 +318,7 @@ where
         .handshake(tls)
         .await
         .map_err(|e| failed("handshake", e))?;
-    let driver = tokio::spawn(async move {
+    let driver = crate::context::spawn(async move {
         let _ = connection.await;
     });
 
@@ -358,7 +425,7 @@ where
     tls.flush().await.map_err(failed)?;
 
     let mut answer = Http1Answer::default();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = vec![0u8; 8192];
     loop {
         match tls.read(&mut chunk).await {
             // The connection ended, with a close_notify or without one, which BoringSSL tells
@@ -699,11 +766,13 @@ mod tests {
         let headers = headers();
         let fragment = FragmentConfig {
             enabled: true,
+            mode: crate::fragment::FragmentMode::Tcp,
             size_min: 64,
             size_max: 64,
             delay_min_ms: 50,
             delay_max_ms: 50,
             sni_split: false,
+            header_split: 0,
         };
         for pieces in [Some(fragment), None] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -793,11 +862,13 @@ mod tests {
             headers: &headers,
             body: Some(b"{\"key\":\"x\"}"),
         };
-        let response = send(
+        let response = send_with_verify(
             &request,
             &Fingerprint::default(),
             None,
             Duration::from_secs(10),
+            FragmentConfig::disabled(),
+            false,
         )
         .await
         .expect("an answer");
@@ -853,11 +924,13 @@ mod tests {
             headers: &headers,
             body: None,
         };
-        let response = send(
+        let response = send_with_verify(
             &request,
             &Fingerprint::default(),
             None,
             Duration::from_secs(5),
+            FragmentConfig::disabled(),
+            false,
         )
         .await
         .expect("an answer before the connection ends");
@@ -1052,11 +1125,13 @@ mod tests {
             headers: &headers,
             body: None,
         };
-        let response = send(
+        let response = send_with_verify(
             &request,
             &Fingerprint::default(),
             None,
             Duration::from_secs(10),
+            FragmentConfig::disabled(),
+            false,
         )
         .await
         .expect("an answer");
@@ -1251,7 +1326,7 @@ mod tests {
             chunked.extend_from_slice(b"1\r\na\r\n");
         }
         chunked.extend_from_slice(b"0\r\n\r\n");
-        let endless_head = [b'x'; 200 * 1024];
+        let endless_head = vec![b'x'; 200 * 1024];
         let started = std::time::Instant::now();
         for raw in [&chunked[..], &endless_head[..]] {
             let mut answer = Http1Answer::default();
@@ -1270,6 +1345,54 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn send_fragmented_with_ech_keeps_fragmenting_and_splits_record_at_one() {
+        let _setting = crate::upstream::hold_setting().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut h1 = [0u8; 5];
+            tcp.read_exact(&mut h1).await.unwrap();
+            let len1 = u16::from_be_bytes([h1[3], h1[4]]) as usize;
+            let mut b1 = vec![0u8; len1];
+            tcp.read_exact(&mut b1).await.unwrap();
+            let mut h2 = [0u8; 5];
+            tcp.read_exact(&mut h2).await.unwrap();
+            let len2 = u16::from_be_bytes([h2[3], h2[4]]) as usize;
+            (h1[0], len1, b1, h2[0], len2)
+        });
+
+        let mut ech = crate::tls::decode_ech_config_list(CLOUDFLARE_ECH).expect("base64");
+        let headers = headers();
+        let request = Request {
+            method: "GET",
+            host: "api.example.test",
+            port: addr.port(),
+            address: Some(("127.0.0.1", addr.port())),
+            sni: None,
+            path: "/",
+            headers: &headers,
+            body: None,
+        };
+        let frag = FragmentConfig::tls_record_byte1();
+        let _ = send_fragmented(
+            &request,
+            &Fingerprint::default(),
+            Some(&mut ech),
+            Duration::from_secs(5),
+            frag,
+        )
+        .await;
+        let (t1, len1, b1, t2, len2) = server.await.unwrap();
+        assert_eq!(t1, 0x16);
+        assert_eq!(len1, 1);
+        assert_eq!(b1, vec![0x01]);
+        assert_eq!(t2, 0x16);
+        assert!(len2 > 100);
+    }
+
     #[test]
     fn an_authority_brackets_ipv6_and_leaves_out_port_443() {
         assert_eq!(
@@ -1279,5 +1402,114 @@ mod tests {
         assert_eq!(authority("1.1.1.1", 8443), "1.1.1.1:8443");
         assert_eq!(authority("2606:4700::1111", 443), "[2606:4700::1111]");
         assert_eq!(authority("::1", 853), "[::1]:853");
+    }
+
+    #[tokio::test]
+    async fn tls_verify_rejects_self_signed_cert_and_chrome_pq_populates_configured_fingerprint() {
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for key in [
+                    "AETHER_TLS_CHROME_PQ",
+                    "AETHER_TEAM",
+                    "AETHER_TLS_VERIFY",
+                    "AETHER_INSECURE",
+                ] {
+                    crate::settings::remove(key);
+                }
+            }
+        }
+
+        let _setting = crate::upstream::hold_setting().await;
+        let _options = crate::tls::hold_options().await;
+        let _cleanup = EnvGuard;
+        for key in [
+            "AETHER_TLS_CHROME_PQ",
+            "AETHER_TEAM",
+            "AETHER_TLS_VERIFY",
+            "AETHER_INSECURE",
+        ] {
+            crate::settings::remove(key);
+        }
+
+        crate::settings::set("AETHER_TLS_CHROME_PQ", "1");
+        let pq_fp = Fingerprint::configured();
+        assert!(pq_fp.groups.contains("X25519MLKEM768"), "{}", pq_fp.groups);
+        assert_eq!(pq_fp.cert_compression.as_deref(), Some("brotli"));
+        assert_eq!(pq_fp.alps.as_deref(), Some("new"));
+        assert!(pq_fp.ech_grease);
+        assert!(pq_fp.grease_sigalgs);
+        crate::settings::remove("AETHER_TLS_CHROME_PQ");
+
+        // AETHER_TLS_VERIFY=0 must override --team default verification.
+        crate::settings::set("AETHER_TEAM", "acme");
+        assert!(crate::tls::verify_enabled());
+        crate::settings::set("AETHER_TLS_VERIFY", "0");
+        assert!(!crate::tls::verify_enabled());
+        crate::settings::remove("AETHER_TEAM");
+
+        // AETHER_TLS_VERIFY=1 must reject a self-signed loopback server certificate.
+        crate::settings::set("AETHER_TLS_VERIFY", "1");
+        let (addr, listener, acceptor) = test_server(b"\x02h2").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+        let hdrs = headers();
+        let req = Request {
+            method: "GET",
+            host: "api.example.test",
+            port: addr.port(),
+            address: Some(("127.0.0.1", addr.port())),
+            sni: None,
+            path: "/",
+            headers: &hdrs,
+            body: None,
+        };
+        let err = send(&req, &Fingerprint::default(), None, Duration::from_secs(5))
+            .await
+            .expect_err("self-signed cert must be rejected when AETHER_TLS_VERIFY=1");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CERTIFICATE_VERIFY_FAILED") || msg.contains("verify"),
+            "unexpected error: {msg}"
+        );
+        let _ = server.await;
+    }
+
+    #[test]
+    fn http1_request_validation_rejects_crlf_and_framing_rejects_conflicting_lengths() {
+        let bad_headers = vec![("X-Test".to_string(), "ok\r\nEvil: 1".to_string())];
+        let req = Request {
+            method: "GET",
+            host: "example.com",
+            port: 443,
+            address: None,
+            sni: None,
+            path: "/",
+            headers: &bad_headers,
+            body: None,
+        };
+        assert!(validate_http1_request(&req).is_err());
+
+        let bad_path = Request {
+            path: "/ok HTTP/1.1\r\nHost: evil",
+            headers: &[],
+            ..req
+        };
+        assert!(validate_http1_request(&bad_path).is_err());
+
+        let same = vec![
+            ("Content-Length".to_string(), "5".to_string()),
+            ("content-length".to_string(), "5, 5".to_string()),
+        ];
+        assert!(matches!(framing(200, &same), Ok(Framing::Length(5))));
+
+        let conflicting = vec![
+            ("Content-Length".to_string(), "5".to_string()),
+            ("Content-Length".to_string(), "10".to_string()),
+        ];
+        assert!(framing(200, &conflicting).is_err());
     }
 }

@@ -55,16 +55,46 @@ pub(crate) fn masque_startup_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-pub(crate) async fn hunt_masque_peer(
+fn filter_masque_ports(ports: Vec<u16>, avoid_ports: &HashSet<u16>) -> Vec<u16> {
+    if avoid_ports.is_empty() {
+        return ports;
+    }
+    let filtered: Vec<u16> = ports
+        .iter()
+        .copied()
+        .filter(|p| !avoid_ports.contains(p))
+        .collect();
+    if filtered.is_empty() {
+        ports
+    } else {
+        filtered
+    }
+}
+
+pub(crate) async fn hunt_masque_peers(
     identity: &account::Identity,
     mode_str: &str,
     ip: prober::IpScan,
     avoid: &HashSet<IpAddr>,
-) -> Result<SocketAddr> {
+    want: usize,
+) -> Result<Vec<prober::ProbeResult>> {
+    let no_ports = HashSet::new();
+    hunt_masque_peers_avoiding_ports(identity, mode_str, ip, avoid, &no_ports, want).await
+}
+
+pub(crate) async fn hunt_masque_peers_avoiding_ports(
+    identity: &account::Identity,
+    mode_str: &str,
+    ip: prober::IpScan,
+    avoid: &HashSet<IpAddr>,
+    avoid_ports: &HashSet<u16>,
+    want: usize,
+) -> Result<Vec<prober::ProbeResult>> {
     log::info!(
         "[*] hunting for a working MASQUE gateway (deep connect-ip + data-plane verification)"
     );
     let mode = prober::ScanMode::parse(mode_str);
+    let ports = filter_masque_ports(prober::configured_masque_ports(), avoid_ports);
     let probe = prober::MasqueProbe {
         sni: quic::masque_sni()?,
         authority: quic::default_authority().to_string(),
@@ -73,18 +103,34 @@ pub(crate) async fn hunt_masque_peer(
         key_pem: std::sync::Arc::from(identity.key_pem.clone()),
         ech_config_list: tls::session_ech().map(std::sync::Arc::from),
         noize: noize_config(),
-        ports: prober::MASQUE_PORTS.to_vec(),
+        ports,
         ip,
         local_ipv4: parse_local_v4(&identity.ipv4),
     };
 
-    let best = prober::hunt_best_gateway_avoiding(&probe, mode, avoid).await?;
-    log::info!(
-        "[+] selected MASQUE gateway {}:{} (rtt {:?})",
-        best.ip,
-        best.port,
-        best.rtt
-    );
+    let picked = prober::hunt_top_gateways_avoiding(&probe, mode, avoid, want).await?;
+    if let Some(best) = picked.first() {
+        log::info!(
+            "[+] selected MASQUE gateway {}:{} (rtt {:?})",
+            best.ip,
+            best.port,
+            best.rtt
+        );
+    }
+    Ok(picked)
+}
+
+pub(crate) async fn hunt_masque_peer(
+    identity: &account::Identity,
+    mode_str: &str,
+    ip: prober::IpScan,
+    avoid: &HashSet<IpAddr>,
+) -> Result<SocketAddr> {
+    let best = hunt_masque_peers(identity, mode_str, ip, avoid, 1)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(AetherError::NoCleanEndpoint)?;
     Ok(SocketAddr::new(best.ip, best.port))
 }
 
@@ -96,17 +142,17 @@ fn masque_carrier() -> &'static str {
     }
 }
 
-pub(crate) async fn quick_verify_masque_peer(
+pub(crate) async fn quick_verify_masque_peer_rtt(
     identity: &account::Identity,
     peer: SocketAddr,
     ech: Option<Vec<u8>>,
     noize: noize::NoizeConfig,
-) -> bool {
+) -> Option<std::time::Duration> {
     let sni = match quic::masque_sni() {
         Ok(sni) => sni,
         Err(e) => {
             log::warn!("[-] {e}");
-            return false;
+            return None;
         }
     };
     let vp = quic::VerifyParams {
@@ -122,9 +168,19 @@ pub(crate) async fn quick_verify_masque_peer(
         local_ipv4: parse_local_v4(&identity.ipv4),
     };
 
-    if masque_h2::enabled() {
+    if masque_h2::enabled() || crate::oob_quic::enabled() {
+        let h2_target = if masque_h2::enabled() {
+            masque_h2::h2_peer(peer)
+        } else {
+            let target = crate::oob_quic::oob_h2_peer(peer);
+            // Distinct --oob-h2-peer cannot verify reachability of a different cached QUIC IP.
+            if target.ip() != peer.ip() {
+                return None;
+            }
+            target
+        };
         let cfg = masque_h2::H2TunnelConfig {
-            peer: masque_h2::h2_peer(peer),
+            peer: h2_target,
             sni,
             authority: quic::default_authority().to_string(),
             path: quic::default_path().to_string(),
@@ -135,13 +191,25 @@ pub(crate) async fn quick_verify_masque_peer(
             pin_endpoint: true,
             expected_pins: consts::MASQUE_PINS,
             ech_config_list: ech,
+            fragment: true,
         };
         return masque_h2::verify_h2(&cfg, std::time::Duration::from_secs(5))
             .await
-            .is_ok();
+            .ok();
     }
 
-    quic::verify_masque(&vp).await.is_ok()
+    quic::verify_masque(&vp).await.ok()
+}
+
+pub(crate) async fn quick_verify_masque_peer(
+    identity: &account::Identity,
+    peer: SocketAddr,
+    ech: Option<Vec<u8>>,
+    noize: noize::NoizeConfig,
+) -> bool {
+    quick_verify_masque_peer_rtt(identity, peer, ech, noize)
+        .await
+        .is_some()
 }
 
 fn pinned_peer() -> Option<String> {
@@ -155,42 +223,60 @@ pub(crate) async fn run_masque(
     gool_inner: Option<String>,
 ) -> Result<()> {
     let forced = pinned_peer();
-
+    let sni_pool = crate::sni::SniPool::from_env()?;
+    let mut sni_strikes = crate::sni::SniStrikes::default();
+    let mut active_sni = sni_strikes.pick_next(&sni_pool, Instant::now());
     let mut quick_peer: Option<SocketAddr> = None;
 
-    if forced.is_none() {
-        if let Some(assigned) = team_endpoint() {
-            log::info!("[*] verifying the endpoint the organization assigned: {assigned}");
-            if quick_verify_masque_peer(&identity, assigned, tls::session_ech(), noize_config())
-                .await
-            {
-                log::info!("[+] the assigned endpoint {assigned} works; skipping the scan");
-                quick_peer = Some(assigned);
-            } else {
-                log::warn!(
-                    "[-] the assigned endpoint {assigned} did not answer; falling back to scanning"
-                );
+    {
+        let _startup_sni = crate::sni::SessionSniGuard::set(active_sni.render());
+        if forced.is_none() {
+            if let Some(assigned) = team_endpoint() {
+                log::info!("[*] verifying the endpoint the organization assigned: {assigned}");
+                if quick_verify_masque_peer(&identity, assigned, tls::session_ech(), noize_config())
+                    .await
+                {
+                    log::info!("[+] the assigned endpoint {assigned} works; skipping the scan");
+                    quick_peer = Some(assigned);
+                } else {
+                    log::warn!(
+                        "[-] the assigned endpoint {assigned} did not answer; falling back to scanning"
+                    );
+                }
             }
         }
-    }
 
-    if forced.is_none() && quick_peer.is_none() {
-        if let Some(cached) = lastconn::load(&lastconn_path) {
-            let ring = lastconn::usable_peers(&cached, masque_carrier());
-            if !ring.is_empty() && want_quick_reconnect(&cached).await {
-                for peer in ring {
-                    log::info!("[*] verifying cached gateway {peer} before reuse");
-                    if quick_verify_masque_peer(&identity, peer, tls::session_ech(), noize_config())
+        if forced.is_none() && quick_peer.is_none() {
+            if let Some(cached) = lastconn::load(&lastconn_path) {
+                let ip_filter = crate::settings::var("AETHER_IP")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| prober::IpScan::parse(&v))
+                    .unwrap_or(prober::IpScan::V4);
+                let carrier = masque_carrier();
+                let ring = lastconn::usable_peers_for_family(&cached, carrier, ip_filter);
+                if !ring.is_empty() && want_quick_reconnect(&cached, carrier).await {
+                    for peer in ring {
+                        log::info!("[*] verifying cached gateway {peer} before reuse");
+                        if quick_verify_masque_peer(
+                            &identity,
+                            peer,
+                            tls::session_ech(),
+                            noize_config(),
+                        )
                         .await
-                    {
-                        log::info!("[+] cached gateway {peer} still works; skipping scan");
-                        quick_peer = Some(peer);
-                        break;
+                        {
+                            log::info!("[+] cached gateway {peer} still works; skipping scan");
+                            quick_peer = Some(peer);
+                            break;
+                        }
+                        log::warn!(
+                            "[-] cached gateway {peer} no longer answers; trying the next one"
+                        );
                     }
-                    log::warn!("[-] cached gateway {peer} no longer answers; trying the next one");
-                }
-                if quick_peer.is_none() {
-                    log::warn!("[-] no remembered gateway answers; scanning fresh");
+                    if quick_peer.is_none() {
+                        log::warn!("[-] no remembered gateway answers; scanning fresh");
+                    }
                 }
             }
         }
@@ -206,19 +292,53 @@ pub(crate) async fn run_masque(
 
     let mut last_good_peer: Option<SocketAddr> = None;
     let mut strikes = GatewayStrikes::default();
+    let mut port_override: Option<SocketAddr> = None;
 
     loop {
+        let wire_sni = active_sni.render();
+        let _sni_guard = crate::sni::SessionSniGuard::set(wire_sni.clone());
+        if sni_pool.is_multi()
+            || matches!(
+                active_sni,
+                crate::sni::SniSpec::None | crate::sni::SniSpec::Wildcard(_)
+            )
+        {
+            let shown = if wire_sni.is_empty() {
+                "<none>"
+            } else {
+                wire_sni.as_str()
+            };
+            log::info!("[*] masque SNI: {shown}");
+        }
+
         if forced.is_none() {
-            if let Some(peer) = strikes.give_up(Instant::now(), MASQUE_GATEWAY_REST) {
+            let now = Instant::now();
+            if let Some(peer) = strikes.give_up(now, MASQUE_GATEWAY_REST) {
+                lastconn::record_failure(
+                    &lastconn_path,
+                    &peer.to_string(),
+                    masque_carrier(),
+                    MASQUE_GATEWAY_REST.as_secs(),
+                );
                 log::warn!(
                     "[-] gateway {peer} failed {MASQUE_GATEWAY_STRIKES} times in a row; leaving it out of the scans for {:?}",
                     MASQUE_GATEWAY_REST
                 );
+                if strikes.left_out_ports(now).contains(&peer.port()) {
+                    log::warn!(
+                        "[-] destination port {} hit {MASQUE_PORT_STRIKES} gateway failures; cooling it down for {:?}",
+                        peer.port(),
+                        MASQUE_PORT_REST
+                    );
+                }
                 last_good_peer = None;
             }
         }
 
-        let peer = if let Some(p) = quick_peer.take() {
+        let used_port_override = port_override.is_some();
+        let peer = if let Some(p) = port_override.take() {
+            p
+        } else if let Some(p) = quick_peer.take() {
             p
         } else {
             let retried = match last_good_peer {
@@ -250,30 +370,70 @@ pub(crate) async fn run_masque(
                             return Err(AetherError::from(TunnelError::BadPeer(p.to_string())))
                         }
                     },
-                    None => match hunt_masque_peer(
-                        &identity,
-                        &mode_str,
-                        ip,
-                        &strikes.left_out(Instant::now()),
-                    )
-                    .await
-                    {
-                        Ok(peer) => peer,
-                        Err(e) => {
-                            log::warn!(
-                                "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
-                            );
-                            tokio::time::sleep(masque_reconnect_delay()).await;
-                            continue;
+                    None => {
+                        let now = Instant::now();
+                        match hunt_masque_peers_avoiding_ports(
+                            &identity,
+                            &mode_str,
+                            ip,
+                            &strikes.left_out(now),
+                            &strikes.left_out_ports(now),
+                            4,
+                        )
+                        .await
+                        {
+                            Ok(picked) => {
+                                let profile = noize_profile();
+                                let carrier = masque_carrier();
+                                // Seed secondary verified edges first so primary stays at ring head.
+                                for extra in picked.iter().skip(1).rev() {
+                                    lastconn::save_with_rtt(
+                                        &lastconn_path,
+                                        &SocketAddr::new(extra.ip, extra.port).to_string(),
+                                        &profile,
+                                        carrier,
+                                        Some(extra.rtt.as_millis() as u64),
+                                    );
+                                }
+                                let best = picked[0];
+                                SocketAddr::new(best.ip, best.port)
+                            }
+                            Err(e) => {
+                                if crate::watchdog::wait_if_network_offline(None).await {
+                                    continue;
+                                }
+                                log::warn!(
+                                    "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
+                                );
+                                if sni_pool.is_multi() {
+                                    sni_strikes.using(&active_sni);
+                                    let now = Instant::now();
+                                    if sni_strikes.ended(
+                                        std::time::Duration::ZERO,
+                                        crate::sni::FailureKind::DpiBlackhole,
+                                        now,
+                                    ) {
+                                        let next = sni_strikes.pick_next(&sni_pool, now);
+                                        log::info!(
+                                            "[*] rotating MASQUE SNI {} -> {} after scan miss",
+                                            active_sni.display_label(),
+                                            next.display_label()
+                                        );
+                                        active_sni = next;
+                                    }
+                                }
+                                tokio::time::sleep(masque_reconnect_delay()).await;
+                                continue;
+                            }
                         }
-                    },
+                    }
                 },
             }
         };
 
         log::info!("[+] using cloudflare edge {peer}");
 
-        if forced.is_none() {
+        if forced.is_none() && !used_port_override {
             let profile = noize_profile();
             lastconn::save(
                 &lastconn_path,
@@ -289,12 +449,19 @@ pub(crate) async fn run_masque(
         let started = Instant::now();
         let ended = match &gool_inner {
             Some(path) => {
+                if crate::h2_pool::configured_pool_size() > 1 {
+                    log::warn!(
+                        "[-] --h2-pool applies to direct MASQUE mode; gool uses a single outer tunnel"
+                    );
+                }
                 run_gool_tunnel(&identity, peer, tls::session_ech(), &listeners, path).await
             }
             None => {
-                run_masque_tunnel(
+                let extra_peers = h2_pool_extra_peers(&lastconn_path, peer, forced.is_some());
+                run_masque_tunnel_with_peers(
                     &identity,
                     peer,
+                    &extra_peers,
                     tls::session_ech(),
                     noize_config(),
                     &listeners,
@@ -302,10 +469,46 @@ pub(crate) async fn run_masque(
                 .await
             }
         };
-        strikes.ended(started.elapsed());
+        let lasted = started.elapsed();
+        crate::control::inc_reconnects();
+        if crate::watchdog::wait_if_network_offline(Some(peer.ip())).await {
+            continue;
+        }
+        strikes.ended(lasted);
+        sni_strikes.using(&active_sni);
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
-            Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),
+            Err(e) => {
+                let err_text = e.to_string();
+                let kind = crate::sni::classify_error(&err_text, peer.port());
+                log::warn!("[-] MASQUE tunnel ended: {err_text}; reconnecting");
+                let can_switch_port = kind == crate::sni::FailureKind::CdnEcmpMiss
+                    && masque_h2::enabled()
+                    && forced.is_none()
+                    && crate::settings::var("AETHER_MASQUE_H2_PEER").is_err();
+                if can_switch_port {
+                    let alt = crate::sni::alternate_h2_port(peer);
+                    log::info!(
+                        "[*] switching HTTP/2 MASQUE peer from {peer} to dedicated port {alt}"
+                    );
+                    port_override = Some(alt);
+                } else if sni_pool.is_multi() {
+                    let rot_kind = if kind == crate::sni::FailureKind::CdnEcmpMiss {
+                        crate::sni::FailureKind::DpiReset
+                    } else {
+                        kind
+                    };
+                    if sni_strikes.ended(lasted, rot_kind, Instant::now()) {
+                        let next = sni_strikes.pick_next(&sni_pool, Instant::now());
+                        log::info!(
+                            "[*] rotating MASQUE SNI {} -> {} ({kind:?})",
+                            active_sni.display_label(),
+                            next.display_label()
+                        );
+                        active_sni = next;
+                    }
+                }
+            }
         }
 
         tokio::time::sleep(masque_reconnect_delay()).await;
@@ -316,23 +519,35 @@ const MASQUE_GATEWAY_STRIKES: u32 = 2;
 
 const MASQUE_GATEWAY_REST: std::time::Duration = std::time::Duration::from_secs(300);
 
+const MASQUE_PORT_STRIKES: u32 = 2;
+
+const MASQUE_PORT_REST: std::time::Duration = std::time::Duration::from_secs(120);
+
 #[derive(Debug, Default)]
 struct GatewayStrikes {
     current: Option<SocketAddr>,
     in_a_row: u32,
     resting: HashMap<IpAddr, Instant>,
+    port_strikes: HashMap<u16, u32>,
+    resting_ports: HashMap<u16, Instant>,
 }
 
 impl GatewayStrikes {
     fn using(&mut self, peer: SocketAddr) {
-        if self.current != Some(peer) {
-            self.current = Some(peer);
+        if self.current.map(|p| p.ip()) != Some(peer.ip()) {
             self.in_a_row = 0;
         }
+        self.current = Some(peer);
     }
 
     fn ended(&mut self, lasted: std::time::Duration) {
         self.in_a_row = count_tunnel_end(self.in_a_row, lasted);
+        if self.in_a_row == 0 {
+            if let Some(peer) = self.current {
+                self.port_strikes.remove(&peer.port());
+                self.resting_ports.remove(&peer.port());
+            }
+        }
     }
 
     fn give_up(&mut self, now: Instant, rest: std::time::Duration) -> Option<SocketAddr> {
@@ -342,6 +557,13 @@ impl GatewayStrikes {
         self.in_a_row = 0;
         let peer = self.current.take()?;
         self.resting.insert(peer.ip(), now + rest);
+        let strikes = self.port_strikes.entry(peer.port()).or_insert(0);
+        *strikes = strikes.saturating_add(1);
+        if *strikes >= MASQUE_PORT_STRIKES {
+            *strikes = 0;
+            self.resting_ports
+                .insert(peer.port(), now + MASQUE_PORT_REST);
+        }
         Some(peer)
     }
 
@@ -349,12 +571,18 @@ impl GatewayStrikes {
         self.resting.retain(|_, until| *until > now);
         self.resting.keys().copied().collect()
     }
+
+    fn left_out_ports(&mut self, now: Instant) -> HashSet<u16> {
+        self.resting_ports.retain(|_, until| *until > now);
+        self.resting_ports.keys().copied().collect()
+    }
 }
 
 pub(crate) struct MasqueHop {
     pub(crate) stack: netstack::StackHandle,
     pub(crate) exit: TunnelExit,
-    _ctrl: tokio::sync::mpsc::Sender<quic::Control>,
+    pub(crate) ctrl: tokio::sync::mpsc::Sender<quic::Control>,
+    pub(crate) tun_guard: Option<crate::tun::TunAttachGuard>,
     _guard: TaskGuard,
 }
 
@@ -366,8 +594,10 @@ pub(crate) struct Hop<'a> {
     pub(crate) mtu: usize,
     pub(crate) datagram: usize,
     pub(crate) version_bait: bool,
+    pub(crate) fragment: bool,
     pub(crate) startup: std::time::Duration,
     pub(crate) label: &'a str,
+    pub(crate) tun: Option<&'a crate::tun::TunRuntime>,
 }
 
 pub(crate) async fn establish_masque(
@@ -382,8 +612,10 @@ pub(crate) async fn establish_masque(
         mtu,
         datagram,
         version_bait,
+        fragment,
         startup,
         label,
+        tun,
     } = hop;
     let sni = quic::masque_sni()?;
     let (chans, internals) = quic::channels();
@@ -393,14 +625,28 @@ pub(crate) async fn establish_masque(
         ctrl_tx,
     } = chans;
 
+    let (outbound_tx, inbound_rx, tun_guard) = match tun {
+        Some(rt) => {
+            let v4 = identity.local_ipv4().ok();
+            let v6 = identity.ipv6.split('/').next().and_then(|s| s.parse().ok());
+            let (ns_out, ns_in, guard) = rt.attach(outbound_tx, inbound_rx, v4, v6);
+            (ns_out, ns_in, Some(guard))
+        }
+        None => (outbound_tx, inbound_rx, None),
+    };
+    let tun_addr_updater = tun_guard.as_ref().map(crate::tun::TunAttachGuard::addr_updater);
+
     let stack = netstack::spawn(&identity.ipv4, &identity.ipv6, mtu, inbound_rx, outbound_tx)?;
 
     let mut guard = TaskGuard::new();
 
     let (addr_tx, mut addr_rx) = tokio::sync::mpsc::channel::<quic::AssignedAddr>(8);
     let bridge_stack = stack.clone();
-    let bridge_task = tokio::spawn(async move {
+    let bridge_task = crate::context::spawn(async move {
         while let Some(a) = addr_rx.recv().await {
+            if let Some(ref updater) = tun_addr_updater {
+                updater.set(a.ip);
+            }
             let res = match a.ip {
                 IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None).await,
                 IpAddr::V6(v6) => bridge_stack.set_addrs(None, Some((v6, a.prefix))).await,
@@ -427,9 +673,13 @@ pub(crate) async fn establish_masque(
             pin_endpoint: true,
             expected_pins: consts::MASQUE_PINS,
             ech_config_list: ech,
+            fragment,
         };
+        if crate::oob_quic::enabled() {
+            log::warn!("[-] --oob-h2 is ignored on HTTP/2; it only applies to HTTP/3 (QUIC)");
+        }
         log::info!("[+] [{label}] MASQUE transport: HTTP/2 (TCP) to {peer} (inner mtu {mtu})");
-        tokio::spawn(masque_h2::run(
+        crate::context::spawn(masque_h2::run(
             h2cfg,
             internals,
             Some(addr_tx),
@@ -450,17 +700,50 @@ pub(crate) async fn establish_masque(
             max_datagram: datagram,
             version_bait,
         };
-        log::info!(
-            "[+] [{label}] MASQUE transport: HTTP/3 (QUIC) to {peer} (inner mtu {mtu}, datagram {})",
-            cfg.datagram_budget()
-        );
-        tokio::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
+        if crate::oob_quic::enabled_for_hop(version_bait) {
+            let mode_tag = match crate::oob_quic::oob_region() {
+                Some(r) => format!("OOB-Region={r} bootstrap -> direct UDP"),
+                None if crate::oob_quic::oob_proxy().is_some() => {
+                    "OOB-Proxy bootstrap -> direct UDP".to_string()
+                }
+                None => "OOB-H2 bootstrap".to_string(),
+            };
+            log::info!(
+                "[+] [{label}] MASQUE transport: HTTP/3 (QUIC, {mode_tag}) to {peer} (inner mtu {mtu}, datagram {})",
+                cfg.datagram_budget()
+            );
+            crate::context::spawn(crate::oob_quic::run(
+                cfg,
+                internals,
+                Some(addr_tx),
+                Some(ready_tx),
+            ))
+        } else {
+            log::info!(
+                "[+] [{label}] MASQUE transport: HTTP/3 (QUIC) to {peer} (inner mtu {mtu}, datagram {})",
+                cfg.datagram_budget()
+            );
+            crate::context::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
+        }
     };
     guard.push(tunnel_task.abort_handle());
 
-    let startup_timeout = startup;
+    let startup_timeout = if !h2
+        && crate::oob_quic::enabled_for_hop(version_bait)
+        && crate::oob_quic::oob_region().is_some()
+    {
+        startup.max(std::time::Duration::from_secs(45))
+    } else {
+        startup
+    };
     match tokio::time::timeout(startup_timeout, ready_rx).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            crate::context::set_active_endpoint(
+                if h2 { "masque-h2" } else { "masque-h3" },
+                Some(peer.to_string()),
+                None,
+            );
+        }
         Ok(Err(_)) => {
             let joined = tunnel_task.await;
             return Err(AetherError::from(match joined {
@@ -490,9 +773,51 @@ pub(crate) async fn establish_masque(
     Ok(MasqueHop {
         stack,
         exit: tunnel_task,
-        _ctrl: ctrl_tx,
+        ctrl: ctrl_tx,
+        tun_guard,
         _guard: guard,
     })
+}
+
+pub(crate) fn h2_pool_extra_peers(
+    lastconn_path: &str,
+    primary: SocketAddr,
+    forced: bool,
+) -> Vec<SocketAddr> {
+    if forced
+        || !masque_h2::enabled()
+        || crate::h2_pool::configured_pool_size() <= 1
+        || primary.ip().is_loopback()
+        || crate::settings::var("AETHER_MASQUE_H2_PEER").is_ok()
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let family = if primary.is_ipv6() {
+        prober::IpScan::V6
+    } else {
+        prober::IpScan::V4
+    };
+    if let Some(cached) = lastconn::load(lastconn_path) {
+        out.extend(lastconn::usable_peers_for_family(
+            &cached,
+            lastconn::CARRIER_MASQUE_H2,
+            family,
+        ));
+    }
+    out
+}
+
+fn h2_pool_slot_peers(primary: SocketAddr, extra_peers: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut peers = vec![primary];
+    let mut seen = HashSet::new();
+    seen.insert(primary.ip());
+    for &cand in extra_peers {
+        if cand.is_ipv4() == primary.is_ipv4() && seen.insert(cand.ip()) {
+            peers.push(cand);
+        }
+    }
+    peers
 }
 
 pub(crate) async fn run_masque_tunnel(
@@ -502,8 +827,35 @@ pub(crate) async fn run_masque_tunnel(
     noize: noize::NoizeConfig,
     listeners: &Listeners,
 ) -> Result<()> {
+    run_masque_tunnel_with_peers(identity, peer, &[], ech, noize, listeners).await
+}
+
+pub(crate) async fn run_masque_tunnel_with_peers(
+    identity: &account::Identity,
+    peer: SocketAddr,
+    extra_peers: &[SocketAddr],
+    ech: Option<Vec<u8>>,
+    noize: noize::NoizeConfig,
+    listeners: &Listeners,
+) -> Result<()> {
     let h2 = masque_h2::enabled();
     let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
+
+    if !h2 && crate::h2_pool::configured_pool_size() > 1 {
+        log::warn!(
+            "[-] --h2-pool is ignored on HTTP/3 (QUIC); pass --h2 to enable parallel HTTP/2 tunnels"
+        );
+    }
+
+    let pool_size = crate::h2_pool::configured_pool_size();
+    if h2 && pool_size > 1 && listeners.tun_enabled() {
+        log::warn!(
+            "[-] --h2-pool {pool_size} is disabled while --tun is active; using a single HTTP/2 tunnel for L3 TUN"
+        );
+    }
+    if should_use_h2_pool(h2, pool_size, listeners.tun_enabled()) {
+        return run_masque_h2_pool(identity, dial, extra_peers, ech, noize, listeners).await;
+    }
 
     let mut hop = establish_masque(
         identity,
@@ -515,14 +867,52 @@ pub(crate) async fn run_masque_tunnel(
             mtu: masque_tunnel_mtu(),
             datagram: quic::MAX_DATAGRAM_SIZE,
             version_bait: true,
+            fragment: true,
             startup: masque_startup_timeout(),
             label: "masque",
+            tun: listeners.tun(),
         },
     )
     .await?;
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&hop.stack, &policy, "masque").await?;
+
+    if let Some(ref tun_guard) = hop.tun_guard {
+        tun_guard.activate_routes(dial.ip())?;
+    }
+
+    let mut _netmon_guard = TaskGuard::new();
+    let (mut net_rx, net_abort) = crate::tun::spawn_net_monitor_for(
+        std::time::Duration::from_secs(3),
+        Some(dial.ip()),
+    );
+    _netmon_guard.push(net_abort);
+    let ctrl = hop.ctrl.clone();
+    let dial_ip = dial.ip();
+    let migrate_task = crate::context::spawn(async move {
+        while net_rx.changed().await.is_ok() {
+            if net_rx.borrow().is_offline() {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if crate::tun::local_egress_snapshot_for(Some(dial_ip)).is_offline() {
+                    log::warn!(
+                        "[-] local network offline (no default route); closing tunnel to wait for link"
+                    );
+                    let _ = ctrl.send(quic::Control::Close).await;
+                    break;
+                }
+            }
+            if ctrl.send(quic::Control::Migrate).await.is_err() {
+                break;
+            }
+            if h2 {
+                log::info!("[*] triggered HTTP/2 liveness probe after network change");
+            } else {
+                log::info!("[*] triggered QUIC path migration after network change");
+            }
+        }
+    });
+    _netmon_guard.push(migrate_task.abort_handle());
 
     let tunnel_result = tokio::select! {
         result = &mut hop.exit => result,
@@ -537,6 +927,335 @@ pub(crate) async fn run_masque_tunnel(
     }
 }
 
+fn should_use_h2_pool(h2: bool, pool_size: usize, tun_enabled: bool) -> bool {
+    h2 && pool_size > 1 && !tun_enabled
+}
+
+const H2_POOL_SLOT_RESPAWN_MAX_FAILS: u32 = 4;
+const H2_POOL_SLOT_HEALTHY_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn h2_pool_respawn_backoff(consecutive_fails: u32) -> std::time::Duration {
+    match consecutive_fails {
+        0 | 1 => std::time::Duration::from_secs(1),
+        2 => std::time::Duration::from_secs(2),
+        3 => std::time::Duration::from_secs(5),
+        _ => std::time::Duration::from_secs(10),
+    }
+}
+
+async fn run_masque_h2_pool(
+    identity: &account::Identity,
+    primary: SocketAddr,
+    extra_peers: &[SocketAddr],
+    ech: Option<Vec<u8>>,
+    noize: noize::NoizeConfig,
+    listeners: &Listeners,
+) -> Result<()> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let want = crate::h2_pool::configured_pool_size();
+    if matches!(
+        crate::sysprofile::tuning().tier,
+        crate::sysprofile::Tier::UltraLow | crate::sysprofile::Tier::Low
+    ) && want > 2
+    {
+        log::warn!(
+            "[-] --h2-pool {want} on a low-memory profile multiplies per-tunnel buffers; consider --h2-pool 2"
+        );
+    }
+    let mtu = masque_tunnel_mtu();
+    let startup = masque_startup_timeout();
+    let candidate_peers = h2_pool_slot_peers(primary, extra_peers);
+
+    let mut futs = Vec::with_capacity(want);
+    for idx in 0..want {
+        let target = candidate_peers[idx % candidate_peers.len()];
+        let ech_i = ech.clone();
+        let noize_i = noize.clone();
+        futs.push(async move {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 120)).await;
+            }
+            let label = format!("masque-h2-{idx}");
+            // Bound secondary edge startup so a stale cached peer fails over to primary quickly.
+            let target_startup = if target != primary {
+                startup.min(std::time::Duration::from_secs(4))
+            } else {
+                startup
+            };
+            match establish_masque(
+                identity,
+                Hop {
+                    peer: target,
+                    ech: ech_i.clone(),
+                    noize: noize_i.clone(),
+                    h2: true,
+                    mtu,
+                    datagram: quic::MAX_DATAGRAM_SIZE,
+                    version_bait: false,
+                    fragment: true,
+                    startup: target_startup,
+                    label: &label,
+                    tun: None,
+                },
+            )
+            .await
+            {
+                Ok(hop) => Ok((target, hop)),
+                Err(e) if target != primary => {
+                    log::debug!(
+                        "[-] masque h2 pool slot {idx} edge {target} failed ({e}); falling back to {primary}"
+                    );
+                    establish_masque(
+                        identity,
+                        Hop {
+                            peer: primary,
+                            ech: ech_i,
+                            noize: noize_i,
+                            h2: true,
+                            mtu,
+                            datagram: quic::MAX_DATAGRAM_SIZE,
+                            version_bait: false,
+                            fragment: true,
+                            startup,
+                            label: &label,
+                            tun: None,
+                        },
+                    )
+                    .await
+                    .map(|hop| (primary, hop))
+                }
+                Err(e) => Err(e),
+            }
+        });
+    }
+
+    let results = futures::future::join_all(futs).await;
+    let mut hops = Vec::new();
+    let mut slot_peers = Vec::new();
+    let mut first_err: Option<AetherError> = None;
+    for res in results {
+        match res {
+            Ok((peer_used, hop)) => {
+                slot_peers.push(peer_used);
+                hops.push(hop);
+            }
+            Err(e) => {
+                log::warn!("[-] masque h2 pool slot failed: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if hops.is_empty() {
+        return Err(first_err.unwrap_or_else(|| AetherError::Masque("empty h2 pool".into())));
+    }
+
+    let pool_len = hops.len();
+    let distinct_edges: HashSet<IpAddr> = slot_peers.iter().map(SocketAddr::ip).collect();
+    log::info!(
+        "[+] masque h2 pool: {pool_len}/{want} tunnels ready across {} edge(s) (flow-sharded)",
+        distinct_edges.len()
+    );
+
+    let stacks: Vec<netstack::StackHandle> = hops.iter().map(|h| h.stack.clone()).collect();
+    let primary_stack = stacks[0].clone();
+    let pool = crate::h2_pool::StackPool::new(stacks);
+
+    let policy = exitloc::Policy::from_env();
+    exitloc::settle(&primary_stack, &policy, "masque").await?;
+
+    let make_exit = |idx: usize, exit: TunnelExit| async move { (idx, exit.await) };
+    let make_respawn = |idx: usize, target: SocketAddr, delay: std::time::Duration| {
+        let ech_i = ech.clone();
+        let noize_i = noize.clone();
+        async move {
+            tokio::time::sleep(delay).await;
+            let label = format!("masque-h2-{idx}");
+            let outcome = establish_masque(
+                identity,
+                Hop {
+                    peer: target,
+                    ech: ech_i,
+                    noize: noize_i,
+                    h2: true,
+                    mtu,
+                    datagram: quic::MAX_DATAGRAM_SIZE,
+                    version_bait: false,
+                    fragment: true,
+                    startup,
+                    label: &label,
+                    tun: None,
+                },
+            )
+            .await;
+            (idx, outcome)
+        }
+    };
+
+    let mut exits: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut respawns: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut guards = Vec::with_capacity(pool_len);
+    let mut slot_started = vec![Instant::now(); pool_len];
+    let mut slot_fails = vec![0u32; pool_len];
+    for (idx, hop) in hops.into_iter().enumerate() {
+        let MasqueHop {
+            stack: _,
+            exit,
+            ctrl,
+            tun_guard,
+            _guard,
+        } = hop;
+        guards.push(Some((ctrl, tun_guard, _guard)));
+        exits.push(make_exit(idx, exit));
+    }
+
+    let mut _netmon_guard = TaskGuard::new();
+    let (mut net_rx, net_abort) = crate::tun::spawn_net_monitor_for(
+        std::time::Duration::from_secs(3),
+        Some(primary.ip()),
+    );
+    _netmon_guard.push(net_abort);
+
+    let make_guard = |stack: netstack::StackHandle, pol: Option<exitloc::Policy>| {
+        Box::pin(async move { exit_policy_guard(&stack, &pol).await })
+    };
+
+    let mut last_exit: Option<std::result::Result<Result<()>, tokio::task::JoinError>> = None;
+    let serve = listeners.serve_pool(&pool);
+    tokio::pin!(serve);
+    let mut watched_slot: usize = 0;
+    let mut netmon_open = true;
+    let mut policy_guard = make_guard(primary_stack, policy.clone());
+    loop {
+        tokio::select! {
+            changed = net_rx.changed(), if netmon_open => {
+                if changed.is_ok() {
+                    let is_offline = if net_rx.borrow().is_offline() {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        crate::tun::local_egress_snapshot_for(Some(primary.ip())).is_offline()
+                    } else {
+                        false
+                    };
+                    if is_offline {
+                        log::warn!(
+                            "[-] local network offline (no default route); closing HTTP/2 pool to wait for link"
+                        );
+                    }
+                    let mut notified = 0usize;
+                    for slot in guards.iter().flatten() {
+                        let cmd = if is_offline {
+                            quic::Control::Close
+                        } else {
+                            quic::Control::Migrate
+                        };
+                        if slot.0.try_send(cmd).is_ok() {
+                            notified += 1;
+                        }
+                    }
+                    if !is_offline && notified > 0 {
+                        log::info!("[*] triggered HTTP/2 liveness probe on {notified} pool slots after network change");
+                    }
+                } else {
+                    netmon_open = false;
+                }
+            }
+            done = exits.next() => {
+                match done {
+                    Some((idx, res)) => {
+                        pool.mark_dead(idx);
+                        if let Some(slot_guard) = guards.get_mut(idx) {
+                            *slot_guard = None;
+                        }
+                        let detail = match &res {
+                            Ok(Ok(())) => "closed".to_string(),
+                            Ok(Err(e)) => e.to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                        let alive = pool.alive_count();
+                        log::warn!(
+                            "[-] masque h2 pool slot {idx} ended ({detail}; {alive}/{pool_len} slots remaining)"
+                        );
+                        last_exit = Some(res);
+                        if alive == 0 {
+                            break;
+                        }
+                        if idx == watched_slot {
+                            if let Some((next_idx, next_stack)) = pool.first_alive() {
+                                watched_slot = next_idx;
+                                policy_guard = make_guard(next_stack, policy.clone());
+                            }
+                        }
+                        if slot_started[idx].elapsed() >= H2_POOL_SLOT_HEALTHY_AGE {
+                            slot_fails[idx] = 0;
+                        } else {
+                            slot_fails[idx] = slot_fails[idx].saturating_add(1);
+                        }
+                        if slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
+                            if slot_fails[idx] >= 2 {
+                                slot_peers[idx] = primary;
+                            }
+                            let delay = h2_pool_respawn_backoff(slot_fails[idx]);
+                            respawns.push(make_respawn(idx, slot_peers[idx], delay));
+                        }
+                    }
+                    None => break,
+                }
+            }
+            respawned = respawns.next(), if !respawns.is_empty() => {
+                if let Some((idx, outcome)) = respawned {
+                    match outcome {
+                        Ok(new_hop) => {
+                            let MasqueHop {
+                                stack,
+                                exit,
+                                ctrl,
+                                tun_guard,
+                                _guard,
+                            } = new_hop;
+                            pool.replace_slot(idx, stack);
+                            if let Some(slot_guard) = guards.get_mut(idx) {
+                                *slot_guard = Some((ctrl, tun_guard, _guard));
+                            }
+                            slot_started[idx] = Instant::now();
+                            exits.push(make_exit(idx, exit));
+                            log::info!(
+                                "[+] masque h2 pool slot {idx} restored ({}/{pool_len} active)",
+                                pool.alive_count()
+                            );
+                        }
+                        Err(e) => {
+                            slot_fails[idx] = slot_fails[idx].saturating_add(1);
+                            log::warn!(
+                                "[-] masque h2 pool slot {idx} respawn failed ({}/{H2_POOL_SLOT_RESPAWN_MAX_FAILS}): {e}",
+                                slot_fails[idx]
+                            );
+                            if pool.alive_count() > 0 && slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
+                                if slot_fails[idx] >= 2 {
+                                    slot_peers[idx] = primary;
+                                }
+                                let delay = h2_pool_respawn_backoff(slot_fails[idx]);
+                                respawns.push(make_respawn(idx, slot_peers[idx], delay));
+                            }
+                        }
+                    }
+                }
+            }
+            reason = &mut policy_guard => return Err(reason),
+            never = &mut serve => match never {},
+        }
+    }
+
+    drop(guards);
+    match last_exit {
+        Some(Ok(Ok(()))) | None => Ok(()),
+        Some(Ok(Err(e))) => Err(AetherError::from(TunnelError::Exited(e.to_string()))),
+        Some(Err(e)) => Err(AetherError::from(TunnelError::Join(e.to_string()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +1263,45 @@ mod tests {
     use crate::upstream;
 
     const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[test]
+    fn h2_pool_is_disabled_when_tun_is_enabled() {
+        assert!(should_use_h2_pool(true, 4, false));
+        assert!(!should_use_h2_pool(true, 4, true));
+        assert!(!should_use_h2_pool(false, 4, false));
+        assert!(!should_use_h2_pool(true, 1, false));
+    }
+
+    #[test]
+    fn h2_pool_respawn_backoff_grows_and_caps() {
+        assert_eq!(h2_pool_respawn_backoff(0), std::time::Duration::from_secs(1));
+        assert_eq!(h2_pool_respawn_backoff(1), std::time::Duration::from_secs(1));
+        assert_eq!(h2_pool_respawn_backoff(2), std::time::Duration::from_secs(2));
+        assert_eq!(h2_pool_respawn_backoff(3), std::time::Duration::from_secs(5));
+        assert_eq!(h2_pool_respawn_backoff(4), std::time::Duration::from_secs(10));
+        assert_eq!(h2_pool_respawn_backoff(99), std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn h2_pool_slot_peers_deduplicates_ips_and_leads_with_primary() {
+        let primary: SocketAddr = "162.159.198.1:443".parse().unwrap();
+        let extras: Vec<SocketAddr> = vec![
+            "162.159.198.1:4443".parse().unwrap(),
+            "162.159.198.2:443".parse().unwrap(),
+            "[2606:4700:103::1]:443".parse().unwrap(),
+            "162.159.199.1:443".parse().unwrap(),
+            "162.159.198.2:8095".parse().unwrap(),
+        ];
+        let peers = h2_pool_slot_peers(primary, &extras);
+        assert_eq!(
+            peers,
+            vec![
+                "162.159.198.1:443".parse().unwrap(),
+                "162.159.198.2:443".parse().unwrap(),
+                "162.159.199.1:443".parse().unwrap(),
+            ]
+        );
+    }
 
     #[test]
     fn a_masque_gateway_is_left_once_its_tunnel_ended_twice_in_a_row() {
@@ -604,6 +1362,36 @@ mod tests {
         strikes.using(gateway);
         strikes.ended(SOON);
         assert_eq!(strikes.give_up(now, rest), Some(gateway));
+    }
+
+    #[test]
+    fn repeated_gateway_failures_on_same_port_cool_down_port_without_starving_scans() {
+        let gw1: SocketAddr = "162.159.198.1:8095".parse().unwrap();
+        let gw2: SocketAddr = "162.159.198.2:8095".parse().unwrap();
+        let now = Instant::now();
+        let rest = std::time::Duration::from_secs(300);
+        let mut strikes = GatewayStrikes::default();
+
+        // First gateway fails twice on 8095 -> IP rests, port still has only 1 strike.
+        for _ in 0..2 {
+            strikes.using(gw1);
+            strikes.ended(SOON);
+        }
+        assert_eq!(strikes.give_up(now, rest), Some(gw1));
+        assert!(strikes.left_out_ports(now).is_empty());
+
+        // Second gateway also fails twice on 8095 -> port 8095 cools down for 120s.
+        for _ in 0..2 {
+            strikes.using(gw2);
+            strikes.ended(SOON);
+        }
+        assert_eq!(strikes.give_up(now, rest), Some(gw2));
+        let cooled = strikes.left_out_ports(now);
+        assert!(cooled.contains(&8095));
+        assert_eq!(filter_masque_ports(vec![8095, 8854, 4443], &cooled), vec![8854, 4443]);
+        // Never starve a single-port configuration.
+        assert_eq!(filter_masque_ports(vec![8095], &cooled), vec![8095]);
+        assert!(strikes.left_out_ports(now + MASQUE_PORT_REST).is_empty());
     }
 
     type Reached = tokio::task::JoinHandle<(Option<String>, String)>;
@@ -753,8 +1541,10 @@ mod tests {
                                     mtu,
                                     datagram,
                                     version_bait: false,
+                                    fragment: true,
                                     startup,
                                     label: "test",
+                                    tun: None,
                                 },
                             );
                             let _ = hop.await;
@@ -868,8 +1658,10 @@ mod tests {
                     mtu,
                     datagram,
                     version_bait: false,
+                    fragment: true,
                     startup,
                     label: "test",
+                    tun: None,
                 },
             );
             let _ = hop.await;
@@ -976,6 +1768,7 @@ mod tests {
         ] {
             crate::settings::remove(variable);
         }
+        crate::settings::set("AETHER_TLS_PROFILE", "chrome-legacy");
         crate::settings::set("AETHER_DISABLE_OCSP_STAPLING", "1");
         crate::settings::set("AETHER_DISABLE_SCT", "1");
         for h2 in [false, true] {
@@ -988,5 +1781,6 @@ mod tests {
             assert!(!hello.offers_ech(), "{case}");
             assert_eq!(hello.alps(0x44cd), None, "{case}");
         }
+        crate::settings::remove("AETHER_TLS_PROFILE");
     }
 }

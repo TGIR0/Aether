@@ -1,7 +1,7 @@
 # The latest stable Rust, on Debian 12 (bookworm) like the image the binary runs in.
 FROM rust:bookworm AS builder
 
-ARG GO_VERSION=1.26.12
+ARG GO_VERSION=1.27.5
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -29,20 +29,27 @@ WORKDIR /usr/src/app/aether
 RUN bash ../pt-build.sh linux "$(dpkg --print-architecture)" /usr/src/app/aether/pt
 RUN bash ../psiphon-build.sh linux "$(dpkg --print-architecture)" /usr/src/app/aether/pt
 
-RUN cargo build --release --locked --features tor --bin aether
+RUN cargo build --release --locked --features tor --bin aether && \
+    mkdir -p /data && chown 65532:65532 /data
 
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian12:nonroot
 
 WORKDIR /app
 
 COPY --from=builder /usr/src/app/aether/target/release/aether /usr/local/bin/aether
 COPY --from=builder /usr/src/app/aether/pt /usr/local/bin/pt
+COPY --from=builder --chown=65532:65532 /data /data
 
 ENV AETHER_SOCKS=0.0.0.0:1819
+ENV AETHER_CONFIG_DIR=/data
 ENV AETHER_CONFIG=/data/aether.toml
+ENV AETHER_API_LISTEN=127.0.0.1:9090
 
 VOLUME ["/data"]
 
 EXPOSE 1819
 
-ENTRYPOINT ["aether"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/usr/local/bin/aether", "--healthcheck", "127.0.0.1:9090"]
+
+ENTRYPOINT ["/usr/local/bin/aether"]

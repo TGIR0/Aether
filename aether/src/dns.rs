@@ -267,45 +267,129 @@ async fn fetch_ech_config_with(
     lookup: &EchLookup,
     fingerprint: &crate::tls::Fingerprint,
 ) -> Result<Vec<u8>> {
+    let explicit_dns = crate::settings::var(lookup.dns_variable)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
     let dns = configured_dns(lookup)
         .map_err(|e| AetherError::Ech(format!("{}: {e}", lookup.dns_flag)))?;
     let domain = configured_domain(lookup)
         .map_err(|e| AetherError::Ech(format!("{}: {e}", lookup.domain_flag)))?;
-    let lookup = async {
+    let deadline = tokio::time::Instant::now() + ECH_LOOKUP_TIMEOUT;
+    let primary_timeout = if !explicit_dns && matches!(dns, EchDns::Udp(_)) {
+        Duration::from_secs(3)
+    } else {
+        ECH_LOOKUP_TIMEOUT
+    };
+    let lookup_fut = async {
         match &dns {
             EchDns::Udp(server) => query_udp(*server, &domain).await,
             EchDns::Tcp(server) => query_tcp(*server, &domain).await,
             EchDns::Https(endpoint) => query_https(endpoint, &domain, fingerprint).await,
         }
     };
-    let ech = match tokio::time::timeout(ECH_LOOKUP_TIMEOUT, lookup).await {
-        Ok(Ok(ech)) => ech,
+    let primary_result = match tokio::time::timeout(primary_timeout, lookup_fut).await {
+        Ok(Ok(ech)) => Ok(ech),
         Ok(Err(e)) => {
             let reason = match e {
                 AetherError::Ech(reason) => reason,
                 other => other.to_string(),
             };
-            return Err(AetherError::Ech(format!(
+            Err(AetherError::Ech(format!(
                 "{domain} via {dns} failed: {reason}"
-            )));
+            )))
         }
-        Err(_) => {
-            return Err(AetherError::Ech(format!(
-                "{dns} did not answer for {domain}"
-            )));
+        Err(_) => Err(AetherError::Ech(format!(
+            "{dns} did not answer for {domain}"
+        ))),
+    };
+    let (ech, source) = match primary_result {
+        Ok(ech) => (ech, dns.to_string()),
+        Err(primary_err) if !explicit_dns => {
+            log::debug!(
+                "primary ECH lookup failed ({primary_err}); trying TLS retry bootstrap"
+            );
+            let rem1 = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match crate::ech::bootstrap_via_tls_retry(&domain, fingerprint, rem1).await {
+                Ok(ech) => (ech, "tls retry_configs".to_string()),
+                Err(tls_err) => {
+                    let rem2 = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match fallback_doh_lookup(&domain, fingerprint, rem2).await {
+                        Ok((ech, addr)) => (ech, format!("fallback doh {addr}")),
+                        Err(doh_err) => {
+                            return Err(AetherError::Ech(format!(
+                                "{primary_err}; tls retry failed: {tls_err}; fallback doh failed: {doh_err}"
+                            )));
+                        }
+                    }
+                }
+            }
         }
+        Err(primary_err) => return Err(primary_err),
     };
     log::info!(
-        "fetched ECHConfigList ({} bytes) for {domain} via {dns}",
+        "fetched ECHConfigList ({} bytes) for {domain} via {source}",
         ech.len()
     );
     Ok(ech)
 }
 
+async fn fallback_doh_lookup(
+    domain: &str,
+    fingerprint: &crate::tls::Fingerprint,
+    timeout: Duration,
+) -> Result<(Vec<u8>, &'static str)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (mut query, _) = build_query(domain, RR_HTTPS);
+    query[0] = 0;
+    query[1] = 0;
+    let headers = [
+        (
+            "Content-Type".to_string(),
+            "application/dns-message".to_string(),
+        ),
+        ("Accept".to_string(), "application/dns-message".to_string()),
+    ];
+    let mut last_err = AetherError::Ech("no fallback DoH server answered".into());
+    for &(address, host, path) in crate::ech::FALLBACK_DOH_ENDPOINTS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let per_try = remaining.min(Duration::from_secs(4));
+        let request = crate::https::Request {
+            method: "POST",
+            host,
+            port: 443,
+            address: Some((address, 443)),
+            sni: Some(host),
+            path,
+            headers: &headers,
+            body: Some(&query),
+        };
+        match crate::https::send_record_split(&request, fingerprint, per_try).await {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                if response_matches(&resp.body, 0, domain, RR_HTTPS) {
+                    if let Ok(ech) = answer_ech(&resp.body, domain) {
+                        return Ok((ech, address));
+                    }
+                }
+            }
+            Ok(resp) => {
+                last_err =
+                    AetherError::Ech(format!("fallback doh {address} answered {}", resp.status));
+            }
+            Err(e) => {
+                last_err = AetherError::Ech(format!("fallback doh {address}: {e}"));
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn query_udp(server: SocketAddr, domain: &str) -> Result<Vec<u8>> {
     let (sock, _, _detour) = crate::upstream::bind_via_upstream(server).await?;
     let (query, id) = build_query(domain, RR_HTTPS);
-    let mut buf = [0u8; 4096];
+    let mut buf = vec![0u8; 4096];
 
     // Asked again and again until an answer comes or the lookup gives up, see
     // fetch_ech_config.
@@ -390,9 +474,15 @@ async fn query_https(
         headers: &headers,
         body: Some(&query),
     };
-    let response = crate::https::send(&request, fingerprint, None, ECH_LOOKUP_TIMEOUT)
-        .await
-        .map_err(|e| AetherError::Ech(e.to_string()))?;
+    let response = crate::https::send_fragmented(
+        &request,
+        fingerprint,
+        None,
+        ECH_LOOKUP_TIMEOUT,
+        crate::fragment::FragmentConfig::from_env(),
+    )
+    .await
+    .map_err(|e| AetherError::Ech(e.to_string()))?;
     if !(200..300).contains(&response.status) {
         return Err(AetherError::Ech(format!("answered {}", response.status)));
     }
@@ -510,6 +600,31 @@ pub(crate) fn build_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
     (q, id)
 }
 
+/// Build a standard DNS query padded with an RFC 6891/7830 EDNS0 Padding OPT record so the
+/// resulting UDP payload length equals `target_len` (when `target_len` is large enough to hold
+/// the base query plus the 15-byte minimum OPT+Padding header).
+pub(crate) fn build_padded_query(name: &str, qtype: u16, target_len: usize) -> (Vec<u8>, u16) {
+    let (mut q, id) = build_query(name, qtype);
+    const MIN_OPT_PADDING_OVERHEAD: usize = 15;
+    if target_len < q.len() + MIN_OPT_PADDING_OVERHEAD {
+        return (q, id);
+    }
+    let pad_bytes = target_len - q.len() - MIN_OPT_PADDING_OVERHEAD;
+    let rdlen = (4 + pad_bytes) as u16;
+    // Set ARCOUNT = 1 for the EDNS0 OPT pseudo-RR.
+    q[10] = 0x00;
+    q[11] = 0x01;
+    q.push(0x00); // root owner name
+    q.extend_from_slice(&41u16.to_be_bytes()); // TYPE = OPT
+    q.extend_from_slice(&1232u16.to_be_bytes()); // UDP payload size
+    q.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // extended RCODE + flags
+    q.extend_from_slice(&rdlen.to_be_bytes());
+    q.extend_from_slice(&12u16.to_be_bytes()); // RFC 7830 Padding option code
+    q.extend_from_slice(&(pad_bytes as u16).to_be_bytes());
+    q.resize(q.len() + pad_bytes, 0);
+    (q, id)
+}
+
 fn parse_https_ech(msg: &[u8]) -> Option<Vec<u8>> {
     if msg.len() < 12 {
         return None;
@@ -566,16 +681,29 @@ fn parse_svcparams_ech(msg: &[u8], rdata_start: usize, rdlen: usize) -> Option<V
     None
 }
 
-fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+pub(crate) fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut steps = 0usize;
     loop {
+        steps += 1;
+        if steps > 128 {
+            return None;
+        }
         let len = *buf.get(pos)?;
-        if len & 0xc0 == 0xc0 {
-            return Some(pos + 2);
+        let tag = len & 0xc0;
+        if tag == 0xc0 {
+            let next = pos.checked_add(2)?;
+            return (next <= buf.len()).then_some(next);
+        }
+        if tag != 0 {
+            return None;
         }
         if len == 0 {
             return Some(pos + 1);
         }
-        pos += 1 + len as usize;
+        pos = pos.checked_add(1 + len as usize)?;
+        if pos > buf.len() {
+            return None;
+        }
     }
 }
 
@@ -947,8 +1075,10 @@ mod tests {
             own.tls12_suites(),
             crate::tls::client_hello::chrome_tls12_suites()
         );
-        assert_eq!(own.groups(), [0x0017, 0x001d, 0x0018]);
-        assert!(!own.offers_ech() && !changed.offers_ech());
+        assert_eq!(own.groups(), [0x11ec, 0x001d, 0x0017, 0x0018]);
+        // Chrome 154 sends GREASE ECH (0xfe0d) when GREASE is enabled; disabling GREASE removes it
+        // (and DoH lookup never injects a real ECHConfigList).
+        assert!(own.offers_ech() && !changed.offers_ech());
         // Every suite of the list, in its order, AES256-SHA among them; the groups; no GREASE.
         assert_eq!(changed.tls12_suites(), [0xc02f, 0xcca9, 0x0035]);
         assert_ne!(own.tls12_suites(), changed.tls12_suites());
@@ -1092,6 +1222,8 @@ mod tests {
     #[tokio::test]
     async fn a_doh_lookup_reads_the_key_over_http2_or_http1() {
         let _setting = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
         const LOOKUP: EchLookup = EchLookup {
             dns_flag: "--doh-server-test-dns",
             dns_variable: "AETHER_DOH_SERVER_TEST_DNS",
@@ -1116,11 +1248,14 @@ mod tests {
             assert_eq!(asked.server_name, None);
             assert_eq!(asked.host, server.to_string());
         }
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
     }
 
     #[tokio::test]
     async fn a_doh_lookup_goes_to_its_address_with_its_server_name() {
         let _setting = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
         const LOOKUP: EchLookup = EchLookup {
             dns_flag: "--doh-front-test-dns",
             dns_variable: "AETHER_DOH_FRONT_TEST_DNS",
@@ -1146,5 +1281,29 @@ mod tests {
             assert_eq!(asked.host, format!("doh.example.test:{}", server.port()));
             assert_eq!(asked.path, "/dns-query");
         }
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+    }
+
+    #[test]
+    fn skip_name_rejects_truncated_pointers_reserved_bits_and_overflow() {
+        assert_eq!(skip_name(&[0xc0], 0), None);
+        assert_eq!(skip_name(&[0xc0, 0x0c], 0), Some(2));
+        assert_eq!(skip_name(&[0x40, 0x00], 0), None);
+        assert_eq!(skip_name(&[0x80, 0x00], 0), None);
+        assert_eq!(skip_name(&[0x05, b'a', b'b'], 0), None);
+        assert_eq!(skip_name(&[0x01, b'a', 0x00], 0), Some(3));
+    }
+
+    #[test]
+    fn build_padded_query_emits_valid_edns0_padding_exact_size() {
+        let (mut pkt, id) = build_padded_query("cloudflare.com", 1, 1120);
+        assert_eq!(pkt.len(), 1120);
+        assert_eq!(u16::from_be_bytes([pkt[0], pkt[1]]), id);
+        assert_eq!(u16::from_be_bytes([pkt[10], pkt[11]]), 1); // ARCOUNT = 1
+        pkt[2] |= 0x80; // set QR bit to validate question wire format via response_matches
+        assert!(response_matches(&pkt, id, "cloudflare.com", 1));
+        // Short target falls back cleanly to unpadded query without panicking.
+        let (small, _) = build_padded_query("cloudflare.com", 1, 20);
+        assert_eq!(small.len(), 32);
     }
 }

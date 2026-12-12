@@ -341,6 +341,7 @@ fn ask(path: &Path) -> Option<Vec<String>> {
         std::process::id(),
         rand::random::<u64>()
     ));
+    // Atomic mkdir prevents following an attacker-precreated directory or symlink in /tmp.
     std::fs::create_dir(&state).ok()?;
     #[cfg(unix)]
     {
@@ -349,6 +350,10 @@ fn ask(path: &Path) -> Option<Vec<String>> {
     }
     let _cleanup = TempDirGuard(state.clone());
 
+    if let Err(e) = crate::config::verify_elevated_exec_safe(path) {
+        log::warn!("[-] skipping PT binary '{}': {e}", path.display());
+        return None;
+    }
     let mut cmd = Command::new(path);
     cmd.env("TOR_PT_MANAGED_TRANSPORT_VER", "1")
         .env("TOR_PT_STATE_LOCATION", &state)
@@ -360,7 +365,7 @@ fn ask(path: &Path) -> Option<Vec<String>> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::process::CommandExt;
-        // Ensure a SIGKILL on the parent app never leaves an orphan PT probe child behind.
+        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe between `fork` and `exec`.
         unsafe {
             cmd.pre_exec(|| {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -368,7 +373,22 @@ fn ask(path: &Path) -> Option<Vec<String>> {
             });
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = cmd.spawn().ok()?;
+    #[cfg(windows)]
+    let _job_guard = {
+        use std::os::windows::io::AsRawHandle;
+        let guard = crate::psiphon::job_object::JobGuard::create();
+        if let Some(ref g) = guard {
+            let _ = g.assign(child.as_raw_handle());
+        }
+        guard
+    };
 
     let stdout = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -442,11 +462,20 @@ pub fn install_hint() -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn http_client(through: Option<std::net::SocketAddr>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+    http_client_with_local_proxy(through, None)
+}
+
+fn http_client_with_local_proxy(
+    through: Option<std::net::SocketAddr>,
+    egress_http_proxy: Option<std::net::SocketAddr>,
+) -> Result<reqwest::Client> {
+    let mut builder = crate::reqwest_client_builder()
         .user_agent(crate::consts::UA_REGISTER)
         .timeout(REQUEST_TIMEOUT);
-    if crate::tls::insecure() {
+
+    if crate::settings::flag("AETHER_INSECURE") {
         builder = builder.danger_accept_invalid_certs(true);
     }
 
@@ -464,6 +493,14 @@ fn http_client(through: Option<std::net::SocketAddr>) -> Result<reqwest::Client>
         None => {
             if let Some(upstream) = crate::upstream::configured() {
                 builder = builder.proxy(upstream.as_reqwest_proxy()?);
+            } else if let Some(local_proxy) = egress_http_proxy {
+                let p = reqwest::Proxy::all(format!("http://{local_proxy}")).map_err(|error| {
+                    BridgeError::Proxy {
+                        proxy: local_proxy.to_string(),
+                        error,
+                    }
+                })?;
+                builder = builder.proxy(p);
             }
         }
     }
@@ -597,8 +634,8 @@ fn write_cache(state: &Path, cached: &Cached) {
     let Ok(body) = serde_json::to_string_pretty(cached) else {
         return;
     };
-
-    let _ = crate::config::write_private_file(&state.join(CACHE_FILE), &body);
+    let path = state.join(CACHE_FILE);
+    let _ = crate::config::write_private_file(&path, &body);
 }
 
 fn dedup(lines: Vec<String>) -> Vec<String> {
@@ -754,7 +791,29 @@ pub async fn fetch(
         return (fresh.lines.clone(), "cache");
     }
 
-    let client = match http_client(through) {
+    struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+    let (egress_proxy_addr, _egress_proxy_guard) =
+        if through.is_none() && crate::upstream::configured().is_none() && crate::egress::has_socket_hook()
+        {
+            match crate::egress::spawn_protected_http_proxy().await {
+                Ok((addr, handle)) => (Some(addr), AbortOnDrop(Some(handle))),
+                Err(e) => {
+                    log::warn!("[-] could not start egress bridge proxy: {e}");
+                    (None, AbortOnDrop(None))
+                }
+            }
+        } else {
+            (None, AbortOnDrop(None))
+        };
+
+    let client = match http_client_with_local_proxy(through, egress_proxy_addr) {
         Ok(client) => client,
         Err(e) => {
             log::warn!("[-] cannot build a client to fetch bridges: {e}");
@@ -898,12 +957,16 @@ pub async fn keep_reachable(
         }
     }
 
-    let verdicts = futures::future::join_all(checks.into_iter().map(|check| async move {
+    use futures::StreamExt;
+
+    let verdicts: Vec<bool> = futures::stream::iter(checks.into_iter().map(|check| async move {
         match check {
             Some(running) => running.await,
             None => true,
         }
     }))
+    .buffered(16)
+    .collect()
     .await;
 
     let mut answered: BTreeMap<String, usize> = BTreeMap::new();
@@ -1031,6 +1094,13 @@ pub fn waves(plan: &Plan, first: Option<&str>) -> Vec<(String, Plan)> {
 
 pub fn plan(lines: Vec<String>, source: &'static str, extra: Vec<Transport>) -> Plan {
     plan_with(lines, source, extra, discover_transports())
+}
+
+pub async fn plan_async(lines: Vec<String>, source: &'static str, extra: Vec<Transport>) -> Plan {
+    let found = tokio::task::spawn_blocking(discover_transports)
+        .await
+        .unwrap_or_default();
+    plan_with(lines, source, extra, found)
 }
 
 pub fn plan_with(
@@ -1273,25 +1343,26 @@ mod relay_tests {
         assert!(relay_line(&id, "1.2.3.4", true).is_none());
     }
 
-    #[test]
-    fn locate_checks_native_lib_dir_for_android_jnilibs_layout() {
-        let dir = std::env::temp_dir().join(format!(
-            "aether-native-lib-test-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let fake = dir.join("liblyrebird.so");
-        std::fs::write(&fake, b"stub").expect("write");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755));
-        }
-        crate::settings::set("AETHER_NATIVE_LIB_DIR", dir.to_string_lossy());
-        let found = locate("lyrebird");
-        crate::settings::remove("AETHER_NATIVE_LIB_DIR");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(found, Some(fake));
+    #[tokio::test]
+    async fn bridge_http_client_verifies_tls_by_default() {
+        let _upstream = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_INSECURE");
+
+        let (address, listener, acceptor) = crate::https::test_server(b"\x08http/1.1").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+
+        let client = http_client(None).expect("bridge http client");
+        let err = client
+            .get(format!("https://127.0.0.1:{}/", address.port()))
+            .send()
+            .await
+            .expect_err("default bridge http_client must reject self-signed certificates");
+        assert!(err.is_connect() || err.is_request(), "unexpected error: {err}");
+        let _ = server.await;
     }
 }

@@ -156,7 +156,15 @@ fn quarantine(path: &str) -> Option<PathBuf> {
     }
 }
 
+/// Returns true when `--ephemeral` (`AETHER_EPHEMERAL=1`) zero-disk / RAM-only mode is active.
+pub fn ephemeral_enabled() -> bool {
+    crate::settings::flag("AETHER_EPHEMERAL")
+}
+
 pub fn load(path: &str) -> Result<Option<Identity>> {
+    if ephemeral_enabled() {
+        return Ok(None);
+    }
     if !Path::new(path).exists() {
         return Ok(None);
     }
@@ -224,19 +232,22 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
             use std::os::windows::fs::OpenOptionsExt;
             const GENERIC_WRITE: u32 = 0x4000_0000;
             const WRITE_DAC: u32 = 0x0004_0000;
+            // Exclusive share_mode(0) prevents another local user opening a read handle before ACL lockdown.
             options.access_mode(GENERIC_WRITE | WRITE_DAC).share_mode(0);
         }
 
         let mut file = options.open(&temporary)?;
 
+        // Lock down NTFS ACL directly on the exclusive file handle before writing secrets.
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             if let Err(e) = restrict_windows_acl_handle(file.as_raw_handle()) {
                 log::warn!(
-                    "[!] could not limit who may read {}: {e}; it is saved with the folder's permissions",
+                    "[!] could not restrict ACL on {}: {e}",
                     temporary.display()
                 );
+                return Err(e);
             }
         }
 
@@ -251,7 +262,7 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
             std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
         }
 
-        std::fs::rename(&temporary, target)?;
+        rename_with_retry(&temporary, target)?;
         Ok(())
     })();
 
@@ -260,6 +271,219 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
     }
 
     outcome
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    )
+                    && attempt < 3 =>
+            {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// On Unix, when running with elevated root privileges (`geteuid() == 0`), refuses
+/// to execute external helper binaries that are group/world-writable, owned by a
+/// non-root user, or located inside a group/world-writable directory.
+pub(crate) fn verify_elevated_exec_safe(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid()` is a trivial read-only POSIX syscall with no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(());
+        }
+        let meta = std::fs::metadata(path)?;
+        if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to execute '{}' as root: helper binary must be owned by root and not group/world-writable (uid={}, mode={:#o})",
+                    path.display(),
+                    meta.uid(),
+                    meta.mode() & 0o777
+                ),
+            ));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let pmeta = std::fs::metadata(parent)?;
+            if pmeta.uid() != 0 || (pmeta.mode() & 0o022) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to execute '{}' as root: parent directory '{}' must be owned by root and not group/world-writable (uid={}, mode={:#o})",
+                        path.display(),
+                        parent.display(),
+                        pmeta.uid(),
+                        pmeta.mode() & 0o777
+                    ),
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Reads a single-line secret (e.g., API token or proxy credentials) from a file so
+/// secrets do not have to be exposed in `/proc/<pid>/cmdline` or Windows process argv.
+pub(crate) fn read_secret_file(path: &str, flag_name: &str) -> crate::error::Result<String> {
+    let p = Path::new(path.trim());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(p) {
+            if (meta.mode() & 0o077) != 0 {
+                log::warn!(
+                    "[!] {flag_name} '{}' has permissive mode {:o}; restrict to 0600",
+                    p.display(),
+                    meta.mode() & 0o777
+                );
+            }
+        }
+    }
+    let raw = std::fs::read_to_string(p).map_err(|e| {
+        crate::error::AetherError::Other(format!("failed to read {flag_name} '{}': {e}", p.display()))
+    })?;
+    let secret = raw.trim().to_string();
+    if secret.is_empty() || secret.contains(['\r', '\n']) {
+        return Err(crate::error::AetherError::Other(format!(
+            "invalid {flag_name} '{}': expected a single non-empty line",
+            p.display()
+        )));
+    }
+    Ok(secret)
+}
+
+/// Runs `f` while holding an advisory cross-process exclusive lock on a sidecar `.lock` file
+/// beside `target`, preventing read-modify-write races between concurrent Aether instances.
+pub(crate) fn with_file_lock<T>(target: &Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    if let Some(dir) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut lock_path = target.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(Path::new(&lock_path))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = lock_file.as_raw_fd();
+        loop {
+            // SAFETY: `fd` is borrowed from open `lock_file` which outlives the `flock` call.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        struct UnlockGuard(libc::c_int);
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                // SAFETY: `UnlockGuard` is dropped before `lock_file`, so `self.0` is still a valid open FD.
+                unsafe {
+                    libc::flock(self.0, libc::LOCK_UN);
+                }
+            }
+        }
+        let _guard = UnlockGuard(fd);
+        Ok(f())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut c_void,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LockFileEx(
+                file: *mut c_void,
+                flags: u32,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
+            fn UnlockFileEx(
+                file: *mut c_void,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        let handle = lock_file.as_raw_handle();
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+        // SAFETY: `handle` is borrowed from open `lock_file` and `ov` is a valid zeroed `Overlapped`.
+        let ok = unsafe { LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut ov) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        struct UnlockGuard(*mut c_void);
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event: std::ptr::null_mut(),
+                };
+                // SAFETY: `UnlockGuard` drops before `lock_file`, so `self.0` is a valid open Windows handle.
+                unsafe {
+                    UnlockFileEx(self.0, 0, 1, 0, &mut ov);
+                }
+            }
+        }
+        let _guard = UnlockGuard(handle);
+        Ok(f())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = lock_file;
+        Ok(f())
+    }
 }
 
 fn write_private(path: &str, contents: &str) -> Result<()> {
@@ -310,6 +534,7 @@ fn restrict_windows_acl_handle(handle: *mut std::ffi::c_void) -> std::io::Result
         .chain(std::iter::once(0))
         .collect();
 
+    // SAFETY: `sddl` and `wide_path` are NUL-terminated UTF-16 buffers; `sd` is freed via `LocalFree` if non-null.
     unsafe {
         let mut sd: *mut c_void = std::ptr::null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -354,6 +579,9 @@ fn restrict_windows_acl_handle(handle: *mut std::ffi::c_void) -> std::io::Result
 }
 
 pub fn save(path: &str, identity: &Identity) -> Result<()> {
+    if ephemeral_enabled() {
+        return Ok(());
+    }
     let persisted = PersistedIdentity::from(identity);
     let text = toml::to_string_pretty(&persisted)
         .map_err(|e| AetherError::from(ConfigError::Encode(e.to_string())))?;
@@ -366,6 +594,9 @@ pub fn save_masque_creds(
     key_pem: &[u8],
     issued_at: u64,
 ) -> Result<()> {
+    if ephemeral_enabled() {
+        return Ok(());
+    }
     if !Path::new(path).exists() {
         return Ok(());
     }
@@ -633,5 +864,107 @@ wg_peer_public_key = \"AAAA\"
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_private_applies_windows_acl_without_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        let dir = scratch("winacl");
+        let path = dir.join("aether.toml");
+        let path_str = path.to_str().unwrap();
+
+        write_private(path_str, "secret = \"first\"").expect("write_private should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = \"first\"");
+
+        write_private(path_str, "secret = \"second\"").expect("overwrite should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = \"second\"");
+
+        let probe = dir.join("exclusive.tmp");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(0x4000_0000 | 0x0004_0000)
+            .share_mode(0)
+            .open(&probe)
+            .expect("exclusive create");
+        assert!(
+            std::fs::File::open(&probe).is_err(),
+            "concurrent reader must be blocked by share_mode(0) before ACL lockdown"
+        );
+        restrict_windows_acl_handle(file.as_raw_handle()).expect("handle ACL update should succeed");
+    }
+
+    #[test]
+    fn file_lock_and_write_private_work_on_non_ascii_unicode_paths() {
+        let dir = scratch("unicode").join("پوشه تست فارسی اتر");
+        let path = dir.join("aether.toml");
+        with_file_lock(&path, || {
+            write_private_file(&path, "device_id = \"unicode-ok\"").expect("write unicode path");
+        })
+        .expect("file lock on unicode path");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read unicode path"),
+            "device_id = \"unicode-ok\""
+        );
+    }
+
+    #[test]
+    fn ephemeral_mode_writes_zero_files_to_disk() {
+        let _ctx = crate::settings::fresh();
+        crate::settings::set("AETHER_EPHEMERAL", "1");
+        let dir = scratch("ephemeral-zero-disk");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("aether.toml");
+        let lastconn_path = dir.join("aether-lastconn.toml");
+        let strategy_path = dir.join("aether-strategy.toml");
+
+        let id = crate::account::handshake_identity();
+        save(cfg_path.to_str().unwrap(), &id).expect("ephemeral save");
+        assert!(load(cfg_path.to_str().unwrap()).unwrap().is_none());
+        crate::lastconn::save(
+            lastconn_path.to_str().unwrap(),
+            "162.159.199.2:4443",
+            "off",
+            crate::lastconn::CARRIER_MASQUE_H3,
+        );
+        assert!(crate::lastconn::load(lastconn_path.to_str().unwrap()).is_none());
+        let prof = crate::auto_transport::TransportProfile {
+            ip_family: "v4".into(),
+            transport: "h3".into(),
+            peer: "162.159.199.2:4443".into(),
+            sni: "www.cloudflare.com".into(),
+            frag_mode: "off".into(),
+            noize_profile: "off".into(),
+            rtt_ms: 80,
+        };
+        crate::auto_transport::save_profile(strategy_path.to_str().unwrap(), &prof);
+        assert!(crate::auto_transport::load_profile(strategy_path.to_str().unwrap()).is_none());
+        assert!(
+            !dir.exists(),
+            "ephemeral mode must create zero directories or files on disk"
+        );
+    }
+
+    #[test]
+    fn read_secret_file_reads_single_line_and_rejects_empty_or_multiline() {
+        let dir = scratch("secret-file");
+        let ok_path = dir.join("secret.txt");
+        write_private_file(&ok_path, "  user:s3cr3t  \n").unwrap();
+        let val = read_secret_file(ok_path.to_str().unwrap(), "--proxy-auth-file").unwrap();
+        assert_eq!(val, "user:s3cr3t");
+
+        let multi_path = dir.join("multi.txt");
+        write_private_file(&multi_path, "user:s3cr3t\nextra-line\n").unwrap();
+        assert!(read_secret_file(multi_path.to_str().unwrap(), "--proxy-auth-file").is_err());
+
+        let empty_path = dir.join("empty.txt");
+        write_private_file(&empty_path, "   \n  ").unwrap();
+        assert!(read_secret_file(empty_path.to_str().unwrap(), "--proxy-auth-file").is_err());
+
+        // Non-root verify_elevated_exec_safe allows regular files cleanly.
+        assert!(verify_elevated_exec_safe(&ok_path).is_ok());
     }
 }

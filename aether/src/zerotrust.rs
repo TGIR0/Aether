@@ -16,13 +16,43 @@ const INSTALL_ID_LEN: usize = 22;
 const FCM_SUFFIX_LEN: usize = 134;
 const ALPHANUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TeamSettings {
     pub team: String,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub token: Option<String>,
     pub email: Option<String>,
+}
+
+impl std::fmt::Debug for TeamSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamSettings")
+            .field("team", &self.team)
+            .field("client_id", &self.client_id.as_ref().map(|_| "<redacted>"))
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("email", &self.email.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl Drop for TeamSettings {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.client_secret {
+            // SAFETY: Overwriting `String` bytes with 0x00 produces valid UTF-8 before `clear()`.
+            unsafe { crate::account::zeroize_bytes(secret.as_bytes_mut()) };
+            secret.clear();
+        }
+        if let Some(ref mut tok) = self.token {
+            // SAFETY: Overwriting `String` bytes with 0x00 produces valid UTF-8 before `clear()`.
+            unsafe { crate::account::zeroize_bytes(tok.as_bytes_mut()) };
+            tok.clear();
+        }
+    }
 }
 
 impl TeamSettings {
@@ -404,7 +434,7 @@ async fn sign_in(settings: &TeamSettings) -> Result<String> {
 }
 
 fn allow_insecure_access() -> bool {
-    crate::tls::insecure()
+    crate::settings::flag("AETHER_INSECURE")
 }
 
 const MAX_REDIRECTS: usize = 10;
@@ -526,7 +556,9 @@ fn parse_https_url(raw: &str) -> Result<(String, u16, String)> {
         } else {
             tail.strip_prefix(':')
                 .and_then(|p| p.parse::<u16>().ok())
-                .ok_or_else(|| AetherError::Api(format!("invalid port in access URL: {trimmed}")))?
+                .ok_or_else(|| {
+                    AetherError::Api(format!("invalid port in access URL: {trimmed}"))
+                })?
         };
         return Ok((host.to_string(), port, path));
     }
@@ -610,6 +642,8 @@ fn percent_encode_form(out: &mut String, input: &str) {
     }
 }
 
+/// BoringSSL-backed Zero Trust HTTP client that inherits the core's TLS browser fingerprint,
+/// ClientHello DPI fragmentation, upstream proxy, and OS-root CA verification.
 struct AccessClient {
     insecure: bool,
     follow_redirects: bool,
@@ -643,10 +677,7 @@ impl AccessClient {
             let (host, port, path) = parse_https_url(&current_url)?;
             let same_host = host.eq_ignore_ascii_case(&initial_host);
             let mut headers: Vec<(String, String)> = vec![
-                (
-                    "User-Agent".to_string(),
-                    crate::consts::UA_REGISTER.to_string(),
-                ),
+                ("User-Agent".to_string(), crate::consts::UA_REGISTER.to_string()),
                 ("Accept".to_string(), "*/*".to_string()),
             ];
             if same_host {
@@ -991,6 +1022,34 @@ async fn prompt_login_code(email: &str, attempt: u32) -> Result<String> {
     }
 }
 
+async fn send_service_token_request(
+    client: &AccessClient,
+    url: &str,
+    client_id: &str,
+    client_secret: &str,
+    backoff_base: Duration,
+) -> Result<AccessResponse> {
+    let headers = [
+        ("CF-Access-Client-Id", client_id),
+        ("CF-Access-Client-Secret", client_secret),
+    ];
+    let mut attempt = 0u32;
+    loop {
+        match client.get(url, &headers).await {
+            Ok(resp)
+                if attempt < 2
+                    && ((500..600).contains(&resp.status)
+                        || resp.status == 429
+                        || resp.status == 408) => {}
+            Ok(resp) => return Ok(resp),
+            Err(_) if attempt < 2 => {}
+            Err(e) => return Err(AetherError::Api(format!("access request: {e}"))),
+        }
+        tokio::time::sleep(backoff_base * (1u32 << attempt)).await;
+        attempt += 1;
+    }
+}
+
 async fn fetch_token_with_service_token(settings: &TeamSettings) -> Result<String> {
     let client_id = settings
         .client_id
@@ -1009,14 +1068,14 @@ async fn fetch_token_with_service_token(settings: &TeamSettings) -> Result<Strin
 
     let client = AccessClient::new(allow_insecure_access(), false);
 
-    let headers = [
-        ("CF-Access-Client-Id", client_id),
-        ("CF-Access-Client-Secret", client_secret),
-    ];
-    let response = client
-        .get(&url, &headers)
-        .await
-        .map_err(|e| AetherError::Api(format!("access request: {e}")))?;
+    let response = send_service_token_request(
+        &client,
+        &url,
+        client_id,
+        client_secret,
+        Duration::from_millis(500),
+    )
+    .await?;
 
     let status = response.status;
 
@@ -1092,7 +1151,10 @@ mod tests {
     fn the_team_domain_and_login_url_follow_cloudflares_shape() {
         let settings = TeamSettings {
             team: "acme".to_string(),
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         };
         assert_eq!(settings.team_domain(), "https://acme.cloudflareaccess.com");
         assert_eq!(
@@ -1248,8 +1310,10 @@ mod tests {
     fn an_email_address_alone_is_enough_to_start_the_code_flow() {
         let settings = TeamSettings {
             team: "example-team".to_string(),
+            client_id: None,
+            client_secret: None,
+            token: None,
             email: Some("me@example.com".to_string()),
-            ..Default::default()
         };
         assert!(!settings.has_service_token());
         assert!(settings.email.is_some());
@@ -1265,8 +1329,10 @@ mod tests {
         let beta = jwt("{\"exp\":9999999999,\"team\":\"beta\"}");
         let with = |team: &str, token: &str| TeamSettings {
             team: team.to_string(),
+            client_id: None,
+            client_secret: None,
             token: Some(token.to_string()),
-            ..Default::default()
+            email: None,
         };
 
         assert_eq!(
@@ -1279,7 +1345,10 @@ mod tests {
         );
         let bare = TeamSettings {
             team: "beta".to_string(),
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         };
         assert_eq!(resolve_token(&bare).await.expect("cached"), beta);
 
@@ -1298,8 +1367,10 @@ mod tests {
         let token = jwt("{\"exp\":9999999999}");
         let settings = TeamSettings {
             team: "acme".to_string(),
+            client_id: None,
+            client_secret: None,
             token: Some(token.clone()),
-            ..Default::default()
+            email: None,
         };
 
         let first = resolve_token(&settings).await.expect("first");
@@ -1307,7 +1378,10 @@ mod tests {
 
         let bare = TeamSettings {
             team: "acme".to_string(),
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         };
         let second = resolve_token(&bare).await.expect("cached");
         assert_eq!(second, token);
@@ -1329,7 +1403,10 @@ mod tests {
     fn a_service_token_is_only_complete_with_both_halves() {
         let mut settings = TeamSettings {
             team: "acme".to_string(),
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         };
         assert!(!settings.has_service_token());
         settings.client_id = Some("id.access".to_string());
@@ -1379,5 +1456,124 @@ mod tests {
             assert_eq!(answer.status, 200);
         }
         assert_eq!(*counts.lock().expect("the counts"), [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn access_client_rejects_self_signed_certificate_by_default() {
+        let _upstream = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_INSECURE");
+
+        let (address, listener, acceptor) = crate::https::test_server(b"\x02h2").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+
+        let client = access_client().expect("the sign-in client");
+        let err = client
+            .get(&format!("https://127.0.0.1:{}/", address.port()), &[])
+            .await
+            .err()
+            .expect("default access_client must reject self-signed certificates");
+        assert!(
+            matches!(err, AetherError::Tls(_)),
+            "expected TLS verification error, got: {err}"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn service_token_request_retries_on_server_errors() {
+        let _upstream = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        let (address, listener, acceptor) = crate::https::test_server(b"\x02h2").await;
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            for i in 0..3 {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                let tls = tokio_boring::accept(&acceptor, tcp).await.expect("tls");
+                let mut conn = h2::server::handshake(tls).await.expect("h2");
+                while let Some(Ok((_, mut respond))) = conn.accept().await {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let status = if i < 2 { 503 } else { 200 };
+                    let resp = http::Response::builder().status(status).body(()).unwrap();
+                    let _ = respond.send_response(resp, true);
+                }
+            }
+        });
+
+        let client = AccessClient::new(true, false);
+        let resp = send_service_token_request(
+            &client,
+            &format!("https://127.0.0.1:{}/warp", address.port()),
+            "id.access",
+            "secret",
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("third attempt should succeed");
+        assert_eq!(resp.status, 200);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn access_client_follows_https_redirects_persists_cookies_and_refuses_http_downgrade() {
+        let _upstream = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        assert!(resolve_redirect_url("https://team.cloudflareaccess.com/warp", "http://evil.test/").is_err());
+        assert_eq!(
+            resolve_redirect_url("https://team.cloudflareaccess.com/warp", "/login?nonce=xyz").unwrap(),
+            "https://team.cloudflareaccess.com/login?nonce=xyz"
+        );
+
+        let (address, listener, acceptor) = crate::https::test_server(b"\x02h2").await;
+        let saw_cookie = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = saw_cookie.clone();
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                let tls = tokio_boring::accept(&acceptor, tcp).await.expect("tls");
+                let mut conn = h2::server::handshake(tls).await.expect("h2");
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    if step == 0 {
+                        let resp = http::Response::builder()
+                            .status(302)
+                            .header(http::header::LOCATION, "/done?nonce=abc")
+                            .header(http::header::SET_COOKIE, "CF_Session=tok123; Path=/; HttpOnly")
+                            .body(())
+                            .unwrap();
+                        let _ = respond.send_response(resp, true);
+                    } else {
+                        if let Some(c) = req.headers().get(http::header::COOKIE) {
+                            *seen.lock().unwrap() = c.to_str().unwrap_or_default().to_string();
+                        }
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let _ = respond.send_response(resp, true);
+                    }
+                }
+            }
+        });
+
+        let client = AccessClient::new(true, true);
+        let resp = client
+            .get(&format!("https://127.0.0.1:{}/start", address.port()), &[])
+            .await
+            .expect("redirect flow should succeed");
+        assert_eq!(resp.status, 200);
+        assert!(resp.url.ends_with("/done?nonce=abc"));
+        assert_eq!(*saw_cookie.lock().unwrap(), "CF_Session=tok123");
+        server.await.expect("server task");
+    }
+
+    #[test]
+    fn cookie_parser_skips_preceding_attributes_before_cf_authorization() {
+        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.signature1234567890";
+        let header = format!("theme=dark; Path=/; CF_Authorization={jwt}; HttpOnly");
+        assert_eq!(extract_jwt_from_cookie(&header).as_deref(), Some(jwt));
     }
 }

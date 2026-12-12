@@ -177,6 +177,29 @@ impl std::fmt::Debug for Identity {
     }
 }
 
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid exclusive `&mut u8` reference within `buf`; volatile write prevents dead-store elimination.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.wg_private_key);
+        zeroize_bytes(&mut self.key_pem);
+        self.key_pem.clear();
+        // SAFETY: Zeroing a String's bytes yields valid UTF-8 (NUL bytes) before `clear()`.
+        unsafe {
+            zeroize_bytes(self.access_token.as_bytes_mut());
+        }
+        self.access_token.clear();
+    }
+}
+
 pub struct MasqueKeyPair {
     pub key_pem: Vec<u8>,
     pub cert_pem: Vec<u8>,
@@ -201,7 +224,8 @@ pub fn generate_masque_keypair() -> Result<MasqueKeyPair> {
         .set_version(2)
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
-    let serial = BigNum::from_u32(0)
+    let random_serial = (rand::random::<u64>() & 0x7fff_ffff_ffff_ffff) | 1;
+    let serial = BigNum::from_slice(&random_serial.to_be_bytes())
         .and_then(|bn| bn.to_asn1_integer())
         .map_err(|e| AetherError::Tls(e.to_string()))?;
     builder
@@ -273,7 +297,8 @@ pub(crate) fn handshake_identity() -> Identity {
 /// How long one attempt at a call to the WARP API may take.
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-const API_ATTEMPTS: u32 = 5;
+const API_ATTEMPTS: u32 = 6;
+const API_DPI_ESCALATE_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 const API_BACKOFF_BASE_MS: u64 = 900;
 const API_BACKOFF_CAP_MS: u64 = 15_000;
 const API_RETRY_AFTER_CAP_SECS: u64 = 30;
@@ -576,13 +601,18 @@ fn api_routes_of(
         .collect();
     if address.is_none() {
         let name = names[0];
-        routes.extend(consts::API_FRONT_ADDRESSES.map(|edge| ApiRoute {
-            host: name.to_string(),
-            sni: name.to_string(),
-            address: edge.to_string(),
-            port: 443,
-            front: true,
-        }));
+        routes.extend(
+            consts::API_FRONT_ADDRESSES
+                .into_iter()
+                .chain(consts::API_FRONT_ADDRESSES_V6)
+                .map(|edge| ApiRoute {
+                    host: name.to_string(),
+                    sni: name.to_string(),
+                    address: edge.to_string(),
+                    port: 443,
+                    front: true,
+                }),
+        );
     }
     routes
 }
@@ -639,6 +669,7 @@ pub fn forget_answered_api_host() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     remember_answered_api_edge(None);
+    remember_answered_api_rung(None);
 }
 
 static API_EDGE_ANSWERED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -654,6 +685,115 @@ fn remember_answered_api_edge(edge: Option<&str>) {
     *API_EDGE_ANSWERED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = edge.map(str::to_string);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeRung {
+    Configured,
+    TcpHeaderSni,
+    TcpByte2,
+    AutoEchTcpByte1,
+    CompactNonPqTcpByte1,
+    TcpOobByte1,
+    TlsRecordByte1,
+}
+
+impl HandshakeRung {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Configured => "configured",
+            Self::TcpHeaderSni => "tcp-byte1-sni",
+            Self::TcpByte2 => "tcp-byte2",
+            Self::AutoEchTcpByte1 => "auto-ech-tcp-byte1",
+            Self::CompactNonPqTcpByte1 => "compact-non-pq-tcp-byte1",
+            Self::TcpOobByte1 => "tcp-oob-byte1",
+            Self::TlsRecordByte1 => "tls-record-byte1",
+        }
+    }
+
+    fn fragment(self, configured: crate::fragment::FragmentConfig) -> crate::fragment::FragmentConfig {
+        match self {
+            Self::Configured => configured,
+            Self::TcpHeaderSni | Self::CompactNonPqTcpByte1 => {
+                crate::fragment::FragmentConfig::tcp_header_sni()
+            }
+            Self::TcpByte2 => crate::fragment::FragmentConfig::tcp_header_only(2),
+            Self::AutoEchTcpByte1 => crate::fragment::FragmentConfig::tcp_header_only(1),
+            Self::TcpOobByte1 => crate::fragment::FragmentConfig::tcp_oob_byte1(),
+            Self::TlsRecordByte1 => crate::fragment::FragmentConfig::tls_record_byte1(),
+        }
+    }
+}
+
+fn is_pq_fingerprint(fp: &crate::tls::Fingerprint) -> bool {
+    let upper = fp.groups.to_ascii_uppercase();
+    upper.contains("MLKEM") || upper.contains("KYBER")
+}
+
+fn compact_non_pq_fingerprint(fp: &crate::tls::Fingerprint) -> crate::tls::Fingerprint {
+    let mut compact = fp.clone();
+    compact.groups = "P-256:X25519:P-384".to_string();
+    compact.key_shares = None;
+    compact.ech_grease = false;
+    compact
+}
+
+static API_RUNG_ANSWERED: std::sync::Mutex<Option<HandshakeRung>> = std::sync::Mutex::new(None);
+
+fn answered_api_rung() -> Option<HandshakeRung> {
+    *API_RUNG_ANSWERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn remember_answered_api_rung(rung: Option<HandshakeRung>) {
+    *API_RUNG_ANSWERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = rung;
+}
+
+fn next_handshake_rung(
+    current: HandshakeRung,
+    configured: &crate::fragment::FragmentConfig,
+    has_upstream: bool,
+    explicit_ech: bool,
+    is_loopback: bool,
+    has_pq: bool,
+) -> HandshakeRung {
+    use crate::fragment::FragmentMode;
+    let mut candidate = current;
+    for _ in 0..7 {
+        candidate = match candidate {
+            HandshakeRung::Configured => HandshakeRung::TcpHeaderSni,
+            HandshakeRung::TcpHeaderSni => HandshakeRung::TcpByte2,
+            HandshakeRung::TcpByte2 => HandshakeRung::AutoEchTcpByte1,
+            HandshakeRung::AutoEchTcpByte1 => HandshakeRung::CompactNonPqTcpByte1,
+            HandshakeRung::CompactNonPqTcpByte1 => HandshakeRung::TcpOobByte1,
+            HandshakeRung::TcpOobByte1 => HandshakeRung::TlsRecordByte1,
+            HandshakeRung::TlsRecordByte1 => HandshakeRung::TcpHeaderSni,
+        };
+        let redundant_tcp_header = candidate == HandshakeRung::TcpHeaderSni
+            && configured.enabled
+            && configured.mode == FragmentMode::Tcp
+            && configured.header_split == 1
+            && configured.sni_split;
+        let skip_auto_ech =
+            candidate == HandshakeRung::AutoEchTcpByte1 && (explicit_ech || is_loopback);
+        let skip_compact = candidate == HandshakeRung::CompactNonPqTcpByte1 && !has_pq;
+        let skip_oob = candidate == HandshakeRung::TcpOobByte1 && (has_upstream || is_loopback);
+        if !redundant_tcp_header && !skip_auto_ech && !skip_compact && !skip_oob {
+            return candidate;
+        }
+    }
+    HandshakeRung::TcpHeaderSni
+}
+
+fn is_dpi_api_error(error: &AetherError) -> bool {
+    match error {
+        AetherError::Tls(msg) => crate::fragment::is_dpi_handshake_error(msg),
+        AetherError::Api(msg) => msg.contains("did not answer within"),
+        _ => false,
+    }
 }
 
 /// A call to the WARP API, the ways `api_routes` gives, see `api_call_by`.
@@ -689,14 +829,16 @@ async fn api_call_by(
     jwt: Option<&str>,
 ) -> Result<AccountData> {
     let marked;
-    let routes = if crate::egress::mark() != 0 && crate::upstream::configured().is_none() {
+    let routes = if (crate::egress::mark() != 0 || crate::egress::iface_configured())
+        && crate::upstream::configured().is_none()
+    {
         marked = routes_by_address(routes);
         if marked.is_empty() {
             let named = routes
                 .first()
                 .map_or(consts::API_HOST, |route| route.address.as_str());
             return Err(AetherError::Api(format!(
-                "{label}: {named} would be looked up outside the socket mark, so the call would loop back into the tunnel; give --api-address an IP address"
+                "{label}: {named} would be looked up outside the socket mark or egress interface, so the call would loop back into the tunnel; give --api-address an IP address"
             )));
         }
         marked.as_slice()
@@ -708,8 +850,15 @@ async fn api_call_by(
     };
 
     let mut ech = api_ech().await?;
+    let explicit_ech = ech.is_some();
+    let mut auto_ech: Option<Vec<u8>> = if explicit_ech { None } else { api_ech_in_use() };
     let fingerprint = crate::tls::Fingerprint::configured();
-    let fragment = api_fragment();
+    let has_pq = is_pq_fingerprint(&fingerprint);
+    let compact_fp = has_pq.then(|| compact_non_pq_fingerprint(&fingerprint));
+    let configured_fragment = api_fragment();
+    let has_upstream = crate::upstream::configured().is_some();
+    let mut rung = answered_api_rung().unwrap_or(HandshakeRung::Configured);
+    let mut escalated = false;
     let headers = front_headers(bearer, jwt);
     let mut way = 0;
     // The ways another server than the API answered for, with an answer not worth asking again.
@@ -718,20 +867,71 @@ async fn api_call_by(
 
     for attempt in 0..API_ATTEMPTS {
         let route = &routes[way];
+        let is_loopback = crate::ech::is_loopback_host(&route.address);
         if attempt > 0 {
-            let wait = backoff_delay(attempt - 1);
+            let wait = if escalated {
+                API_DPI_ESCALATE_DELAY
+            } else {
+                backoff_delay(attempt - 1)
+            };
             let by = if routes.len() > 1 {
                 format!(" by {}", route.host)
             } else {
                 String::new()
             };
+            let via = if rung != HandshakeRung::Configured {
+                format!(" ({})", rung.label())
+            } else {
+                String::new()
+            };
             log::warn!(
-                "[!] {label} retry {}/{}{by} in {:.1}s: {last_error}",
+                "[!] {label} retry {}/{}{by}{via} in {:.1}s: {last_error}",
                 attempt,
                 API_ATTEMPTS - 1,
                 wait.as_secs_f32()
             );
             tokio::time::sleep(wait).await;
+        }
+        escalated = false;
+
+        if rung == HandshakeRung::AutoEchTcpByte1 && ech.is_none() && auto_ech.is_none() {
+            if is_loopback {
+                rung = next_handshake_rung(
+                    rung,
+                    &configured_fragment,
+                    has_upstream,
+                    explicit_ech,
+                    true,
+                    has_pq,
+                );
+            } else {
+                match crate::ech::bootstrap_via_tls_retry(
+                    crate::dns::DEFAULT_ECH_DOMAIN,
+                    &fingerprint,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok(key) => {
+                        log::info!(
+                            "[*] {label} auto-bootstrapped ECH key ({} bytes) for handshake revival",
+                            key.len()
+                        );
+                        auto_ech = Some(key);
+                    }
+                    Err(e) => {
+                        log::debug!("[api] auto-ECH bootstrap missed ({e}); advancing rung");
+                        rung = next_handshake_rung(
+                            rung,
+                            &configured_fragment,
+                            has_upstream,
+                            explicit_ech,
+                            is_loopback,
+                            has_pq,
+                        );
+                    }
+                }
+            }
         }
 
         if route.front {
@@ -753,12 +953,25 @@ async fn api_call_by(
             headers: &headers,
             body,
         };
+        let active_fragment = rung.fragment(configured_fragment);
+        let active_ech = if ech.is_some() {
+            ech.as_mut()
+        } else if rung == HandshakeRung::AutoEchTcpByte1 {
+            auto_ech.as_mut()
+        } else {
+            None
+        };
+        let active_fingerprint = if rung == HandshakeRung::CompactNonPqTcpByte1 {
+            compact_fp.as_ref().unwrap_or(&fingerprint)
+        } else {
+            &fingerprint
+        };
         let sent = crate::https::send_fragmented(
             &request,
-            &fingerprint,
-            ech.as_mut(),
+            active_fingerprint,
+            active_ech,
             API_TIMEOUT,
-            fragment,
+            active_fragment,
         )
         .await;
         if let Some(key) = &ech {
@@ -768,7 +981,19 @@ async fn api_call_by(
         let response = match sent {
             Ok(response) => response,
             Err(error) => {
+                let dpi_err = is_dpi_api_error(&error);
                 last_error = AetherError::Api(format!("{label}: {error}"));
+                if dpi_err {
+                    rung = next_handshake_rung(
+                        rung,
+                        &configured_fragment,
+                        has_upstream,
+                        explicit_ech,
+                        is_loopback,
+                        has_pq,
+                    );
+                    escalated = true;
+                }
                 // No answer this way: the next attempt goes the next one.
                 way = next_way(way, &turned_away);
                 continue;
@@ -791,6 +1016,20 @@ async fn api_call_by(
         let body = String::from_utf8_lossy(&response.body);
         // An answer of the API itself: a success, or a refusal in its JSON envelope.
         let from_api = status.is_success() || is_api_envelope(&body);
+        if from_api && rung != HandshakeRung::Configured {
+            if answered_api_rung() != Some(rung) {
+                log::info!(
+                    "[*] the warp api handshake succeeded via {}; reusing it for later calls",
+                    rung.label()
+                );
+            }
+            remember_answered_api_rung(Some(rung));
+            if rung == HandshakeRung::AutoEchTcpByte1 {
+                if let Some(key) = &auto_ech {
+                    remember_api_ech(key.clone());
+                }
+            }
+        }
         if routes.len() > 1 && from_api {
             // The API answered by this name: the later calls of the run go by it first.
             if route.host != first.host
@@ -1078,7 +1317,7 @@ pub fn endpoint_from(reg: &AccountData) -> String {
     }
 }
 
-pub async fn refresh_profile(identity: Identity) -> Identity {
+pub async fn refresh_profile(mut identity: Identity) -> Identity {
     let reg = match fetch_device(&identity.device_id, &identity.access_token).await {
         Ok(reg) => reg,
         Err(AetherError::IdentityRefused(reason)) => {
@@ -1089,10 +1328,8 @@ pub async fn refresh_profile(identity: Identity) -> Identity {
             log::warn!(
                 "[-] the tunnel will handshake but carry no traffic until this identity is replaced"
             );
-            return Identity {
-                refused: true,
-                ..identity
-            };
+            identity.refused = true;
+            return identity;
         }
         Err(error) => {
             log::warn!("[!] could not reach the account api to check the identity: {error}");
@@ -1125,15 +1362,17 @@ pub async fn refresh_profile(identity: Identity) -> Identity {
         );
     }
 
-    Identity {
-        ipv4: if ipv4.is_empty() { identity.ipv4 } else { ipv4 },
-        ipv6: if ipv6.is_empty() { identity.ipv6 } else { ipv6 },
-        organization,
-        gateway_proxy,
-        assigned_endpoint,
-        refused: false,
-        ..identity
+    if !ipv4.is_empty() {
+        identity.ipv4 = ipv4;
     }
+    if !ipv6.is_empty() {
+        identity.ipv6 = ipv6;
+    }
+    identity.organization = organization;
+    identity.gateway_proxy = gateway_proxy;
+    identity.assigned_endpoint = assigned_endpoint;
+    identity.refused = false;
+    identity
 }
 
 fn finish_provision(reg: AccountData, wg_private: [u8; 32]) -> Result<Identity> {
@@ -1547,12 +1786,21 @@ mod tests {
         assert!(retry_after(&headers).is_none());
     }
 
-    /// The variables of --api-address, --api-sni and --api-host.
-    const API_SETTINGS: [&str; 3] = ["AETHER_API_ADDRESS", "AETHER_API_SNI", "AETHER_API_HOST"];
+    /// The variables of --api-address, --api-sni, --api-host, and API TLS verification.
+    const API_SETTINGS: [&str; 4] = [
+        "AETHER_API_ADDRESS",
+        "AETHER_API_SNI",
+        "AETHER_API_HOST",
+        "AETHER_TLS_VERIFY_API",
+    ];
 
     /// A hold on --api-address, --api-sni and --api-host, which the whole process shares, for a
-    /// test that sets them: they start out clear, and are cleared again as it ends.
-    struct ApiSettingsHeld(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    /// test that sets them: they start out clear (with local self-signed API mock verification
+    /// disabled), and are cleared again as it ends.
+    struct ApiSettingsHeld(
+        #[allow(dead_code, reason = "RAII mutex guard held for test serialization")]
+        std::sync::MutexGuard<'static, ()>,
+    );
 
     impl Drop for ApiSettingsHeld {
         fn drop(&mut self) {
@@ -1570,13 +1818,18 @@ mod tests {
         for variable in API_SETTINGS {
             crate::settings::remove(variable);
         }
+        // Local loopback mock API servers use ephemeral self-signed certs.
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
         ApiSettingsHeld(held)
     }
 
     /// A hold on the name of the API that answered, which the whole process shares, for a test
     /// that sets it or calls the API more than one way: it starts out clear, and is cleared again
     /// as the test ends.
-    struct AnsweredHeld(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+    struct AnsweredHeld(
+        #[allow(dead_code, reason = "RAII mutex guard held for test serialization")]
+        tokio::sync::MutexGuard<'static, ()>,
+    );
 
     impl Drop for AnsweredHeld {
         fn drop(&mut self) {
@@ -1719,11 +1972,15 @@ mod tests {
     #[test]
     fn a_marked_call_keeps_the_edges_and_leaves_the_names_out() {
         let kept = routes_by_address(&api_routes_of(None, None, None, None));
+        let expected_fronts: Vec<&str> = consts::API_FRONT_ADDRESSES
+            .into_iter()
+            .chain(consts::API_FRONT_ADDRESSES_V6)
+            .collect();
         assert_eq!(
             kept.iter()
                 .map(|route| route.address.as_str())
                 .collect::<Vec<_>>(),
-            consts::API_FRONT_ADDRESSES.to_vec()
+            expected_fronts
         );
         assert!(kept.iter().all(|route| route.front));
 
@@ -1759,8 +2016,10 @@ mod tests {
         };
         let edges = |name: &str| {
             consts::API_FRONT_ADDRESSES
+                .into_iter()
+                .chain(consts::API_FRONT_ADDRESSES_V6)
                 .map(|address| edge(name, address))
-                .to_vec()
+                .collect::<Vec<_>>()
         };
         let named = |value: &str| Some(value.to_string());
         let (new, old) = (consts::API_HOST, consts::API_FALLBACK_HOST);
@@ -1854,7 +2113,10 @@ mod tests {
         let edge = consts::API_FRONT_ADDRESSES[1];
         remember_answered_api_edge(Some(edge));
         let routes = ways();
-        assert_eq!(routes.len(), 4);
+        assert_eq!(
+            routes.len(),
+            2 + consts::API_FRONT_ADDRESSES.len() + consts::API_FRONT_ADDRESSES_V6.len()
+        );
         assert!(routes[0].front);
         assert_eq!(routes[0].address, edge);
         assert_eq!(routes[0].host, consts::API_HOST);
@@ -2323,6 +2585,155 @@ mod tests {
         assert!(!pair.key_pem.is_empty());
         assert!(!masque_cert_expiring(now_unix()));
     }
+
+    #[test]
+    fn handshake_rung_ladder_classifies_dpi_and_skips_redundant_or_unsafe_rungs() {
+        use crate::fragment::{is_dpi_handshake_error, FragmentConfig};
+
+        assert!(is_dpi_handshake_error(
+            "TLS handshake failed An existing connection was forcibly closed by the remote host. (os error 10054)"
+        ));
+        assert!(is_dpi_handshake_error("connection reset by peer"));
+        assert!(is_dpi_handshake_error("unexpected eof during handshake"));
+        assert!(is_dpi_handshake_error("api.devices.cloudflare.com did not answer within 20s"));
+        assert!(!is_dpi_handshake_error("error:1000007d:SSL routines:OPENSSL_internal:CERTIFICATE_VERIFY_FAILED"));
+        assert!(!is_dpi_handshake_error("error:100000f0:SSL routines:OPENSSL_internal:ECH_REJECTED"));
+
+        // When configured is already TcpHeaderSni, ladder jumps straight to TcpByte2.
+        let cfg_tcp_sni = FragmentConfig::tcp_header_sni();
+        assert_eq!(
+            next_handshake_rung(HandshakeRung::Configured, &cfg_tcp_sni, false, false, false, false),
+            HandshakeRung::TcpByte2
+        );
+        // When an upstream proxy is configured and PQ is off, CompactNonPq and TcpOobByte1 are skipped.
+        assert_eq!(
+            next_handshake_rung(HandshakeRung::AutoEchTcpByte1, &FragmentConfig::disabled(), true, false, false, false),
+            HandshakeRung::TlsRecordByte1
+        );
+        // When PQ is active, CompactNonPqTcpByte1 is visited after AutoEchTcpByte1.
+        assert_eq!(
+            next_handshake_rung(HandshakeRung::AutoEchTcpByte1, &FragmentConfig::disabled(), true, false, false, true),
+            HandshakeRung::CompactNonPqTcpByte1
+        );
+        // When explicit --ech is configured and PQ is off, AutoEchTcpByte1 and CompactNonPq are skipped.
+        assert_eq!(
+            next_handshake_rung(HandshakeRung::TcpByte2, &FragmentConfig::disabled(), false, true, false, false),
+            HandshakeRung::TcpOobByte1
+        );
+        // Compact non-PQ helper strips MLKEM/key_shares/ech_grease cleanly.
+        let pq_fp = crate::tls::Fingerprint {
+            groups: "X25519MLKEM768:X25519:P-256".to_string(),
+            key_shares: Some("X25519MLKEM768:X25519".to_string()),
+            ech_grease: true,
+            ..crate::tls::Fingerprint::default()
+        };
+        assert!(is_pq_fingerprint(&pq_fp));
+        let compact = compact_non_pq_fingerprint(&pq_fp);
+        assert!(!is_pq_fingerprint(&compact));
+        assert!(compact.key_shares.is_none());
+        assert!(!compact.ech_grease);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_revives_from_anti_fragmentation_dpi_rst_and_remembers_winning_rung() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _upstream = crate::upstream::hold_setting().await;
+        let _options = crate::tls::hold_options().await;
+        let _answered = hold_answered().await;
+        let _settings = hold_api_settings();
+
+        let (address, listener, acceptor) = crate::https::test_server(b"\x02h2").await;
+        let dpi_kills = Arc::new(AtomicUsize::new(0));
+        let kills_clone = Arc::clone(&dpi_kills);
+
+        tokio::spawn(async move {
+            const DEVICE: &str = r#"{"id":"revived-dev","token":"revived-tok"}"#;
+            while let Ok((mut client, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let kills = Arc::clone(&kills_clone);
+                tokio::spawn(async move {
+                    let mut first = [0u8; 2048];
+                    let Ok(n) = client.read(&mut first).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    // Simulate anti-fragmentation DPI that resets any first TCP segment
+                    // starting with a >= 6-byte TLS ClientHello record header (`0x16 0x03 ...`).
+                    if n >= 6 && first[0] == 0x16 && first[1] == 0x03 {
+                        kills.fetch_add(1, Ordering::SeqCst);
+                        drop(client);
+                        return;
+                    }
+                    // Forward the clean byte-1 split ClientHello into BoringSSL via duplex.
+                    let (to_tls, from_wire) = tokio::io::duplex(16 * 1024);
+                    let to_tls_w = tokio::spawn(async move {
+                        let (mut cr, mut cw) = client.into_split();
+                        let (mut tr, mut tw) = tokio::io::split(to_tls);
+                        let up = async move {
+                            tw.write_all(&first[..n]).await?;
+                            tokio::io::copy(&mut cr, &mut tw).await?;
+                            let _ = tw.shutdown().await;
+                            std::io::Result::Ok(())
+                        };
+                        let down = async move {
+                            tokio::io::copy(&mut tr, &mut cw).await?;
+                            let _ = cw.shutdown().await;
+                            std::io::Result::Ok(())
+                        };
+                        let _ = tokio::join!(up, down);
+                    });
+                    if let Ok(tls) = tokio_boring::accept(&acceptor, from_wire).await {
+                        if let Ok(mut conn) = h2::server::handshake(tls).await {
+                            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                                let resp = http::Response::builder().status(200).body(()).unwrap();
+                                if let Ok(mut stream) = respond.send_response(resp, false) {
+                                    let _ = stream.send_data(
+                                        bytes::Bytes::from_static(DEVICE.as_bytes()),
+                                        true,
+                                    );
+                                }
+                            }
+                            let _ = conn.accept().await;
+                        }
+                    }
+                    to_tls_w.abort();
+                });
+            }
+        });
+
+        // Reproduce the exact failing config: --fragment-mode tls (64-128B multi-record).
+        crate::settings::set("AETHER_MASQUE_H2_FRAGMENT", "1");
+        crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_MODE", "tls");
+        crate::settings::set("AETHER_MASQUE_H2_FRAGMENT_DELAY", "5-10");
+        crate::settings::set("AETHER_API_ADDRESS", format!("127.0.0.1:{}", address.port()));
+
+        let res1 = register("PC", "en_US", None).await;
+        let res2 = if let Ok((ref dev, _)) = res1 {
+            Some(enable_warp(&dev.id, &dev.token).await)
+        } else {
+            None
+        };
+
+        crate::settings::remove("AETHER_MASQUE_H2_FRAGMENT");
+        crate::settings::remove("AETHER_MASQUE_H2_FRAGMENT_MODE");
+        crate::settings::remove("AETHER_MASQUE_H2_FRAGMENT_DELAY");
+
+        let (dev, _) = res1.expect("first call must revive via tcp-byte1-sni on retry 1");
+        assert_eq!(dev.id, "revived-dev");
+        assert_eq!(answered_api_rung(), Some(HandshakeRung::TcpHeaderSni));
+        res2.expect("second call run")
+            .expect("second call must succeed directly via remembered rung");
+        assert_eq!(
+            dpi_kills.load(Ordering::SeqCst),
+            1,
+            "only initial TlsRecord attempt should be killed; later call must reuse TcpHeaderSni with 0 kills"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2378,5 +2789,24 @@ mod identity_refusal_tests {
                 "{status} cannot be both retryable and a dead identity"
             );
         }
+    }
+
+    #[test]
+    fn identity_debug_redacts_secrets_and_keypair_uses_random_serial() {
+        let mut id = super::handshake_identity();
+        id.access_token = "secret-bearer-token".to_string();
+        let dbg = format!("{id:?}");
+        assert!(!dbg.contains("BEGIN PRIVATE KEY"));
+        assert!(!dbg.contains("secret-bearer-token"));
+        assert!(dbg.contains("<redacted>"));
+
+        let k1 = super::generate_masque_keypair().unwrap();
+        let k2 = super::generate_masque_keypair().unwrap();
+        let x1 = boring::x509::X509::from_pem(&k1.cert_pem).unwrap();
+        let x2 = boring::x509::X509::from_pem(&k2.cert_pem).unwrap();
+        assert_ne!(
+            x1.serial_number().to_bn().unwrap().to_vec(),
+            x2.serial_number().to_bn().unwrap().to_vec()
+        );
     }
 }
