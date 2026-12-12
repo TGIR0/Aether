@@ -3,6 +3,22 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.12-55aef28 (2026-12-12 21:12:04 UTC)
+_Changes since `nightly-2026.12.12-19846ac` (sanitized automatic changelog):_
+
+### Features
+- `1effe5f` feat(mim,nat64): dial inner MASQUE hop through public NAT64 on H2 and H3
+
+### CI, Docs & Maintenance
+- `55aef28` test(auto_transport): align verified anchor order with .2-first H2 gateways
+- `6ba6360` test(mim): use Range::contains in NAT64 MTU budget test
+
+### خلاصه فارسی (`nightly-2026.12.12-55aef28`)
+- مجموع تغییرات سانسورشده در این نسخه: **3** کامیت (قابلیت جدید: 1 · رفع باگ: 0 · بهینه‌سازی: 0 · مستندات/CI: 2).
+- `55aef28`: test(auto_transport): align verified anchor order with .2-first H2 gateways
+- `6ba6360`: test(mim): use Range::contains in NAT64 MTU budget test
+- `1effe5f`: feat(mim,nat64): dial inner MASQUE hop through public NAT64 on H2 and H3
+
 ## nightly-2026.12.12-19846ac (2026-12-12 20:41:09 UTC)
 _Changes since `nightly-2026.12.12-9a67ed9` (sanitized automatic changelog):_
 
