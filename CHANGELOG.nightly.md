@@ -3,6 +3,16 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.12-19846ac (2026-12-12 20:41:09 UTC)
+_Changes since `nightly-2026.12.12-9a67ed9` (sanitized automatic changelog):_
+
+### CI, Docs & Maintenance
+- `19846ac` fix,perf(quic,routing,security,doctor): wave-3 lens-RL hardening, jittered keepalives, O(N log N) trie, and secret zeroization
+
+### خلاصه فارسی (`nightly-2026.12.12-19846ac`)
+- مجموع تغییرات سانسورشده در این نسخه: **1** کامیت (قابلیت جدید: 0 · رفع باگ: 0 · بهینه‌سازی: 0 · مستندات/CI: 1).
+- `19846ac`: fix,perf(quic,routing,security,doctor): wave-3 lens-RL hardening, jittered keepalives, O(N log N) trie, and secret zeroization
+
 ## nightly-2026.12.12-9a67ed9 (2026-12-12 20:17:39 UTC)
 _Changes since `nightly-2026.12.12-9c45cdd` (sanitized automatic changelog):_
 
