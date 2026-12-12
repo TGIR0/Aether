@@ -28,6 +28,7 @@ fn main() -> ExitCode {
         }
     });
     runtime.shutdown_timeout(Duration::from_secs(5));
+    aether::logging::flush();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

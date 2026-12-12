@@ -21,6 +21,7 @@ pub mod h2_pool;
 pub mod https;
 pub mod lastconn;
 pub mod local_dns;
+pub mod logging;
 pub mod masque;
 pub mod masque_h2;
 mod modes;
@@ -194,40 +195,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     }
     control::apply_profile_from_env()?;
 
-    let level = crate::settings::var("AETHER_LOG_LEVEL")
-        .ok()
-        .map(|v| v.trim().to_lowercase())
-        .filter(|v| matches!(v.as_str(), "error" | "warn" | "info" | "debug" | "trace"))
-        .unwrap_or_else(|| "info".to_string());
-    let default_filter = format!("info,aether={level}");
-    let log_json = crate::settings::var("AETHER_LOG_FORMAT")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
-    let mut log_builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter));
-    if log_json {
-        use std::io::Write;
-        log_builder.format(|buf, record| {
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let target = serde_json::to_string(record.target())
-                .unwrap_or_else(|_| "\"\"".to_string());
-            let msg = serde_json::to_string(&record.args().to_string())
-                .unwrap_or_else(|_| "\"\"".to_string());
-            writeln!(
-                buf,
-                "{{\"ts_ms\":{ts_ms},\"level\":\"{}\",\"target\":{target},\"msg\":{msg}}}",
-                record.level()
-            )
-        });
-    } else {
-        log_builder.format_timestamp_millis();
-    }
-    let _ = log_builder.try_init();
-
-    log::info!("Aether v{}", env!("CARGO_PKG_VERSION"));
+    let _log_guard = logging::init();
     harden_process_dumpable();
     sysprofile::log_summary();
     sysprofile::raise_fd_limit();

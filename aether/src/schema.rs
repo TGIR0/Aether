@@ -307,6 +307,10 @@ pub struct AccountSectionConfig {
 pub struct RuntimeSectionConfig {
     pub log_level: Option<String>,
     pub log_format: Option<String>,
+    pub log_file: Option<String>,
+    pub log_max_mb: Option<u64>,
+    pub log_max_files: Option<u64>,
+    pub log_redact: Option<String>,
     pub perf_profile: Option<String>,
     pub stats: Option<bool>,
     pub stats_secs: Option<u64>,
@@ -582,6 +586,31 @@ impl AetherConfig {
                 push(
                     "runtime.log_format",
                     format!("invalid log_format '{fmt}' (expected text or json)"),
+                );
+            }
+        }
+
+        if let Some(redact) = self.runtime.log_redact.as_deref() {
+            if !redact.trim().is_empty() && crate::logging::RedactMode::parse(redact).is_none() {
+                push(
+                    "runtime.log_redact",
+                    format!("invalid log_redact '{redact}' (expected off, safe, or strict)"),
+                );
+            }
+        }
+        if let Some(mb) = self.runtime.log_max_mb {
+            if !(1..=1024).contains(&mb) {
+                push(
+                    "runtime.log_max_mb",
+                    format!("log_max_mb must be in 1..=1024, got {mb}"),
+                );
+            }
+        }
+        if let Some(files) = self.runtime.log_max_files {
+            if files > 50 {
+                push(
+                    "runtime.log_max_files",
+                    format!("log_max_files must be in 0..=50, got {files}"),
                 );
             }
         }
@@ -948,6 +977,10 @@ impl AetherConfig {
         let rt = &self.runtime;
         out.str("AETHER_LOG_LEVEL", &rt.log_level, Some(&self.log_level));
         out.str("AETHER_LOG_FORMAT", &rt.log_format, None);
+        out.str("AETHER_LOG_FILE", &rt.log_file, None);
+        out.num("AETHER_LOG_MAX_MB", rt.log_max_mb, None);
+        out.num("AETHER_LOG_MAX_FILES", rt.log_max_files, None);
+        out.str("AETHER_LOG_REDACT", &rt.log_redact, None);
         out.str("AETHER_PERF_PROFILE", &rt.perf_profile, None);
         out.flag("AETHER_STATS", rt.stats, None);
         out.num("AETHER_STATS_SECS", rt.stats_secs, None);

@@ -33,6 +33,12 @@ pub enum CliError {
     UnknownFragmentMode(String),
     #[error("--log-format takes text or json, not '{0}'")]
     UnknownLogFormat(String),
+    #[error("--log-redact takes off, safe, or strict, not '{0}'")]
+    UnknownLogRedact(String),
+    #[error("--log-max-mb expects an integer in 1..=1024, not '{0}'")]
+    InvalidLogMaxMb(String),
+    #[error("--log-max-files expects an integer in 0..=50, not '{0}'")]
+    InvalidLogMaxFiles(String),
 }
 
 const USAGE: &str = "\
@@ -499,6 +505,11 @@ Advanced:
                            info: connection stages, validation, reconnects, retries
                            debug: adds per-tunnel internals useful for troubleshooting
                            trace: everything, including per-packet noise
+  --log-format <fmt>       text (default) or json (UTC RFC3339 + structured k=v fields)
+  --log-file <path>        also write logs to a size-rotated file (ignored under --ephemeral)
+  --log-max-mb <1..1024>   rotate --log-file after this many MiB (default 10)
+  --log-max-files <0..50>  number of rotated log files to retain (default 5)
+  --log-redact <mode>      off (secrets only, default) | safe (mask device/IPv6/exit) | strict (+destinations)
   --verbose                shortcut for --log-level debug (RUST_LOG overrides both)
   --profile-file <path>    load a declarative TOML or JSON settings profile before startup
   --data-dir <dir>         base directory for identity/state files (anchor for relative paths)
@@ -662,6 +673,10 @@ Environment variables:
   AETHER_PERF_PROFILE              --perf
   AETHER_LOG_LEVEL                 --log-level
   AETHER_LOG_FORMAT                --log-format (text or json)
+  AETHER_LOG_FILE                  --log-file
+  AETHER_LOG_MAX_MB                --log-max-mb
+  AETHER_LOG_MAX_FILES             --log-max-files
+  AETHER_LOG_REDACT                --log-redact (off | safe | strict)
   AETHER_EPHEMERAL                 1 for --ephemeral (zero-disk RAM-only mode)
   AETHER_SCAN_MAX_BYTES            --scan-max-bytes (e.g. 512K, 2M)
   AETHER_EXTRA_MASQUE_PINS         comma-separated backup SPKI SHA-256 hex pins
@@ -1072,6 +1087,30 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 }
                 set("AETHER_LOG_FORMAT", fmt);
             }
+            "--log-file" => set("AETHER_LOG_FILE", next_value!()),
+            "--log-max-mb" => {
+                let raw = next_value!();
+                let parsed = raw.trim().parse::<u64>().ok().filter(|v| (1..=1024).contains(v));
+                if parsed.is_none() {
+                    return Err(CliError::InvalidLogMaxMb(raw.clone()).into());
+                }
+                set("AETHER_LOG_MAX_MB", raw.trim());
+            }
+            "--log-max-files" => {
+                let raw = next_value!();
+                let parsed = raw.trim().parse::<usize>().ok().filter(|v| *v <= 50);
+                if parsed.is_none() {
+                    return Err(CliError::InvalidLogMaxFiles(raw.clone()).into());
+                }
+                set("AETHER_LOG_MAX_FILES", raw.trim());
+            }
+            "--log-redact" => {
+                let raw = next_value!();
+                let Some(mode) = crate::logging::RedactMode::parse(&raw) else {
+                    return Err(CliError::UnknownLogRedact(raw.clone()).into());
+                };
+                set("AETHER_LOG_REDACT", mode.as_str());
+            }
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),
             "--dns-listen" => set("AETHER_DNS_LISTEN", next_value!()),
             "--dns-fakeip" => set("AETHER_DNS_FAKEIP", "1"),
@@ -1185,6 +1224,14 @@ mod tests {
                 "auto".into(),
                 "--log-format".into(),
                 "json".into(),
+                "--log-file".into(),
+                "aether.log".into(),
+                "--log-max-mb".into(),
+                "16".into(),
+                "--log-max-files".into(),
+                "4".into(),
+                "--log-redact".into(),
+                "safe".into(),
                 "--masque".into(),
             ])
             .unwrap();
@@ -1193,11 +1240,18 @@ mod tests {
             assert_eq!(crate::settings::var("AETHER_SCAN_MAX_BYTES").unwrap(), "2M");
             assert_eq!(crate::settings::var("AETHER_OOB_REGION").unwrap(), "auto");
             assert_eq!(crate::settings::var("AETHER_LOG_FORMAT").unwrap(), "json");
+            assert_eq!(crate::settings::var("AETHER_LOG_FILE").unwrap(), "aether.log");
+            assert_eq!(crate::settings::var("AETHER_LOG_MAX_MB").unwrap(), "16");
+            assert_eq!(crate::settings::var("AETHER_LOG_MAX_FILES").unwrap(), "4");
+            assert_eq!(crate::settings::var("AETHER_LOG_REDACT").unwrap(), "safe");
 
             assert!(parse_args(vec!["--no-such-flag".into()]).is_err());
             assert!(parse_args(vec!["--bind".into()]).is_err());
             assert!(parse_args(vec!["--fragment-mode".into(), "bogus".into()]).is_err());
             assert!(parse_args(vec!["--log-format".into(), "yaml".into()]).is_err());
+            assert!(parse_args(vec!["--log-redact".into(), "bogus".into()]).is_err());
+            assert!(parse_args(vec!["--log-max-mb".into(), "0".into()]).is_err());
+            assert!(parse_args(vec!["--log-max-files".into(), "99".into()]).is_err());
             assert!(parse_args(vec!["--healthcheck".into(), "not-a-socket".into()]).is_err());
         })
         .await;
