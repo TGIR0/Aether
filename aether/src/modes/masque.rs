@@ -142,6 +142,42 @@ fn masque_carrier() -> &'static str {
     }
 }
 
+fn is_transient_verify_error(err: &AetherError) -> bool {
+    match err {
+        AetherError::Io(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        AetherError::Tls(msg) | AetherError::Masque(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            // Never retry definitive peer refusals, certificate failures, or full timeouts.
+            if lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("certificate")
+                || lower.contains("pin")
+                || lower.contains("ech")
+                || lower.contains("status 4")
+                || lower.contains("status 5")
+                || lower.contains("capsule-protocol")
+            {
+                return false;
+            }
+            lower.contains("connection reset")
+                || lower.contains("forcibly closed")
+                || lower.contains("connection refused")
+                || lower.contains("broken pipe")
+                || lower.contains("unexpected eof")
+                || lower.contains("early eof")
+                || lower.contains("closed before data")
+        }
+        _ => false,
+    }
+}
+
 pub(crate) async fn quick_verify_masque_peer_rtt(
     identity: &account::Identity,
     peer: SocketAddr,
@@ -155,18 +191,8 @@ pub(crate) async fn quick_verify_masque_peer_rtt(
             return None;
         }
     };
-    let vp = quic::VerifyParams {
-        peer,
-        sni: sni.clone(),
-        authority: quic::default_authority().to_string(),
-        path: quic::default_path().to_string(),
-        cert_pem: identity.cert_pem.clone(),
-        key_pem: identity.key_pem.clone(),
-        ech_config_list: ech.clone(),
-        noize,
-        timeout: std::time::Duration::from_secs(5),
-        local_ipv4: parse_local_v4(&identity.ipv4),
-    };
+    let verify_budget = crate::masque::validation_timeout().max(std::time::Duration::from_secs(5));
+    let retry_cutoff = verify_budget / 2;
 
     if masque_h2::enabled() || crate::oob_quic::enabled() {
         let h2_target = if masque_h2::enabled() {
@@ -193,12 +219,63 @@ pub(crate) async fn quick_verify_masque_peer_rtt(
             ech_config_list: ech,
             fragment: true,
         };
-        return masque_h2::verify_h2(&cfg, std::time::Duration::from_secs(5))
-            .await
-            .ok();
+        let t0 = Instant::now();
+        match masque_h2::verify_h2(&cfg, verify_budget).await {
+            Ok(rtt) => return Some(rtt),
+            Err(err) => {
+                if is_transient_verify_error(&err) && t0.elapsed() < retry_cutoff {
+                    log::debug!(
+                        "[verify] transient H2 verify error on {h2_target} ({err}); retrying once"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    let remaining = verify_budget
+                        .saturating_sub(t0.elapsed())
+                        .max(std::time::Duration::from_secs(3));
+                    match masque_h2::verify_h2(&cfg, remaining).await {
+                        Ok(rtt) => return Some(rtt),
+                        Err(e2) => {
+                            log::debug!("[verify] H2 retry on {h2_target} failed: {e2}");
+                            return None;
+                        }
+                    }
+                }
+                log::debug!("[verify] H2 verify on {h2_target} failed: {err}");
+                return None;
+            }
+        }
     }
 
-    quic::verify_masque(&vp).await.ok()
+    let vp = quic::VerifyParams {
+        peer,
+        sni,
+        authority: quic::default_authority().to_string(),
+        path: quic::default_path().to_string(),
+        cert_pem: identity.cert_pem.clone(),
+        key_pem: identity.key_pem.clone(),
+        ech_config_list: ech,
+        noize,
+        timeout: verify_budget,
+        local_ipv4: parse_local_v4(&identity.ipv4),
+    };
+    let t0 = Instant::now();
+    match quic::verify_masque(&vp).await {
+        Ok(rtt) => Some(rtt),
+        Err(err) => {
+            if is_transient_verify_error(&err) && t0.elapsed() < retry_cutoff {
+                log::debug!(
+                    "[verify] transient QUIC verify error on {peer} ({err}); retrying once"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                let mut vp_retry = vp;
+                vp_retry.timeout = verify_budget
+                    .saturating_sub(t0.elapsed())
+                    .max(std::time::Duration::from_secs(3));
+                return quic::verify_masque(&vp_retry).await.ok();
+            }
+            log::debug!("[verify] QUIC verify on {peer} failed: {err}");
+            None
+        }
+    }
 }
 
 pub(crate) async fn quick_verify_masque_peer(
@@ -1392,6 +1469,28 @@ mod tests {
         // Never starve a single-port configuration.
         assert_eq!(filter_masque_ports(vec![8095], &cooled), vec![8095]);
         assert!(strikes.left_out_ports(now + MASQUE_PORT_REST).is_empty());
+    }
+
+    #[test]
+    fn transient_verify_error_retries_resets_but_never_definitive_failures() {
+        assert!(is_transient_verify_error(&AetherError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer")
+        )));
+        assert!(is_transient_verify_error(&AetherError::Tls(
+            "TLS handshake failed: An existing connection was forcibly closed".into()
+        )));
+        assert!(is_transient_verify_error(&AetherError::Masque(
+            "h2 stream closed before data".into()
+        )));
+        assert!(!is_transient_verify_error(&AetherError::Masque(
+            "h2 connect-ip status 403".into()
+        )));
+        assert!(!is_transient_verify_error(&AetherError::Tls(
+            "certificate verify failed: pin mismatch".into()
+        )));
+        assert!(!is_transient_verify_error(&AetherError::Masque(
+            "h2 verify timed out during data-plane".into()
+        )));
     }
 
     type Reached = tokio::task::JoinHandle<(Option<String>, String)>;

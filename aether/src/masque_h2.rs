@@ -25,8 +25,8 @@ use crate::tls::{self, ALPN_H2_HTTP1};
 
 #[derive(Debug, thiserror::Error)]
 pub enum H2Error {
-    #[error("h2 verify timeout")]
-    VerifyTimeout,
+    #[error("h2 verify timed out during {0}")]
+    VerifyTimeout(&'static str),
 }
 
 /// The largest DATA frame we let the edge send us. The h2 default is the RFC
@@ -367,7 +367,8 @@ fn stage_fragment_config(stage: u8, ech: bool, base: FragmentConfig) -> Fragment
         1 if ech => FragmentConfig::tls_record_byte1(),
         1 => FragmentConfig::tcp_header_sni(),
         2 => FragmentConfig::tcp_header_only(2),
-        _ => FragmentConfig::tcp_oob_byte1(),
+        3 => FragmentConfig::tcp_oob_byte1(),
+        _ => FragmentConfig::tcp_disorder_byte1(),
     }
 }
 
@@ -396,7 +397,7 @@ async fn connect_tls(
     let is_local = cfg.peer.ip().is_loopback();
     let allow_oob = crate::upstream::configured().is_none() && !is_local;
     let use_sticky = !is_local && ech.is_none() && !fragment.enabled;
-    let max_stage: u8 = if allow_oob && ech.is_none() { 3 } else { 2 };
+    let max_stage: u8 = if allow_oob && ech.is_none() { 4 } else { 2 };
     let initial_stage = if use_sticky {
         LEARNED_FRAGMENT_STAGE.load(Ordering::Relaxed).min(max_stage)
     } else {
@@ -551,6 +552,14 @@ where
 pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Duration> {
     let start = Instant::now();
     let data_check = masque::data_check_enabled();
+    const VERIFY_STAGES: [&str; 5] = [
+        "tcp/tls",
+        "h2 handshake",
+        "h2 ready",
+        "connect-ip",
+        "data-plane",
+    ];
+    let stage = AtomicU8::new(0);
 
     let attempt = async {
         let frag_cfg = if cfg.fragment {
@@ -559,6 +568,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
             FragmentConfig::disabled()
         };
         let tls = connect_tls(cfg, frag_cfg).await?;
+        stage.store(1, Ordering::Relaxed);
         let buffered = BufWriter::with_capacity(H2_PROBE_WRITE_BUF_BYTES, tls);
         let (h2, connection) = h2_probe_builder()
             .handshake(buffered)
@@ -566,7 +576,9 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
             .map_err(|e| AetherError::Masque(format!("h2 handshake: {e}")))?;
         tokio::pin!(connection);
 
+        stage.store(2, Ordering::Relaxed);
         let mut h2 = drive_until(&mut connection, h2.ready(), "h2 ready").await?;
+        stage.store(3, Ordering::Relaxed);
         let req = build_connect_request(cfg)?;
         let req_sent = Instant::now();
         let (resp_fut, mut send_stream) = h2
@@ -591,6 +603,8 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
             let _ = tokio::time::timeout(PROBE_CLOSE_GRACE, &mut connection).await;
             return Ok(rtt);
         }
+
+        stage.store(4, Ordering::Relaxed);
 
         let mut recv_body = response.into_body();
         let mut capsules = CapsuleParser::new();
@@ -679,7 +693,10 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
     match tokio::time::timeout(timeout, attempt).await {
         Ok(Ok(rtt)) => Ok(rtt),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err(H2Error::VerifyTimeout.into()),
+        Err(_) => {
+            let idx = (stage.load(Ordering::Relaxed) as usize).min(VERIFY_STAGES.len() - 1);
+            Err(H2Error::VerifyTimeout(VERIFY_STAGES[idx]).into())
+        }
     }
 }
 
@@ -1914,6 +1931,8 @@ mod tests {
 
         let oob = stage_fragment_config(3, false, FragmentConfig::disabled());
         assert_eq!(oob.mode, FragmentMode::Oob);
+        let disorder = stage_fragment_config(4, false, FragmentConfig::disabled());
+        assert_eq!(disorder.mode, FragmentMode::Disorder);
         assert!(oob.enabled);
         let sni = stage_fragment_config(1, false, FragmentConfig::disabled());
         assert_eq!(sni.mode, FragmentMode::Tcp);
