@@ -122,7 +122,9 @@ impl AetherNoizeConfig {
     }
 
     pub fn gfw() -> Self {
-        Self::dtls()
+        // Empirical DPI testing showed DTLS 1.2 (16 fe fd) is actively blocked on some networks;
+        // polymorphic WebRTC ICE STUN is used as the strict-DPI profile instead.
+        Self::stun()
     }
 
     /// RFC 9000/9001 QUIC v1 Initial (1200B) with AEAD-protected TLS 1.3 ClientHello + SNI + 7 pads.
@@ -192,7 +194,13 @@ pub fn from_profile(name: &str) -> AetherNoizeConfig {
         "light" => AetherNoizeConfig::light(),
         "ikev2" | "firewall" | "balanced" => AetherNoizeConfig::ikev2(),
         "aggressive" | "heavy" | "ikev2-grp14" => AetherNoizeConfig::aggressive(),
-        "dtls" | "gfw" | "webrtc" => AetherNoizeConfig::dtls(),
+        "gfw" => AetherNoizeConfig::gfw(),
+        "dtls" | "webrtc" => {
+            log::warn!(
+                "[!] --noize dtls emits DTLS 1.2 (16 fe fd), which some ISP DPIs actively block; prefer 'stun', 'gfw', or 'ikev2' if handshakes stall"
+            );
+            AetherNoizeConfig::dtls()
+        }
         "quic" | "h3" => AetherNoizeConfig::quic(),
         "stun" => AetherNoizeConfig::stun(),
         "dns" => AetherNoizeConfig::dns(),
@@ -294,13 +302,17 @@ const STUN_SOFTWARE_LABELS: &[&[u8]] = &[
     b"Mozilla/160",
 ];
 
-/// RFC 5389/8489 STUN Binding Request with variable real-world shapes:
-/// bare 20B, FINGERPRINT-only 28B, or rotated SOFTWARE + CRC-32 FINGERPRINT (36..56B).
+/// RFC 5389/8489/8445 STUN Binding Request with variable real-world shapes:
+/// bare 20B, FINGERPRINT-only 28B, rotated SOFTWARE + FINGERPRINT (36..56B), or
+/// full polymorphic RFC 8445 WebRTC ICE Connectivity Check (96..136B).
 pub(crate) fn build_stun_binding_request() -> Vec<u8> {
     let mut rng = rand::rng();
+    let shape: u8 = rng.random_range(0..4);
+    if shape == 3 {
+        return crate::opener::build_ice_connectivity_check();
+    }
     let mut txid = [0u8; 12];
     rng.fill_bytes(&mut txid);
-    let shape: u8 = rng.random_range(0..3);
 
     let mut attrs = Vec::with_capacity(32);
     if shape == 2 {
@@ -817,7 +829,7 @@ mod tests {
         assert_eq!(from_profile("light").protocol, DecoyProtocol::IkeV2X25519);
         assert!(!from_profile("light").keepalive_decoy);
         assert_eq!(from_profile("aggressive").protocol, DecoyProtocol::IkeV2Group14);
-        assert_eq!(from_profile("  GFW  ").protocol, DecoyProtocol::Dtls12);
+        assert_eq!(from_profile("  GFW  ").protocol, DecoyProtocol::Stun);
         assert_eq!(from_profile("dtls").protocol, DecoyProtocol::Dtls12);
         assert_eq!(from_profile("quic").protocol, DecoyProtocol::QuicInitial);
         assert_eq!(from_profile("stun").protocol, DecoyProtocol::Stun);
@@ -898,7 +910,7 @@ mod tests {
         let mut stun_lens = std::collections::HashSet::new();
         for _ in 0..32 {
             let stun = build_stun_binding_request();
-            assert!(stun.len() >= 20 && stun.len() <= 64);
+            assert!(stun.len() >= 20 && stun.len() <= 148);
             assert_eq!(&stun[0..2], &[0x00, 0x01]);
             let attr_len = u16::from_be_bytes([stun[2], stun[3]]) as usize;
             assert_eq!(20 + attr_len, stun.len());

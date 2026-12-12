@@ -71,6 +71,23 @@ pub struct HelpersCheck {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DpiProfile {
+    pub dns_udp53_poisoned: Option<bool>,
+    pub udp_198_reachable: bool,
+    pub udp_199_bare_ok: bool,
+    pub udp_199_stun_ice_ok: bool,
+    pub udp_199_dtls_ok: bool,
+    pub udp_sequence_delivered: u8,
+    pub udp_sequence_sent: u8,
+    pub tcp_plain_ok: bool,
+    pub tcp_tls_byte1_ok: bool,
+    pub tcp_sni_mid_ok: bool,
+    pub tcp_fragment_rst_penalty: bool,
+    pub recommended_command: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub system: SystemCheck,
     pub egress: EgressCheck,
@@ -79,6 +96,8 @@ pub struct DoctorReport {
     pub captive_portal: Option<String>,
     pub probes: Vec<PortProbeResult>,
     pub helpers: HelpersCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<DpiProfile>,
     pub recommendations: Vec<String>,
 }
 
@@ -230,7 +249,11 @@ async fn probe_tcp(label: &str, addr: SocketAddr) -> PortProbeResult {
     }
 }
 
-async fn probe_udp_quic(label: &str, addr: SocketAddr) -> PortProbeResult {
+async fn probe_udp_quic_with_opener(
+    label: &str,
+    addr: SocketAddr,
+    opener_kind: &str,
+) -> PortProbeResult {
     let started = Instant::now();
     let bind_addr: SocketAddr = if addr.is_ipv4() {
         "0.0.0.0:0".parse().expect("valid v4 bind")
@@ -239,11 +262,26 @@ async fn probe_udp_quic(label: &str, addr: SocketAddr) -> PortProbeResult {
     };
     let ok = tokio::time::timeout(PROBE_TIMEOUT, async {
         let sock = crate::egress::udp_bind(bind_addr).ok()?;
+        match opener_kind {
+            "stun-ice" => {
+                let c1 = crate::opener::build_ice_connectivity_check();
+                let c2 = crate::opener::build_ice_connectivity_check();
+                let _ = sock.send_to(&c1, addr).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let _ = sock.send_to(&c2, addr).await;
+            }
+            "dtls" => {
+                let d = crate::aethernoize::build_dtls12_client_hello();
+                let _ = sock.send_to(&d, addr).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            _ => {}
+        }
         let pkt = build_quic_vn_probe();
         sock.send_to(&pkt, addr).await.ok()?;
         let mut rx = [0u8; 256];
         let (n, _) = sock.recv_from(&mut rx).await.ok()?;
-        // Long header Version Negotiation reply (top bit set, version field == 0).
+        // Long header Version Negotiation reply (top bit set).
         if n >= 7 && (rx[0] & 0x80) != 0 {
             Some(())
         } else {
@@ -260,6 +298,332 @@ async fn probe_udp_quic(label: &str, addr: SocketAddr) -> PortProbeResult {
         reachable: ok,
         rtt_ms: ok.then(|| started.elapsed().as_millis() as u64),
     }
+}
+
+async fn probe_udp_quic(label: &str, addr: SocketAddr) -> PortProbeResult {
+    probe_udp_quic_with_opener(label, addr, "bare").await
+}
+
+fn build_dns_a_query(domain: &str) -> Vec<u8> {
+    let mut rng = rand::rng();
+    let mut pkt = Vec::with_capacity(64);
+    pkt.push(rng.random());
+    pkt.push(rng.random());
+    pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in domain.split('.') {
+        let bytes = label.as_bytes();
+        pkt.push(bytes.len() as u8);
+        pkt.extend_from_slice(bytes);
+    }
+    pkt.push(0x00);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    pkt
+}
+
+pub fn parse_dns_a_answers(resp: &[u8]) -> Vec<std::net::Ipv4Addr> {
+    if resp.len() < 12 {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        while pos < resp.len() && resp[pos] != 0 {
+            if resp[pos] & 0xc0 == 0xc0 {
+                pos += 2;
+                break;
+            }
+            pos = pos.saturating_add(1 + resp[pos] as usize);
+        }
+        if pos < resp.len() && resp[pos] == 0 {
+            pos += 1;
+        }
+        pos = pos.saturating_add(4);
+    }
+    let mut out = Vec::new();
+    for _ in 0..ancount {
+        if pos >= resp.len() {
+            break;
+        }
+        if resp[pos] & 0xc0 == 0xc0 {
+            pos += 2;
+        } else {
+            while pos < resp.len() && resp[pos] != 0 {
+                pos = pos.saturating_add(1 + resp[pos] as usize);
+            }
+            pos = pos.saturating_add(1);
+        }
+        if pos + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10;
+        if rtype == 1 && rdlen == 4 && pos + 4 <= resp.len() {
+            out.push(std::net::Ipv4Addr::new(
+                resp[pos],
+                resp[pos + 1],
+                resp[pos + 2],
+                resp[pos + 3],
+            ));
+        }
+        pos = pos.saturating_add(rdlen);
+    }
+    out
+}
+
+pub fn is_poisoned_public_dns_ip(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // Iranian ISP sinkhole (10.10.34.x) or any RFC 1918/loopback/unspecified IP for a public host.
+    o[0] == 10 || ip.is_private() || ip.is_loopback() || ip.is_unspecified()
+}
+
+fn build_minimal_tls13_client_hello(sni: &str) -> Vec<u8> {
+    let mut rng = rand::rng();
+    let sni_b = sni.as_bytes();
+    let mut ext = Vec::with_capacity(128);
+    // server_name (0x0000)
+    let list_len = (sni_b.len() + 3) as u16;
+    ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+    ext.extend_from_slice(&list_len.to_be_bytes());
+    ext.push(0x00);
+    ext.extend_from_slice(&(sni_b.len() as u16).to_be_bytes());
+    ext.extend_from_slice(sni_b);
+    // supported_versions (TLS 1.3 + 1.2)
+    ext.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+    // supported_groups (x25519, secp256r1)
+    ext.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+    // key_share (x25519 32B)
+    ext.extend_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    for _ in 0..32 {
+        ext.push(rng.random());
+    }
+    // signature_algorithms + ALPN h2
+    ext.extend_from_slice(&[0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01]);
+    ext.extend_from_slice(&[0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, b'h', b'2']);
+
+    let mut body = Vec::with_capacity(96 + ext.len());
+    body.extend_from_slice(&[0x03, 0x03]);
+    for _ in 0..32 {
+        body.push(rng.random());
+    }
+    body.push(32);
+    for _ in 0..32 {
+        body.push(rng.random());
+    }
+    body.extend_from_slice(&[0x00, 0x06, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0x01, 0x00]);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+
+    let hs_len = body.len();
+    let mut hs = Vec::with_capacity(4 + hs_len);
+    hs.push(0x01);
+    hs.push(((hs_len >> 16) & 0xff) as u8);
+    hs.push(((hs_len >> 8) & 0xff) as u8);
+    hs.push((hs_len & 0xff) as u8);
+    hs.extend_from_slice(&body);
+
+    let mut rec = Vec::with_capacity(5 + hs.len());
+    rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+async fn probe_tls_framing(addr: SocketAddr, sni: &str, mode: &str) -> bool {
+    let ch = build_minimal_tls13_client_hello(sni);
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        let mut stream = crate::egress::tcp_connect(addr).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        match mode {
+            "byte1" if ch.len() > 6 => {
+                let payload = &ch[5..];
+                let r1 = [0x16, 0x03, 0x01, 0x00, 0x01, payload[0]];
+                let mut r2 = Vec::with_capacity(5 + payload.len() - 1);
+                r2.extend_from_slice(&[0x16, 0x03, 0x01]);
+                r2.extend_from_slice(&((payload.len() - 1) as u16).to_be_bytes());
+                r2.extend_from_slice(&payload[1..]);
+                stream.write_all(&r1).await.ok()?;
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                stream.write_all(&r2).await.ok()?;
+            }
+            "sni_mid" => {
+                let needle = sni.as_bytes();
+                let cut = ch
+                    .windows(needle.len())
+                    .position(|w| w == needle)
+                    .map(|p| p + (needle.len() / 2).max(1))
+                    .unwrap_or(10)
+                    .min(ch.len().saturating_sub(1));
+                stream.write_all(&ch[..cut]).await.ok()?;
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                stream.write_all(&ch[cut..]).await.ok()?;
+            }
+            _ => {
+                stream.write_all(&ch).await.ok()?;
+            }
+        }
+        let mut rx = [0u8; 64];
+        let n = stream.read(&mut rx).await.ok()?;
+        (n >= 5 && rx[0] == 0x16).then_some(())
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+async fn probe_dns_poisoned() -> Option<bool> {
+    let target: SocketAddr = "1.1.1.1:53".parse().expect("valid dns addr");
+    let bind: SocketAddr = "0.0.0.0:0".parse().expect("valid v4 bind");
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        let sock = crate::egress::udp_bind(bind).ok()?;
+        let q = build_dns_a_query("youtube.com");
+        sock.send_to(&q, target).await.ok()?;
+        let mut rx = [0u8; 512];
+        let (n, _) = sock.recv_from(&mut rx).await.ok()?;
+        let ips = parse_dns_a_answers(&rx[..n]);
+        if ips.is_empty() {
+            return None;
+        }
+        Some(ips.into_iter().any(is_poisoned_public_dns_ip))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn probe_udp_loss_sequence(addr: SocketAddr, count: u8, use_stun: bool) -> u8 {
+    let bind: SocketAddr = "0.0.0.0:0".parse().expect("valid v4 bind");
+    let Ok(sock) = crate::egress::udp_bind(bind) else {
+        return 0;
+    };
+    if use_stun {
+        let _ = sock
+            .send_to(&crate::opener::build_ice_connectivity_check(), addr)
+            .await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let _ = sock
+            .send_to(&crate::opener::build_ice_connectivity_check(), addr)
+            .await;
+    }
+    let mut delivered: u8 = 0;
+    let mut rx = [0u8; 256];
+    for _ in 0..count {
+        let pkt = build_quic_vn_probe();
+        if sock.send_to(&pkt, addr).await.is_ok() {
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(450), sock.recv_from(&mut rx)).await
+            {
+                if n >= 7 && (rx[0] & 0x80) != 0 {
+                    delivered = delivered.saturating_add(1);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    delivered
+}
+
+pub fn build_dpi_advice(profile: &mut DpiProfile) {
+    let mut notes = Vec::new();
+    let loss_pct = if profile.udp_sequence_sent > 0 {
+        let lost = profile
+            .udp_sequence_sent
+            .saturating_sub(profile.udp_sequence_delivered);
+        ((lost as u16 * 100) / profile.udp_sequence_sent as u16) as u8
+    } else {
+        100
+    };
+    if profile.dns_udp53_poisoned == Some(true) {
+        notes.push("Cleartext UDP/53 DNS is hijacked/poisoned; keep DNS inside the tunnel or DoH/DoT.".into());
+    }
+    if !profile.udp_198_reachable && (profile.udp_199_bare_ok || profile.udp_199_stun_ice_ok) {
+        notes.push("162.159.198.1 is blocked while 162.159.199.1 is open (subnet-selective filtering).".into());
+    }
+    if (profile.udp_199_bare_ok || profile.udp_199_stun_ice_ok) && !profile.udp_199_dtls_ok {
+        notes.push("DTLS 1.2 (16 fe fd) decoys are actively blocked; avoid --noize dtls.".into());
+    }
+    if !profile.udp_199_bare_ok && profile.udp_199_stun_ice_ok {
+        notes.push("WebRTC ICE STUN opener unlocked UDP where bare QUIC was dropped; keep --opener auto.".into());
+    }
+    if profile.tcp_fragment_rst_penalty {
+        notes.push("ISP actively RSTs TCP SNI-split fragmentation on clean domains; avoid forcing --fragment.".into());
+    } else if !profile.tcp_plain_ok && (profile.tcp_tls_byte1_ok || profile.tcp_sni_mid_ok) {
+        notes.push("TCP/TLS fragmentation bypassed DPI where plain ClientHello failed; use --fragment.".into());
+    }
+
+    let udp_healthy = (profile.udp_199_stun_ice_ok || profile.udp_199_bare_ok) && loss_pct < 20;
+    let cmd = if udp_healthy {
+        "aether --auto --opener auto --noize off --tls-profile chrome".to_string()
+    } else if !profile.tcp_plain_ok && (profile.tcp_tls_byte1_ok || profile.tcp_sni_mid_ok) {
+        notes.push(format!(
+            "UDP/QUIC unavailable or degraded ({loss_pct}% loss); HTTP/2 pool with fragmentation recommended."
+        ));
+        "aether --masque --h2 --h2-pool 4 --fragment --tls-profile chrome".to_string()
+    } else {
+        if profile.udp_199_stun_ice_ok || profile.udp_199_bare_ok {
+            notes.push(format!(
+                "UDP/QUIC connects but shows {loss_pct}% packet loss; HTTP/2 pool is more stable."
+            ));
+        }
+        "aether --masque --h2 --h2-pool 4 --tls-profile chrome".to_string()
+    };
+
+    profile.recommended_command = cmd;
+    profile.notes = notes;
+}
+
+async fn run_dpi_profile() -> DpiProfile {
+    let ip198: SocketAddr = "162.159.198.1:4443".parse().expect("valid addr");
+    let ip199_udp: SocketAddr = "162.159.199.1:4443".parse().expect("valid addr");
+    let ip199_tcp: SocketAddr = "162.159.199.2:4443".parse().expect("valid addr");
+
+    let (
+        dns_poisoned,
+        u198,
+        u199_bare,
+        u199_stun,
+        u199_dtls,
+        tcp_plain,
+        tcp_byte1,
+        tcp_sni_mid,
+    ) = tokio::join!(
+        probe_dns_poisoned(),
+        probe_udp_quic_with_opener("udp/4443 (.198.1)", ip198, "stun-ice"),
+        probe_udp_quic_with_opener("udp/4443 (.199.1 bare)", ip199_udp, "bare"),
+        probe_udp_quic_with_opener("udp/4443 (.199.1 stun)", ip199_udp, "stun-ice"),
+        probe_udp_quic_with_opener("udp/4443 (.199.1 dtls)", ip199_udp, "dtls"),
+        probe_tls_framing(ip199_tcp, "www.cloudflare.com", "plain"),
+        probe_tls_framing(ip199_tcp, "www.cloudflare.com", "byte1"),
+        probe_tls_framing(ip199_tcp, "www.cloudflare.com", "sni_mid"),
+    );
+
+    let seq_sent: u8 = 10;
+    let seq_delivered = if u199_stun.reachable || u199_bare.reachable {
+        probe_udp_loss_sequence(ip199_udp, seq_sent, u199_stun.reachable).await
+    } else {
+        0
+    };
+
+    let mut profile = DpiProfile {
+        dns_udp53_poisoned: dns_poisoned,
+        udp_198_reachable: u198.reachable,
+        udp_199_bare_ok: u199_bare.reachable,
+        udp_199_stun_ice_ok: u199_stun.reachable,
+        udp_199_dtls_ok: u199_dtls.reachable,
+        udp_sequence_delivered: seq_delivered,
+        udp_sequence_sent: seq_sent,
+        tcp_plain_ok: tcp_plain,
+        tcp_tls_byte1_ok: tcp_byte1,
+        tcp_sni_mid_ok: tcp_sni_mid,
+        tcp_fragment_rst_penalty: tcp_plain && !tcp_sni_mid,
+        recommended_command: String::new(),
+        notes: Vec::new(),
+    };
+    build_dpi_advice(&mut profile);
+    profile
 }
 
 fn check_bind(bind_str: &str) -> BindCheck {
@@ -367,7 +731,7 @@ pub fn build_recommendations(
     recs
 }
 
-pub async fn run_diagnostics() -> DoctorReport {
+pub async fn run_diagnostics(with_dpi: bool) -> DoctorReport {
     let tuning = crate::sysprofile::tuning();
     let system = SystemCheck {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -403,7 +767,7 @@ pub async fn run_diagnostics() -> DoctorReport {
     let bind = check_bind(&bind_str);
     let helpers = check_helpers();
 
-    let (trace, captive_portal, tcp443, tcp8095, udp443, udp4443, v6_probes) = tokio::join!(
+    let (trace, captive_portal, tcp443, tcp199_4443, tcp8095, udp198_4443, udp199_4443, v6_probes) = tokio::join!(
         probe_cloudflare_trace(),
         crate::watchdog::detect_captive_portal(PROBE_TIMEOUT),
         probe_tcp(
@@ -411,16 +775,21 @@ pub async fn run_diagnostics() -> DoctorReport {
             "162.159.192.1:443".parse().expect("valid addr")
         ),
         probe_tcp(
+            "tcp/4443 (162.159.199.2:4443)",
+            "162.159.199.2:4443".parse().expect("valid addr")
+        ),
+        probe_tcp(
             "tcp/8095 (162.159.198.1:8095)",
             "162.159.198.1:8095".parse().expect("valid addr")
         ),
         probe_udp_quic(
-            "udp/443 (162.159.198.1:443)",
-            "162.159.198.1:443".parse().expect("valid addr")
-        ),
-        probe_udp_quic(
             "udp/4443 (162.159.198.1:4443)",
             "162.159.198.1:4443".parse().expect("valid addr")
+        ),
+        probe_udp_quic_with_opener(
+            "udp/4443 (162.159.199.1:4443 stun)",
+            "162.159.199.1:4443".parse().expect("valid addr"),
+            "stun-ice"
         ),
         async move {
             if !has_v6_local {
@@ -439,8 +808,13 @@ pub async fn run_diagnostics() -> DoctorReport {
             vec![tcp443_v6, udp443_v6]
         },
     );
-    let mut probes = vec![tcp443, tcp8095, udp443, udp4443];
+    let mut probes = vec![tcp443, tcp199_4443, tcp8095, udp198_4443, udp199_4443];
     probes.extend(v6_probes);
+    let dpi = if with_dpi {
+        Some(run_dpi_profile().await)
+    } else {
+        None
+    };
     let recommendations = build_recommendations(
         &egress,
         &bind,
@@ -458,6 +832,7 @@ pub async fn run_diagnostics() -> DoctorReport {
         captive_portal,
         probes,
         helpers,
+        dpi,
         recommendations,
     }
 }
@@ -551,6 +926,48 @@ impl DoctorReport {
             out.push_str(&format!(" wintun_dll={wt}"));
         }
         out.push('\n');
+        if let Some(ref dpi) = self.dpi {
+            let loss_pct = if dpi.udp_sequence_sent > 0 {
+                ((dpi.udp_sequence_sent.saturating_sub(dpi.udp_sequence_delivered) as u16) * 100)
+                    / dpi.udp_sequence_sent as u16
+            } else {
+                100
+            };
+            out.push_str("  DPI Profile :\n");
+            out.push_str(&format!(
+                "    - DNS UDP/53 poisoned  : {}\n",
+                match dpi.dns_udp53_poisoned {
+                    Some(true) => "YES (hijacked)",
+                    Some(false) => "no",
+                    None => "unreachable",
+                }
+            ));
+            out.push_str(&format!(
+                "    - UDP .198 vs .199     : .198={} | .199 bare={} stun-ice={} dtls={}\n",
+                dpi.udp_198_reachable,
+                dpi.udp_199_bare_ok,
+                dpi.udp_199_stun_ice_ok,
+                dpi.udp_199_dtls_ok
+            ));
+            out.push_str(&format!(
+                "    - UDP burst delivery   : {}/{} (~{}% loss)\n",
+                dpi.udp_sequence_delivered, dpi.udp_sequence_sent, loss_pct
+            ));
+            out.push_str(&format!(
+                "    - TCP/TLS framing      : plain={} byte1={} sni-mid={} frag-rst-penalty={}\n",
+                dpi.tcp_plain_ok,
+                dpi.tcp_tls_byte1_ok,
+                dpi.tcp_sni_mid_ok,
+                dpi.tcp_fragment_rst_penalty
+            ));
+            out.push_str(&format!(
+                "    - Recommended command  : {}\n",
+                dpi.recommended_command
+            ));
+            for note in &dpi.notes {
+                out.push_str(&format!("    ! {note}\n"));
+            }
+        }
         out.push_str("  Suggestions :\n");
         for rec in &self.recommendations {
             out.push_str(&format!("    * {rec}\n"));
@@ -559,8 +976,8 @@ impl DoctorReport {
     }
 }
 
-pub async fn run_cli(json: bool) -> Result<()> {
-    let report = run_diagnostics().await;
+pub async fn run_cli(json: bool, dpi: bool) -> Result<()> {
+    let report = run_diagnostics(dpi).await;
     if json {
         let s = serde_json::to_string_pretty(&report)
             .map_err(|e| crate::error::AetherError::Other(format!("doctor json error: {e}")))?;
@@ -668,11 +1085,37 @@ mod tests {
         let ctx = std::sync::Arc::new(crate::context::InstanceContext::new());
         crate::context::scope(ctx, async {
             let parsed = crate::cli::parse_args(vec!["doctor".into()]).unwrap();
-            assert_eq!(parsed, crate::cli::Parsed::Doctor { json: false });
+            assert_eq!(
+                parsed,
+                crate::cli::Parsed::Doctor {
+                    json: false,
+                    dpi: false
+                }
+            );
 
             let parsed_json =
                 crate::cli::parse_args(vec!["doctor".into(), "--json".into()]).unwrap();
-            assert_eq!(parsed_json, crate::cli::Parsed::Doctor { json: true });
+            assert_eq!(
+                parsed_json,
+                crate::cli::Parsed::Doctor {
+                    json: true,
+                    dpi: false
+                }
+            );
+
+            let parsed_dpi = crate::cli::parse_args(vec![
+                "doctor".into(),
+                "--dpi".into(),
+                "--json".into(),
+            ])
+            .unwrap();
+            assert_eq!(
+                parsed_dpi,
+                crate::cli::Parsed::Doctor {
+                    json: true,
+                    dpi: true
+                }
+            );
 
             let parsed_fmt = crate::cli::parse_args(vec![
                 "--log-format".into(),
@@ -686,12 +1129,68 @@ mod tests {
                 crate::cli::parse_args(vec!["doctor".into()]).unwrap();
             assert_eq!(
                 parsed_doctor_inherits_json,
-                crate::cli::Parsed::Doctor { json: true }
+                crate::cli::Parsed::Doctor {
+                    json: true,
+                    dpi: false
+                }
             );
 
             assert!(crate::cli::parse_args(vec!["--log-format".into(), "xml".into()]).is_err());
             assert!(crate::cli::parse_args(vec!["--json".into()]).is_err());
+            assert!(crate::cli::parse_args(vec!["--dpi".into()]).is_err());
         })
         .await;
+    }
+
+    #[test]
+    fn dpi_profile_advice_matches_measured_isp_patterns() {
+        assert!(is_poisoned_public_dns_ip(std::net::Ipv4Addr::new(
+            10, 10, 34, 35
+        )));
+        assert!(!is_poisoned_public_dns_ip(std::net::Ipv4Addr::new(
+            104, 16, 123, 96
+        )));
+
+        // Mobile ISP pattern: 40% UDP loss + working plain TCP -> recommend H2 pool.
+        let mut mobile = DpiProfile {
+            dns_udp53_poisoned: Some(true),
+            udp_198_reachable: false,
+            udp_199_bare_ok: false,
+            udp_199_stun_ice_ok: true,
+            udp_199_dtls_ok: false,
+            udp_sequence_delivered: 6,
+            udp_sequence_sent: 10,
+            tcp_plain_ok: true,
+            tcp_tls_byte1_ok: true,
+            tcp_sni_mid_ok: true,
+            tcp_fragment_rst_penalty: false,
+            recommended_command: String::new(),
+            notes: Vec::new(),
+        };
+        build_dpi_advice(&mut mobile);
+        assert!(mobile.recommended_command.contains("--h2"));
+        assert!(mobile.notes.iter().any(|n| n.contains("DTLS")));
+        assert!(mobile.notes.iter().any(|n| n.contains("STUN")));
+
+        // Fixed ISP pattern: 0% UDP loss + fragment RST penalty -> recommend --auto without --fragment.
+        let mut fixed = DpiProfile {
+            dns_udp53_poisoned: Some(true),
+            udp_198_reachable: false,
+            udp_199_bare_ok: true,
+            udp_199_stun_ice_ok: true,
+            udp_199_dtls_ok: false,
+            udp_sequence_delivered: 10,
+            udp_sequence_sent: 10,
+            tcp_plain_ok: true,
+            tcp_tls_byte1_ok: true,
+            tcp_sni_mid_ok: false,
+            tcp_fragment_rst_penalty: true,
+            recommended_command: String::new(),
+            notes: Vec::new(),
+        };
+        build_dpi_advice(&mut fixed);
+        assert!(fixed.recommended_command.contains("--auto"));
+        assert!(!fixed.recommended_command.contains("--fragment"));
+        assert!(fixed.notes.iter().any(|n| n.contains("RST")));
     }
 }

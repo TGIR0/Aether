@@ -47,7 +47,8 @@ network, opens an encrypted tunnel, and serves it as a local SOCKS5 proxy.
 
 Usage:
   aether [OPTIONS]
-  aether doctor [--json]   run read-only network, PoP, clock-skew & port diagnostics
+  aether doctor [--dpi] [--json]
+                           run read-only network, PoP, clock-skew, port & optional DPI diagnostics
   aether help              show this text
 
 Run it with no options and it asks for what it needs: protocol, scan mode, IP
@@ -788,7 +789,7 @@ loopback without authentication; pass --proxy-auth <user:pass> and --allow-from
 pub enum Parsed {
     Run,
     Done,
-    Doctor { json: bool },
+    Doctor { json: bool, dpi: bool },
 }
 
 pub fn parse_and_apply() -> crate::error::Result<Parsed> {
@@ -800,6 +801,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut dump_config = false;
     let mut doctor = false;
     let mut doctor_json = false;
+    let mut doctor_dpi = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -828,6 +830,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             }
             "--json" => {
                 doctor_json = true;
+            }
+            "--dpi" => {
+                doctor_dpi = true;
             }
 
             "--bind" => set("AETHER_SOCKS", next_value!()),
@@ -1177,10 +1182,16 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             || crate::settings::var("AETHER_LOG_FORMAT")
                 .ok()
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
-        return Ok(Parsed::Doctor { json });
+        return Ok(Parsed::Doctor {
+            json,
+            dpi: doctor_dpi,
+        });
     }
     if doctor_json {
         return Err(CliError::UnknownOption("--json".to_string()).into());
+    }
+    if doctor_dpi {
+        return Err(CliError::UnknownOption("--dpi".to_string()).into());
     }
 
     if dump_config {

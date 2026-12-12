@@ -2057,6 +2057,68 @@ fn drain_pending_inbound(
     false
 }
 
+const DEFAULT_QUIC_MAX_LOSS_PCT: u8 = 25;
+const LOSS_GUARD_MIN_PACKETS: usize = 40;
+const LOSS_GUARD_SEVERE_PACKETS: usize = 80;
+
+#[derive(Debug, Clone)]
+struct LossGuard {
+    prev_sent: usize,
+    prev_lost: usize,
+    high_loss_windows: u8,
+    max_loss_pct: u8,
+}
+
+impl LossGuard {
+    fn new(max_loss_pct: u8) -> Self {
+        Self {
+            prev_sent: 0,
+            prev_lost: 0,
+            high_loss_windows: 0,
+            max_loss_pct: max_loss_pct.min(90),
+        }
+    }
+
+    fn from_env() -> Self {
+        let pct = crate::settings::var("AETHER_QUIC_MAX_LOSS_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(DEFAULT_QUIC_MAX_LOSS_PCT);
+        Self::new(pct)
+    }
+
+    /// Evaluates a rolling QUIC sent/lost delta. Returns `Some((loss_pct, delta_lost, delta_sent))`
+    /// when sustained UDP loss indicates a throttled/degraded H3 path that should demote to H2.
+    fn observe(&mut self, sent: usize, lost: usize) -> Option<(u8, usize, usize)> {
+        if self.max_loss_pct == 0 {
+            return None;
+        }
+        let dsent = sent.saturating_sub(self.prev_sent);
+        if dsent < LOSS_GUARD_MIN_PACKETS {
+            return None;
+        }
+        let dlost = lost.saturating_sub(self.prev_lost).min(dsent);
+        self.prev_sent = sent;
+        self.prev_lost = lost;
+        let pct = ((dlost.saturating_mul(100)) / dsent).min(100) as u8;
+        let severe_threshold = self.max_loss_pct.saturating_add(10).min(95);
+        if dsent >= LOSS_GUARD_SEVERE_PACKETS && pct >= severe_threshold {
+            self.high_loss_windows = 0;
+            return Some((pct, dlost, dsent));
+        }
+        if pct >= self.max_loss_pct {
+            self.high_loss_windows = self.high_loss_windows.saturating_add(1);
+            if self.high_loss_windows >= 2 {
+                self.high_loss_windows = 0;
+                return Some((pct, dlost, dsent));
+            }
+        } else {
+            self.high_loss_windows = 0;
+        }
+        None
+    }
+}
+
 pub async fn run(
     cfg: TunnelConfig,
     mut internals: Internals,
@@ -2206,6 +2268,7 @@ pub async fn run(
     let migrate_every = configured_migrate_interval();
     let mut next_migrate = migrate_every.map(next_migrate_at);
     let mut last_migrate_periodic = false;
+    let mut loss_guard = LossGuard::from_env();
 
     loop {
         if !active_gen_confirmed {
@@ -2336,14 +2399,15 @@ pub async fn run(
                             log::debug!("keepalive ping failed: {e}");
                         }
                     }
-                    if let Some(ps) = conn.path_stats().next() {
+                    let path_stat = conn.path_stats().next();
+                    if let Some(ps) = path_stat {
                         crate::context::set_active_endpoint(
                             "masque-h3",
                             Some(peer.to_string()),
                             Some(ps.rtt.as_millis().min(u32::MAX as u128) as u32),
                         );
+                        let st = conn.stats();
                         if log::log_enabled!(log::Level::Debug) {
-                            let st = conn.stats();
                             log::debug!(
                                 "[quic] telemetry rtt={}ms min_rtt={}ms cwnd={}KB pmtu={} rate={:.1}Mbps sent={} recv={} lost={} retrans={} dgram_q={} hi_q={} lo_q={} aqm_drop={}",
                                 ps.rtt.as_millis(),
@@ -2360,6 +2424,20 @@ pub async fn run(
                                 outbound_fq.bulk_len(),
                                 bulk_aqm_drops
                             );
+                        }
+                        if ready_fired && !peer.ip().is_loopback() {
+                            if let Some((pct, dlost, dsent)) = loss_guard.observe(st.sent, st.lost) {
+                                log::warn!(
+                                    "[-] [quic] sustained UDP packet loss {pct}% ({dlost}/{dsent} packets) on {peer}; closing H3 to allow fallback"
+                                );
+                                let _ = conn.close(true, 0x00, b"high-loss");
+                                let _ = tx_pacer
+                                    .flush(&mut conn, &active_sock, active_local, active_gen)
+                                    .await;
+                                return Err(AetherError::Masque(format!(
+                                    "quic degraded: sustained packet loss {pct}% ({dlost}/{dsent} packets)"
+                                )));
+                            }
                         }
                     }
                 }
@@ -4273,7 +4351,7 @@ mod quic_datapath_tests {
     fn primer_wire_formats_and_config_precedence() {
         let stun_a = build_stun_primer();
         let stun_b = build_stun_primer();
-        assert!(stun_a.len() >= 20 && stun_a.len() <= 64);
+        assert!(stun_a.len() >= 20 && stun_a.len() <= 148);
         assert_eq!(&stun_a[0..2], &[0x00, 0x01]);
         assert_eq!(&stun_a[4..8], &[0x21, 0x12, 0xa4, 0x42]);
         assert_ne!(&stun_a[8..20], &stun_b[8..20]);
@@ -5634,6 +5712,24 @@ mod quic_datapath_tests {
             select_pre_handshake_strategy(false, QuicPrimer::Stun, false, false),
             PreHandshakeStrategy::Opener
         );
+    }
+
+    #[test]
+    fn loss_guard_demotes_on_sustained_or_severe_udp_loss() {
+        let mut g = LossGuard::new(25);
+        // Quiet window (<40 pkts) never false-triggers.
+        assert_eq!(g.observe(20, 15), None);
+        // Healthy 10% window stays up.
+        assert_eq!(g.observe(100, 10), None);
+        // One moderate high-loss window (28%) arms but waits for confirmation.
+        assert_eq!(g.observe(150, 24), None);
+        // Second consecutive high-loss window (30%) triggers demotion.
+        assert_eq!(g.observe(200, 39), Some((30, 15, 50)));
+        // Severe single window (43% over 100 pkts, mobile UDP throttle) triggers immediately.
+        assert_eq!(g.observe(300, 82), Some((43, 43, 100)));
+        // Disabled guard (0) never triggers.
+        let mut off = LossGuard::new(0);
+        assert_eq!(off.observe(500, 450), None);
     }
 
     #[tokio::test]

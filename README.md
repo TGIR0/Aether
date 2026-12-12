@@ -119,7 +119,7 @@ You should see `warp=on` and a Cloudflare colo code (e.g. `colo=FRA` or `colo=AR
 - **Built-in DNS & FakeIP:** DoH/DoT resolver with cache, stale-while-revalidate, and FakeIPv4 + FakeIPv6 (`fc00::/18`) synthesis.
 
 ### 5. Diagnostics, Security & Observability
-- **Self-Diagnostics:** Run `aether doctor` (or `aether doctor --json`) to inspect clock skew, IPv4/IPv6 reachability, NAT64 prefix, and Cloudflare edge ports before connecting.
+- **Self-Diagnostics & DPI Profiler:** Run `aether doctor` (or `aether doctor --dpi [--json]`) to inspect clock skew, IPv4/IPv6 reachability, NAT64 prefix, UDP/53 DNS poisoning, `.198` vs `.199` UDP/STUN/DTLS behavior, and TCP fragmentation RST penalties — and get an auto-generated optimal launch command.
 - **Structured & Redacted Logs:** Supports `--log-file`, automatic rotation (`--log-max-mb`, `--log-max-files`), `--log-format json`, and `--log-redact safe|strict` so tokens/keys/IPs are scrubbed before sharing logs.
 - **Zero-Disk Mode:** Pass `--ephemeral` to run purely in RAM without touching disk.
 - **Security Defaults:** Strict API TLS verification enabled by default, loopback-only listeners unless explicitly configured, and `0600` config ACLs.
