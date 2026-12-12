@@ -9,7 +9,7 @@
 >
 > این مخزن (`TGIR0/Aether`) فورک آزمایشی و در حال توسعه‌ی پروژه‌ی اصلی **[CluvexStudio/Aether](https://github.com/CluvexStudio/Aether)** (به‌روزشده روی `v2.5.0`) برای پیاده‌سازی و تست تکنیک‌های جدید ضد-DPI، ترابری، مسیریابی، امنیت و SDK موبایل پیش از ادغام در نسخه رسمی است.
 >
-> تمام فایل‌های باینری در بخش ریلیز با تگ [`nightly`](https://github.com/TGIR0/Aether/releases/tag/nightly) **آزمایشی هستند و ممکن است باگ، خطا یا ناپایداری داشته باشند**. برای نسخه پایدار و رسمی از [ریلیزهای CluvexStudio/Aether](https://github.com/CluvexStudio/Aether/releases/latest) استفاده کنید.
+> تمام فایل‌های باینری در بخش ریلیز با تگ [`nightly`](https://github.com/TGIR0/Aether/releases/tag/nightly) و نسخه‌های خودکار `nightly-YYYY.MM.DD-<sha>` (که با هر تغییر روی `main` همراه با چنجلاگ سانسورشده [`CHANGELOG.nightly.md`](CHANGELOG.nightly.md) منتشر می‌شوند) **آزمایشی هستند و ممکن است باگ، خطا یا ناپایداری داشته باشند**. برای نسخه پایدار و رسمی از [ریلیزهای CluvexStudio/Aether](https://github.com/CluvexStudio/Aether/releases/latest) استفاده کنید.
 
 ---
 

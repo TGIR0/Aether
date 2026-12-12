@@ -9,7 +9,7 @@
 >
 > This repository (`TGIR0/Aether`) is an active development fork of **[CluvexStudio/Aether](https://github.com/CluvexStudio/Aether)** (rebased on upstream `v2.5.0`) testing frontier anti-DPI, transport, routing, security, and mobile SDK changes before upstream review.
 >
-> All prebuilt binaries published under the [`nightly`](https://github.com/TGIR0/Aether/releases/tag/nightly) pre-release **may contain bugs, regressions, or breaking changes**. If you want an audited stable release, download from [CluvexStudio/Aether Releases](https://github.com/CluvexStudio/Aether/releases/latest).
+> All prebuilt binaries published under the rolling [`nightly`](https://github.com/TGIR0/Aether/releases/tag/nightly) tag and per-commit versioned `nightly-YYYY.MM.DD-<sha>` snapshots (auto-built with sanitized [`CHANGELOG.nightly.md`](CHANGELOG.nightly.md) on every push to `main`) **may contain bugs, regressions, or breaking changes**. If you want an audited stable release, download from [CluvexStudio/Aether Releases](https://github.com/CluvexStudio/Aether/releases/latest).
 
 ---
 
