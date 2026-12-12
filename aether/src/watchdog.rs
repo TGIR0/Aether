@@ -217,7 +217,7 @@ async fn probe_dataplane_query(
 
 async fn probe_dataplane_once(stack: &StackHandle, server: SocketAddr, timeout: Duration) -> bool {
     let (query, txid) = crate::dns::build_query("cloudflare.com", 1);
-    probe_dataplane_query(stack, server, query, txid, timeout).await
+    Box::pin(probe_dataplane_query(stack, server, query, txid, timeout)).await
 }
 
 async fn probe_dataplane_sized(
@@ -227,7 +227,7 @@ async fn probe_dataplane_sized(
     timeout: Duration,
 ) -> bool {
     let (query, txid) = crate::dns::build_padded_query("cloudflare.com", 1, payload_len);
-    probe_dataplane_query(stack, server, query, txid, timeout).await
+    Box::pin(probe_dataplane_query(stack, server, query, txid, timeout)).await
 }
 
 pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {

@@ -1296,11 +1296,12 @@ mod tests {
 
     #[test]
     fn build_padded_query_emits_valid_edns0_padding_exact_size() {
-        let (pkt, id) = build_padded_query("cloudflare.com", 1, 1120);
+        let (mut pkt, id) = build_padded_query("cloudflare.com", 1, 1120);
         assert_eq!(pkt.len(), 1120);
         assert_eq!(u16::from_be_bytes([pkt[0], pkt[1]]), id);
         assert_eq!(u16::from_be_bytes([pkt[10], pkt[11]]), 1); // ARCOUNT = 1
-        assert!(matches_question(&pkt, "cloudflare.com", 1));
+        pkt[2] |= 0x80; // set QR bit to validate question wire format via response_matches
+        assert!(response_matches(&pkt, id, "cloudflare.com", 1));
         // Short target falls back cleanly to unpadded query without panicking.
         let (small, _) = build_padded_query("cloudflare.com", 1, 20);
         assert_eq!(small.len(), 32);

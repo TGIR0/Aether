@@ -439,14 +439,18 @@ struct StallState {
     nudge: tokio::sync::Notify,
 }
 
+struct StackMetrics {
+    rx_packets: std::sync::atomic::AtomicU64,
+    rx_large_packets: std::sync::atomic::AtomicU64,
+    current_mtu: std::sync::atomic::AtomicUsize,
+}
+
 #[derive(Clone)]
 pub struct StackHandle {
     cmd_tx: mpsc::Sender<Cmd>,
     has_v4: std::sync::Arc<std::sync::atomic::AtomicBool>,
     has_v6: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    rx_large_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    current_mtu: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    metrics: std::sync::Arc<StackMetrics>,
     stall: std::sync::Arc<StallState>,
 }
 
@@ -460,16 +464,21 @@ impl StackHandle {
     }
 
     pub fn rx_packets(&self) -> u64 {
-        self.rx_packets.load(std::sync::atomic::Ordering::Relaxed)
+        self.metrics
+            .rx_packets
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn rx_large_packets(&self) -> u64 {
-        self.rx_large_packets
+        self.metrics
+            .rx_large_packets
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn mtu(&self) -> usize {
-        self.current_mtu.load(std::sync::atomic::Ordering::Relaxed)
+        self.metrics
+            .current_mtu
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Record a stalled/failed dial; after `STALL_NUDGE_THRESHOLD` consecutive stalls with
@@ -832,9 +841,11 @@ fn spawn_with_limits(
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let (data_in_tx, data_in_rx) = mpsc::channel(app_queue());
 
-    let rx_packets = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let rx_large_packets = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let current_mtu = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(mtu));
+    let metrics = std::sync::Arc::new(StackMetrics {
+        rx_packets: std::sync::atomic::AtomicU64::new(0),
+        rx_large_packets: std::sync::atomic::AtomicU64::new(0),
+        current_mtu: std::sync::atomic::AtomicUsize::new(mtu),
+    });
     let stack = NetStack {
         iface,
         device,
@@ -860,18 +871,14 @@ fn spawn_with_limits(
         data_in_rx,
         inbound_rx,
         outbound_tx,
-        std::sync::Arc::clone(&rx_packets),
-        std::sync::Arc::clone(&rx_large_packets),
-        std::sync::Arc::clone(&current_mtu),
+        std::sync::Arc::clone(&metrics),
     ));
 
     Ok(StackHandle {
         cmd_tx,
         has_v4: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v4.is_some())),
         has_v6: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v6.is_some())),
-        rx_packets,
-        rx_large_packets,
-        current_mtu,
+        metrics,
         stall: std::sync::Arc::new(StallState {
             rx_mark: std::sync::atomic::AtomicU64::new(0),
             large_rx_mark: std::sync::atomic::AtomicU64::new(0),
@@ -1027,9 +1034,7 @@ async fn run(
     mut data_in_rx: mpsc::Receiver<DataIn>,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
-    rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    rx_large_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    current_mtu: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    metrics: std::sync::Arc<StackMetrics>,
 ) -> Result<()> {
     let mut tx_dropped: usize = 0;
     let mut next_drop_report: usize = DROP_REPORT_STEP;
@@ -1088,13 +1093,17 @@ async fn run(
                                 Err(_) => break,
                             }
                         }
-                        rx_packets
+                        metrics
+                            .rx_packets
                             .fetch_add(ingested, std::sync::atomic::Ordering::Relaxed);
                         if large_ingested > 0 {
-                            rx_large_packets
+                            metrics
+                                .rx_large_packets
                                 .fetch_add(large_ingested, std::sync::atomic::Ordering::Relaxed);
                         }
-                        current_mtu.store(s.device.mtu, std::sync::atomic::Ordering::Relaxed);
+                        metrics
+                            .current_mtu
+                            .store(s.device.mtu, std::sync::atomic::Ordering::Relaxed);
                     }
                     None => return Ok(()),
                 }
@@ -1104,7 +1113,9 @@ async fn run(
                 match maybe {
                     Some(cmd) => {
                         handle_cmd(&mut s, cmd);
-                        current_mtu.store(s.device.mtu, std::sync::atomic::Ordering::Relaxed);
+                        metrics
+                            .current_mtu
+                            .store(s.device.mtu, std::sync::atomic::Ordering::Relaxed);
                     }
                     None => return Ok(()),
                 }
