@@ -1003,16 +1003,12 @@ fn failed_while_queued(code: i32) -> bool {
     }
 }
 
-fn is_http_method_start(byte: u8) -> bool {
-    matches!(byte, b'A'..=b'Z')
-}
-
 async fn peek_is_http_proxy(sock: &TcpStream) -> Result<bool> {
     let mut first = [0u8; 1];
     let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, sock.peek(&mut first))
         .await
         .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
-    Ok(n > 0 && first[0] != VER && is_http_method_start(first[0]))
+    Ok(n > 0 && first[0] != VER && first[0].is_ascii_uppercase())
 }
 
 async fn handle_client(mut sock: TcpStream, stack: StackHandle, bind_ip: IpAddr) -> Result<()> {
