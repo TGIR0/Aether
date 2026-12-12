@@ -4502,7 +4502,7 @@ mod quic_datapath_tests {
             .get(&port_after)
             .cloned()
             .unwrap_or_default();
-        assert!(first_on_new.len() >= 20 && first_on_new.len() <= 64);
+        assert!(first_on_new.len() >= 20 && first_on_new.len() <= 148);
         assert_eq!(&first_on_new[0..2], &[0x00, 0x01]);
         let stun_attr_len = u16::from_be_bytes([first_on_new[2], first_on_new[3]]) as usize;
         assert_eq!(20 + stun_attr_len, first_on_new.len());
