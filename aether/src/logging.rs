@@ -759,7 +759,9 @@ fn scrub_hard_secrets(input: &str) -> String {
                 consumed += scheme_len;
             }
             let val_len = after
-                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | '\\')
+                })
                 .unwrap_or(after.len());
             if val_len > 0 {
                 out.push_str("[REDACTED]");
@@ -781,7 +783,9 @@ fn scrub_hard_secrets(input: &str) -> String {
             out.push_str(&rest[..prefix_len]);
             let after = &rest[prefix_len..];
             let val_len = after
-                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | '\\')
+                })
                 .unwrap_or(after.len());
             if val_len > 0 {
                 out.push_str("[REDACTED]");
@@ -855,7 +859,7 @@ where
         out.push_str(&rest[..idx + prefix.len()]);
         let after = &rest[idx + prefix.len()..];
         let tok_end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']'))
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '\\'))
             .unwrap_or(after.len());
         let token = &after[..tok_end];
         if !token.is_empty() {
