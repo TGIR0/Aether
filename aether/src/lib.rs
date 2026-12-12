@@ -82,13 +82,27 @@ use crate::relay::TaskGuard;
 
 const DEFAULT_CONFIG: &str = "aether.toml";
 
-/// Disables core dumps and non-privileged `ptrace` attachment on Linux/Android so
-/// in-memory WARP keys and Zero Trust tokens cannot be harvested from crash dumps.
+/// Disables core dumps and non-privileged debugger attachment on Linux, Android, and macOS
+/// so in-memory WARP keys and Zero Trust tokens cannot be harvested from crash dumps.
 fn harden_process_dumpable() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is a standard Linux syscall with no pointers.
         let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let zero = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `setrlimit(RLIMIT_CORE, &zero)` disables core dumps with a valid stack struct.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) };
+        #[cfg(not(test))]
+        {
+            // SAFETY: `ptrace(PT_DENY_ATTACH, 0, null, 0)` is a standard macOS anti-attach call.
+            let _ = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
+        }
     }
 }
 

@@ -11,12 +11,17 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import ipaddress
 import pathlib
 import re
 import subprocess
 import sys
 
 ALLOWED_IPV4_PREFIXES = ("162.159.", "1.1.1.", "1.0.0.", "127.0.0.", "0.0.0.")
+PRIVATE_IPV6_NETS = (
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("fc00::/7"),
+)
 
 SCRUB_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"[A-Za-z]:\\Users\\[^\s\"'`<>|]+"), "<redacted-path>"),
@@ -34,6 +39,9 @@ SCRUB_RULES: list[tuple[re.Pattern[str], str]] = [
 ]
 
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+IPV6_RE = re.compile(
+    r"(?<![A-Za-z0-9:])([0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9._-]+)?)(?![A-Za-z0-9:])"
+)
 
 LEAK_GATES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"[A-Za-z]:\\Users\\"), "Windows user path"),
@@ -70,7 +78,20 @@ def sanitize_text(text: str) -> str:
             return "<redacted-ip>"
         return ip
 
-    return IPV4_RE.sub(_scrub_ip, cleaned)
+    cleaned = IPV4_RE.sub(_scrub_ip, cleaned)
+
+    def _scrub_ipv6(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        addr_part = raw.split("%", 1)[0]
+        try:
+            addr = ipaddress.IPv6Address(addr_part)
+        except ValueError:
+            return raw
+        if any(addr in net for net in PRIVATE_IPV6_NETS):
+            return "<redacted-ip>"
+        return raw
+
+    return IPV6_RE.sub(_scrub_ipv6, cleaned)
 
 
 def assert_no_leaks(text: str, source: str) -> None:
@@ -273,13 +294,17 @@ Full history: [`CHANGELOG.nightly.md`](https://github.com/TGIR0/Aether/blob/main
 def run_self_test() -> None:
     dirty = (
         r"fix: test C:\Users\Alice\secret.txt /home/bob/key "
-        "user@example.com 192.168.1.42 162.159.199.2 ghp_1234567890abcdefghij"
+        "user@example.com 192.168.1.42 162.159.199.2 ghp_1234567890abcdefghij "
+        "fe80::1234:abcd fd12:3456:789a::1 [FE80::beef%eth0]:443 2606:4700:103::1 std::fs::read"
     )
     clean = sanitize_text(dirty)
     assert "Alice" not in clean and "bob" not in clean
     assert "user@example.com" not in clean
     assert "192.168.1.42" not in clean
     assert "162.159.199.2" in clean
+    assert "fe80::1234:abcd" not in clean and "fd12:3456:789a::1" not in clean
+    assert "FE80::beef%eth0" not in clean
+    assert "2606:4700:103::1" in clean and "std::fs::read" in clean
     assert "ghp_" not in clean
     assert_no_leaks(clean, "self-test")
 

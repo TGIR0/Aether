@@ -187,6 +187,12 @@ pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+pub(crate) fn zeroize_string(s: &mut String) {
+    // SAFETY: Overwriting `String` bytes with 0x00 produces valid UTF-8 before `clear()`.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
+}
+
 impl Drop for Identity {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.wg_private_key);

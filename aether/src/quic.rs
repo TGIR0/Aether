@@ -1405,7 +1405,15 @@ fn build_zero_rtt_primer() -> Vec<u8> {
     crate::aethernoize::build_quic_zero_rtt()
 }
 
-fn jittered_keepalive_delay(base_secs: u64) -> Duration {
+pub(crate) fn configured_keepalive_secs() -> u64 {
+    crate::settings::var("AETHER_QUIC_KEEPALIVE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(5, 300))
+        .unwrap_or(15)
+}
+
+pub(crate) fn jittered_keepalive_delay(base_secs: u64) -> Duration {
     let base_ms = base_secs.saturating_mul(1000).max(1000);
     let spread = (base_ms / 4).max(250);
     let lo = base_ms.saturating_sub(spread);
@@ -1516,20 +1524,6 @@ async fn send_pre_handshake_evasion(
             opener.send(sock, target, v2_wait, v2_tries).await;
         }
         PreHandshakeStrategy::None => {}
-    }
-}
-
-async fn send_migration_primer(sock: &UdpSocket, target: SocketAddr, primer: QuicPrimer) {
-    match primer {
-        QuicPrimer::Off => {}
-        QuicPrimer::ZeroRtt => {
-            let pkt = build_zero_rtt_primer();
-            send_datagram_raw(sock, target, &pkt).await;
-        }
-        QuicPrimer::Stun | QuicPrimer::V2Bait | QuicPrimer::Polymorphic => {
-            let pkt = build_stun_primer();
-            send_datagram_raw(sock, target, &pkt).await;
-        }
     }
 }
 
@@ -2266,11 +2260,7 @@ pub async fn run(
         .flush(&mut conn, &active_sock, active_local, active_gen)
         .await?;
 
-    let keepalive_secs = crate::settings::var("AETHER_QUIC_KEEPALIVE_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|s| s.clamp(5, 300))
-        .unwrap_or(15);
+    let keepalive_secs = configured_keepalive_secs();
     let mut next_keepalive = tokio::time::Instant::now() + jittered_keepalive_delay(keepalive_secs);
     let mut last_user_tx = Instant::now();
 
@@ -2335,6 +2325,7 @@ pub async fn run(
                         &mut active_quiche_local,
                         primer,
                         cfg.opener,
+                        &cfg.noize,
                         cfg.local_ipv4,
                         req_stream,
                         datagram,
@@ -2496,6 +2487,7 @@ pub async fn run(
                             &mut active_quiche_local,
                             primer,
                             cfg.opener,
+                            &cfg.noize,
                             cfg.local_ipv4,
                             req_stream,
                             datagram,
@@ -3324,6 +3316,7 @@ async fn do_migrate(
     active_quiche_local: &mut SocketAddr,
     primer: QuicPrimer,
     opener: Opener,
+    noize_cfg: &NoizeConfig,
     local_v4: Ipv4Addr,
     req_stream: Option<u64>,
     datagram: usize,
@@ -3341,11 +3334,17 @@ async fn do_migrate(
     let new_detour = crate::upstream::attach_detour(&new_sock, peer).await?;
     let new_local = new_sock.local_addr()?;
     let target = crate::upstream::relay_target(new_local, peer);
-    if primer_explicitly_configured() {
-        send_migration_primer(&new_sock, target, primer).await;
-    } else {
-        opener.send(&new_sock, target, QUIC_V2_BAIT_WAIT, 1).await;
-    }
+    send_pre_handshake_evasion(
+        &new_sock,
+        target,
+        peer,
+        primer,
+        opener,
+        noize_cfg,
+        QUIC_V2_BAIT_WAIT,
+        1,
+    )
+    .await;
     let new_sock = Arc::new(new_sock);
 
     let new_gen = *next_gen;

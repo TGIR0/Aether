@@ -60,8 +60,6 @@ pub(crate) fn parse_local_v4(s: &str) -> Ipv4Addr {
 // and leaves >= 1200 bytes for an inner IPv6 QUIC hop in MASQUE-in-MASQUE (1200 + 48 <= 1280).
 const TUNNEL_MTU: usize = 1280;
 
-const INNER_MTU: usize = 1200;
-
 const H2_TUNNEL_MTU: usize = 1500;
 
 const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 52;
@@ -100,11 +98,12 @@ fn resolve_wg_mtu(asked: Option<usize>) -> usize {
     }
 }
 
-/// Computes the inner WireGuard MTU inside an outer tunnel (60B IPv4+UDP+WG overhead, aligned to
-/// WireGuard's 16-byte block padding) so H2 (1500) or high-MTU WG outer hops can carry full 1280B IPv6.
+/// Computes the inner WireGuard MTU inside an outer tunnel (80B IPv6+UDP+WG overhead, aligned to
+/// WireGuard's 16-byte block padding) so both IPv4 and IPv6/NAT64 inner hops avoid fragmentation
+/// and degraded outer MTUs (<1280B) shrink cleanly down to 576B instead of clamping upward.
 pub(crate) fn gool_inner_mtu(outer_mtu: usize) -> usize {
-    let aligned = (outer_mtu.saturating_sub(60) / 16) * 16;
-    aligned.clamp(INNER_MTU, TUNNEL_MTU)
+    let aligned = (outer_mtu.saturating_sub(80) / 16) * 16;
+    aligned.clamp(576, TUNNEL_MTU)
 }
 
 fn masque_tunnel_mtu() -> usize {
@@ -422,11 +421,12 @@ mod tests {
         assert_eq!(resolve_wg_mtu(Some(1360)), 1360);
         assert_eq!(resolve_wg_mtu(Some(400)), 576);
 
-        assert_eq!(gool_inner_mtu(1280), 1216);
-        assert_eq!(gool_inner_mtu(1350), 1280);
+        assert_eq!(gool_inner_mtu(1280), 1200);
+        assert_eq!(gool_inner_mtu(1360), 1280);
         assert_eq!(gool_inner_mtu(1420), 1280);
         assert_eq!(gool_inner_mtu(1500), 1280);
-        assert_eq!(gool_inner_mtu(1200), INNER_MTU);
+        assert_eq!(gool_inner_mtu(1147), 1056);
+        assert_eq!(gool_inner_mtu(500), 576);
     }
 
     async fn http_answers(address: SocketAddr) -> bool {

@@ -1282,8 +1282,9 @@ async fn run_with_bootstrap(
 
     let mut pending_outbound: VecDeque<Vec<u8>> = VecDeque::new();
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
-    keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let keepalive_secs = quic::configured_keepalive_secs();
+    let mut next_keepalive =
+        tokio::time::Instant::now() + quic::jittered_keepalive_delay(keepalive_secs);
     let mut ctrl_open = true;
     let mut outbound_open = true;
 
@@ -1296,7 +1297,9 @@ async fn run_with_bootstrap(
         };
 
         tokio::select! {
-            _ = keepalive_interval.tick() => {
+            _ = tokio::time::sleep_until(next_keepalive) => {
+                next_keepalive = tokio::time::Instant::now()
+                    + quic::jittered_keepalive_delay(keepalive_secs);
                 if conn.is_established() {
                     let _ = conn.send_ack_eliciting();
                 }
