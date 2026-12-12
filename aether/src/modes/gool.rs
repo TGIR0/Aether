@@ -1,10 +1,11 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
-use std::time::Instant;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use super::{
     count_tunnel_end, env_value, exit_policy_guard, gool_inner_mtu, masque_tunnel_mtu,
     noize_config, spread_hops, verified_scan_selected, wg_tunnel_mtu, Listeners, TunnelError,
+    TunnelExit,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::{parse_endpoint, wiw_endpoints_with_fallback, WG_EXAMPLE_PORT};
@@ -16,7 +17,8 @@ use crate::prompt::{select_ip_version, select_scan_mode_str, WIW_MANUAL_TIP};
 use crate::provision::provision_gool;
 use crate::relay::{join_outcome, spawn_udp_forwarder, TaskGuard};
 use crate::{
-    account, config, exitloc, masque_h2, netstack, prober, quic, socks, upstream, wireguard,
+    account, config, exitloc, handoff, masque_h2, nat64, netstack, prober, quic, socks, upstream,
+    wireguard,
 };
 
 pub(crate) async fn run_gool(
@@ -253,17 +255,110 @@ fn gool_inner_peers(identity: &account::Identity) -> Result<Vec<SocketAddr>> {
     if let Some(value) = env_value("AETHER_GOOL_INNER") {
         return Ok(vec![parse_endpoint(&value)?]);
     }
+    let assigned = identity.assigned_endpoint.trim().parse::<IpAddr>();
+    let (known, unknown): (Vec<IpAddr>, Vec<IpAddr>) = assigned
+        .into_iter()
+        .partition(|ip| wireguard::known_endpoint(*ip));
+    let seeds = wireguard::wg_seeds_v4()
+        .into_iter()
+        .filter_map(|host| host.parse().ok());
     let mut peers: Vec<SocketAddr> = Vec::new();
-    let named = std::iter::once(identity.assigned_endpoint.trim()).chain(wireguard::wg_seeds_v4());
-    for host in named {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            let peer = SocketAddr::new(ip, WG_EXAMPLE_PORT);
-            if !peers.contains(&peer) {
-                peers.push(peer);
-            }
+    for ip in known.into_iter().chain(seeds).chain(unknown) {
+        let peer = SocketAddr::new(ip, WG_EXAMPLE_PORT);
+        if !peers.contains(&peer) {
+            peers.push(peer);
         }
     }
     Ok(peers)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InnerRoute {
+    edge: SocketAddr,
+    dial: SocketAddr,
+    nat64: Option<nat64::Prefix>,
+}
+
+impl std::fmt::Display for InnerRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.nat64 {
+            Some(prefix) => write!(f, "{} through the NAT64 {prefix}", self.edge),
+            None => write!(f, "{}", self.edge),
+        }
+    }
+}
+
+const NAT64_ANSWER_WAIT: Duration = Duration::from_secs(4);
+
+async fn nat64_answers(outer: &netstack::StackHandle, prefix: &nat64::Prefix) -> bool {
+    let through = IpAddr::V6(prefix.embed(Ipv4Addr::new(1, 1, 1, 1)));
+    let dialled = outer.open_tcp(SocketAddr::new(through, 443));
+    matches!(
+        tokio::time::timeout(NAT64_ANSWER_WAIT, dialled).await,
+        Ok(Ok(_))
+    )
+}
+
+async fn gool_inner_routes(
+    outer: &netstack::StackHandle,
+    identity: &account::Identity,
+    policy: Option<&exitloc::Policy>,
+) -> Result<Vec<InnerRoute>> {
+    let edges = gool_inner_peers(identity)?;
+    let setting = match nat64::setting()? {
+        nat64::Setting::Auto if handoff::via().is_some() => nat64::Setting::Off,
+        given => given,
+    };
+    let mut prefixes = nat64::prefixes(&setting, policy, &identity.device_id);
+    let auto = setting == nat64::Setting::Auto;
+    if auto && edges.iter().any(SocketAddr::is_ipv4) {
+        if prefixes.is_empty() {
+            log::warn!(
+                "[-] gool knows no NAT64 in a country --exit-loc accepts, so it dials its wireguard hop directly; --handshake-via can reach other countries"
+            );
+        } else {
+            let answers = prefixes.iter().map(|prefix| nat64_answers(outer, prefix));
+            let mut answers = futures::future::join_all(answers).await.into_iter();
+            prefixes.retain(|prefix| {
+                let answered = answers.next().unwrap_or(false);
+                if !answered {
+                    log::info!("[-] the NAT64 {prefix} does not answer, leaving it out");
+                }
+                answered
+            });
+            if prefixes.is_empty() {
+                log::warn!("[-] no NAT64 answers, {DIRECT_INNER_HOP}");
+            }
+        }
+    }
+    Ok(plan_routes(edges, &prefixes, auto))
+}
+
+fn plan_routes(
+    edges: Vec<SocketAddr>,
+    prefixes: &[nat64::Prefix],
+    fall_back: bool,
+) -> Vec<InnerRoute> {
+    let mut routes = Vec::new();
+    let first_v4 = edges.iter().find_map(|edge| match edge.ip() {
+        IpAddr::V4(ip) => Some((*edge, ip)),
+        IpAddr::V6(_) => None,
+    });
+    if let Some((edge, ip)) = first_v4 {
+        routes.extend(prefixes.iter().map(|prefix| InnerRoute {
+            edge,
+            dial: SocketAddr::new(IpAddr::V6(prefix.embed(ip)), edge.port()),
+            nat64: Some(*prefix),
+        }));
+    }
+    if routes.is_empty() || fall_back {
+        routes.extend(edges.into_iter().map(|edge| InnerRoute {
+            edge,
+            dial: edge,
+            nat64: None,
+        }));
+    }
+    routes
 }
 
 async fn gool_inner_identity(
@@ -282,7 +377,7 @@ async fn gool_inner_identity(
     let listener = socks::bind_listener("socks5", loopback, "--bind").await?;
     let through = listener.local_addr()?;
     let stack = outer.clone();
-    let socks_task = crate::context::spawn(async move { socks::serve(listener, stack).await });
+    let socks_task = crate::context::spawn(async move { socks::serve_own(listener, stack).await });
     let _socks_guard = TaskGuard(vec![socks_task.abort_handle()]);
 
     log::info!("[*] registering the gool wireguard identity through the masque tunnel");
@@ -297,6 +392,85 @@ async fn gool_inner_identity(
 }
 
 const GOOL_INNER_ATTEMPTS: u32 = 2;
+
+const DIRECT_INNER_HOP: &str =
+    "so gool dials its wireguard hop directly and comes out where you connect from";
+
+struct InnerHop {
+    route: InnerRoute,
+    stack: netstack::StackHandle,
+    exit: TunnelExit,
+    tun_guard: Option<crate::tun::TunAttachGuard>,
+    _forwarder: TaskGuard,
+}
+
+async fn establish_inner(
+    outer: &netstack::StackHandle,
+    identity: &account::Identity,
+    policy: &Option<exitloc::Policy>,
+    inner_mtu: usize,
+    inner_keepalive: u16,
+    tun: Option<&crate::tun::TunRuntime>,
+) -> Result<InnerHop> {
+    let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
+    let mut through_nat64 = false;
+    for route in gool_inner_routes(outer, identity, policy.as_ref()).await? {
+        if through_nat64 && route.nat64.is_none() {
+            log::warn!("[-] no NAT64 carried the wireguard hop, {DIRECT_INNER_HOP}");
+        }
+        through_nat64 = route.nat64.is_some();
+        let (forwarder, guard) = spawn_udp_forwarder(outer, route.dial).await?;
+        log::info!(
+            "[*] wireguard to {route} rides inside the masque tunnel via {forwarder} (mtu {inner_mtu})"
+        );
+        let attempts = if through_nat64 {
+            1
+        } else {
+            GOOL_INNER_ATTEMPTS
+        };
+        for attempt in 1..=attempts {
+            let (stack, exit, tun_guard) = match establish_wg(
+                identity,
+                forwarder,
+                inner_mtu,
+                false,
+                inner_keepalive,
+                "inner",
+                tun,
+            )
+            .await
+            {
+                Ok(hop) => hop,
+                Err(e) => {
+                    log::warn!("[-] inner wireguard {route} attempt {attempt} failed: {e}");
+                    last_error = e;
+                    continue;
+                }
+            };
+            match exitloc::settle(&stack, policy, "gool").await {
+                Ok(()) => {
+                    return Ok(InnerHop {
+                        route,
+                        stack,
+                        exit,
+                        tun_guard,
+                        _forwarder: guard,
+                    })
+                }
+                Err(e) => {
+                    exit.abort();
+                    if !through_nat64 {
+                        return Err(e);
+                    }
+                    log::warn!("[-] inner wireguard {route}: {e}");
+                    last_error = e;
+                }
+            }
+            break;
+        }
+    }
+    Err(last_error)
+}
 
 pub(crate) async fn run_gool_tunnel(
     identity: &account::Identity,
@@ -323,6 +497,7 @@ pub(crate) async fn run_gool_tunnel(
             datagram: quic::MAX_DATAGRAM_SIZE,
             version_bait: true,
             fragment: true,
+            outer: true,
             startup: masque_startup_timeout(),
             label: "outer",
             tun: None,
@@ -331,66 +506,43 @@ pub(crate) async fn run_gool_tunnel(
     .await?;
 
     let inner_identity = gool_inner_identity(&outer.stack, inner_path).await?;
-    let candidates = gool_inner_peers(&inner_identity)?;
-
-    let mut established = None;
-    let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
-    // Try each candidate once per round before retrying so an unresponsive assigned_endpoint fails over in one timeout.
-    'rounds: for attempt in 1..=GOOL_INNER_ATTEMPTS {
-        for &inner_peer in &candidates {
-            let (forwarder, forwarder_guard) =
-                spawn_udp_forwarder(&outer.stack, inner_peer).await?;
-            log::info!(
-                "[*] wireguard to {inner_peer} rides inside the masque tunnel via {forwarder} (mtu {inner_mtu})"
-            );
-            match establish_wg(
-                &inner_identity,
-                forwarder,
-                inner_mtu,
-                false,
-                inner_keepalive,
-                "inner",
-                listeners.tun(),
-            )
-            .await
-            {
-                Ok(hop) => {
-                    established = Some((inner_peer, hop, forwarder_guard));
-                    break 'rounds;
-                }
-                Err(e) => {
-                    log::warn!("[-] inner wireguard {inner_peer} attempt {attempt} failed: {e}");
-                    last_error = e;
-                }
-            }
-        }
+    let policy = exitloc::Policy::from_env();
+    let InnerHop {
+        route,
+        stack: inner_stack,
+        exit: mut inner_exit,
+        tun_guard: _tun_guard,
+        _forwarder: _forwarder_guard,
+    } = establish_inner(
+        &outer.stack,
+        &inner_identity,
+        &policy,
+        inner_mtu,
+        inner_keepalive,
+        listeners.tun(),
+    )
+    .await?;
+    if let Some(prefix) = &route.nat64 {
+        nat64::remember(prefix);
     }
-    let Some((inner_peer, (inner_stack, mut inner_exit, _tun_guard), _forwarder_guard)) =
-        established
-    else {
-        return Err(last_error);
-    };
-    if inner_identity.assigned_endpoint != inner_peer.ip().to_string()
+    if inner_identity.assigned_endpoint != route.edge.ip().to_string()
         && env_value("AETHER_GOOL_INNER").is_none()
     {
         let mut remembered = inner_identity.clone();
-        remembered.assigned_endpoint = inner_peer.ip().to_string();
+        remembered.assigned_endpoint = route.edge.ip().to_string();
         if config::save(inner_path, &remembered).is_ok() {
             log::info!(
                 "[+] gool remembers {} as its wireguard endpoint",
-                inner_peer.ip()
+                route.edge.ip()
             );
         }
     }
-
-    let policy = exitloc::Policy::from_env();
-    exitloc::settle(&inner_stack, &policy, "gool").await?;
 
     if let Some(ref tun_guard) = _tun_guard {
         tun_guard.activate_routes(dial.ip())?;
     }
 
-    log::info!("[+] gool ready: masque {peer} carries wireguard {inner_peer}");
+    log::info!("[+] gool ready: masque {peer} carries wireguard {route}");
 
     #[derive(PartialEq)]
     enum Winner {

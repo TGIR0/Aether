@@ -474,8 +474,7 @@ fn http_client_with_local_proxy(
     let mut builder = crate::reqwest_client_builder()
         .user_agent(crate::consts::UA_REGISTER)
         .timeout(REQUEST_TIMEOUT);
-
-    if crate::settings::flag("AETHER_INSECURE") {
+    if crate::tls::insecure() {
         builder = builder.danger_accept_invalid_certs(true);
     }
 
@@ -634,8 +633,7 @@ fn write_cache(state: &Path, cached: &Cached) {
     let Ok(body) = serde_json::to_string_pretty(cached) else {
         return;
     };
-    let path = state.join(CACHE_FILE);
-    let _ = crate::config::write_private_file(&path, &body);
+    let _ = crate::config::write_private_file(&state.join(CACHE_FILE), &body);
 }
 
 fn dedup(lines: Vec<String>) -> Vec<String> {
@@ -1364,5 +1362,27 @@ mod relay_tests {
             .expect_err("default bridge http_client must reject self-signed certificates");
         assert!(err.is_connect() || err.is_request(), "unexpected error: {err}");
         let _ = server.await;
+    }
+
+    #[test]
+    fn locate_checks_native_lib_dir_for_android_jnilibs_layout() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-native-lib-test-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let fake = dir.join("liblyrebird.so");
+        std::fs::write(&fake, b"stub").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755));
+        }
+        crate::settings::set("AETHER_NATIVE_LIB_DIR", dir.to_string_lossy());
+        let found = locate("lyrebird");
+        crate::settings::remove("AETHER_NATIVE_LIB_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(fake));
     }
 }

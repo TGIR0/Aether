@@ -9,8 +9,8 @@ use super::{
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::mim_endpoints_from_env;
 use crate::modes::masque::{
-    establish_masque, hunt_masque_peer, masque_reconnect_delay, masque_startup_timeout, Hop,
-    MasqueHop,
+    establish_masque, hunt_masque_peer, masque_reconnect_delay, masque_startup_timeout,
+    reconsider_opener, Hop, MasqueHop,
 };
 use crate::prompt::{select_ip_version, select_scan_mode_str, MIM_MANUAL_TIP};
 use crate::relay::{join_outcome, spawn_tcp_forwarder, spawn_udp_forwarder, TaskGuard};
@@ -176,6 +176,7 @@ async fn run_masque_in_masque(
             datagram: quic::MAX_DATAGRAM_SIZE,
             version_bait: true,
             fragment: true,
+            outer: true,
             startup: masque_startup_timeout(),
             label: "outer",
             tun: None,
@@ -221,6 +222,7 @@ async fn run_masque_in_masque(
                 datagram: inner_datagram,
                 version_bait: false,
                 fragment: false,
+                outer: false,
                 startup: mim_inner_startup(),
                 label: "inner",
                 tun: listeners.tun(),
@@ -283,6 +285,7 @@ pub(crate) async fn run_mim(
     secondary: account::Identity,
     listeners: Listeners,
 ) -> Result<()> {
+    let _handoff = crate::handoff::session();
     let pinned = mim_endpoints_from_env()?;
 
     match (pinned.outer, pinned.inner) {
@@ -299,7 +302,7 @@ pub(crate) async fn run_mim(
     }
 
     let mut outer_peer = pinned.outer;
-    let inner_peer = pinned.inner;
+    let mut inner_peer = pinned.inner;
     let mut consecutive_fails: u32 = 0;
     let mut scan_settings: Option<(String, prober::IpScan)> = None;
     let mut cooldown = crate::watchdog::PeerCooldown::from_env();
@@ -313,6 +316,15 @@ pub(crate) async fn run_mim(
                     cooldown.ban(peer.ip());
                     log::warn!(
                         "[-] outer edge {peer} failed {consecutive_fails} times in a row; blacklisting and rescanning"
+                    );
+                    crate::sni::forget();
+                    crate::opener::forget();
+                }
+            }
+            if pinned.inner.is_none() {
+                if let Some(peer) = inner_peer.take() {
+                    log::warn!(
+                        "[-] inner edge {peer} failed {consecutive_fails} times in a row; trying another"
                     );
                 }
             }
@@ -351,7 +363,7 @@ pub(crate) async fn run_mim(
             None => inner_masque_candidates(
                 outer,
                 MIM_INNER_TRIES,
-                verified_scan_selected(&scan_settings),
+                !prober::zero_trust_mode() || verified_scan_selected(&scan_settings),
             ),
         };
 
@@ -362,7 +374,7 @@ pub(crate) async fn run_mim(
         outer_peer = Some(outer);
 
         let started = Instant::now();
-        match run_masque_in_masque(
+        let ended = run_masque_in_masque(
             &primary,
             &secondary,
             outer,
@@ -370,8 +382,14 @@ pub(crate) async fn run_mim(
             tls::session_ech(),
             &listeners,
         )
-        .await
-        {
+        .await;
+        if pinned.outer.is_some() {
+            reconsider_opener(&ended, started.elapsed());
+        }
+        if matches!(ended, Err(AetherError::ExitLocation(_))) {
+            crate::handoff::exit_refused().await;
+        }
+        match ended {
             Ok(()) => log::warn!("[-] masque-in-masque tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] masque-in-masque tunnel ended: {e}; reconnecting"),
         }

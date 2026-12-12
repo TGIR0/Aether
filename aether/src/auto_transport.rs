@@ -1132,9 +1132,9 @@ mod tests {
     #[test]
     fn candidate_peers_leads_with_verified_anchors_and_appends_fallback_gateways() {
         let peers = candidate_peers("v4", &[4443, 8095], None);
-        assert_eq!(peers[0], "162.159.199.2:4443".parse().unwrap());
-        assert_eq!(peers[3], "162.159.198.1:4443".parse().unwrap());
-        assert_eq!(peers[4], "162.159.199.2:8095".parse().unwrap());
+        assert_eq!(peers[0], "162.159.198.2:4443".parse().unwrap());
+        assert_eq!(peers[3], "162.159.199.1:4443".parse().unwrap());
+        assert_eq!(peers[4], "162.159.198.2:8095".parse().unwrap());
         assert_eq!(peers.len(), 8 + AUTO_FALLBACK_V4_EXTRA);
         let unique: std::collections::HashSet<SocketAddr> = peers.iter().copied().collect();
         assert_eq!(unique.len(), peers.len());

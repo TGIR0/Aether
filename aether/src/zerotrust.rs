@@ -434,7 +434,7 @@ async fn sign_in(settings: &TeamSettings) -> Result<String> {
 }
 
 fn allow_insecure_access() -> bool {
-    crate::settings::flag("AETHER_INSECURE")
+    crate::tls::insecure()
 }
 
 const MAX_REDIRECTS: usize = 10;
@@ -556,9 +556,7 @@ fn parse_https_url(raw: &str) -> Result<(String, u16, String)> {
         } else {
             tail.strip_prefix(':')
                 .and_then(|p| p.parse::<u16>().ok())
-                .ok_or_else(|| {
-                    AetherError::Api(format!("invalid port in access URL: {trimmed}"))
-                })?
+                .ok_or_else(|| AetherError::Api(format!("invalid port in access URL: {trimmed}")))?
         };
         return Ok((host.to_string(), port, path));
     }
@@ -677,7 +675,10 @@ impl AccessClient {
             let (host, port, path) = parse_https_url(&current_url)?;
             let same_host = host.eq_ignore_ascii_case(&initial_host);
             let mut headers: Vec<(String, String)> = vec![
-                ("User-Agent".to_string(), crate::consts::UA_REGISTER.to_string()),
+                (
+                    "User-Agent".to_string(),
+                    crate::consts::UA_REGISTER.to_string(),
+                ),
                 ("Accept".to_string(), "*/*".to_string()),
             ];
             if same_host {

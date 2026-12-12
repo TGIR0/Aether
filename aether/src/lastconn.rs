@@ -52,6 +52,10 @@ pub struct LastConnection {
     pub recent: Vec<String>,
     #[serde(default)]
     pub carriers: BTreeMap<String, CarrierHistory>,
+    #[serde(default)]
+    pub sni: String,
+    #[serde(default)]
+    pub opener: String,
 }
 
 fn now_unix() -> u64 {
@@ -104,17 +108,37 @@ pub fn save(path: &str, peer: &str, profile: &str, carrier: &str) {
     save_with_rtt(path, peer, profile, carrier, None);
 }
 
+pub fn save_masque(path: &str, peer: &str, profile: &str, carrier: &str, sni: &str, opener: &str) {
+    if crate::config::ephemeral_enabled() {
+        return;
+    }
+    let _ = crate::config::with_file_lock(Path::new(path), || {
+        save_with_rtt_unlocked(path, peer, profile, carrier, None, Some((sni, opener)));
+    });
+}
+
 pub fn save_with_rtt(path: &str, peer: &str, profile: &str, carrier: &str, rtt_ms: Option<u64>) {
     if crate::config::ephemeral_enabled() {
         return;
     }
     let _ = crate::config::with_file_lock(Path::new(path), || {
-        save_with_rtt_unlocked(path, peer, profile, carrier, rtt_ms);
+        save_with_rtt_unlocked(path, peer, profile, carrier, rtt_ms, None);
     });
 }
 
-fn save_with_rtt_unlocked(path: &str, peer: &str, profile: &str, carrier: &str, rtt_ms: Option<u64>) {
+fn save_with_rtt_unlocked(
+    path: &str,
+    peer: &str,
+    profile: &str,
+    carrier: &str,
+    rtt_ms: Option<u64>,
+    masque_guise: Option<(&str, &str)>,
+) {
     let mut conn = load(path).unwrap_or_default();
+    if let Some((sni, opener)) = masque_guise {
+        conn.sni = sni.to_string();
+        conn.opener = opener.to_string();
+    }
     if !conn.carrier.is_empty() && !conn.carriers.contains_key(&conn.carrier) {
         conn.carriers.insert(
             conn.carrier.clone(),
@@ -386,6 +410,8 @@ mod tests {
             carrier: CARRIER_MASQUE_H3.to_string(),
             recent: vec!["1.1.1.1:1701".to_string()],
             carriers: BTreeMap::new(),
+            sni: String::new(),
+            opener: String::new(),
         };
         assert!(usable_peers(&cached, CARRIER_MASQUE_H2).is_empty());
         assert_eq!(usable_peers(&cached, CARRIER_MASQUE_H3).len(), 1);
@@ -399,6 +425,8 @@ mod tests {
             carrier: String::new(),
             recent: vec!["1.1.1.1:443".to_string(), "1.1.1.1:443".to_string()],
             carriers: BTreeMap::new(),
+            sni: String::new(),
+            opener: String::new(),
         };
         assert_eq!(
             usable_peers(&cached, CARRIER_MASQUE_H3),

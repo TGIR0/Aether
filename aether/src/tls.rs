@@ -1427,6 +1427,8 @@ pub(crate) async fn hold_options() -> OptionsHeld {
     for variable in OPTION_VARIABLES {
         crate::settings::remove(variable);
     }
+    crate::sni::forget();
+    crate::opener::forget();
     OptionsHeld { _held: held }
 }
 
@@ -1503,6 +1505,10 @@ pub fn verify_enabled() -> bool {
         crate::settings::var("AETHER_TEAM").ok().as_deref(),
         forced,
     )
+}
+
+pub(crate) fn insecure() -> bool {
+    crate::settings::flag("AETHER_INSECURE")
 }
 
 fn verification_wanted(tls_verify: Option<&str>, team: Option<&str>, forced: bool) -> bool {

@@ -166,7 +166,7 @@ async fn exchange(
     let mut split_stage: u8 = if force_record_split { 2 } else { 0 };
     let allow_oob = crate::upstream::configured().is_none() && !crate::ech::is_loopback_host(address);
     let tls = loop {
-        let mut config = configuration(fingerprint, verify)?;
+        let mut config = configuration(fingerprint, verify.then_some(request.host))?;
         if let Some(list) = ech.as_deref() {
             // BoringSSL takes a key it offers nothing from, and the name would go in the clear.
             crate::tls::ensure_offerable(list)?;
@@ -255,14 +255,17 @@ async fn exchange(
 }
 
 /// The TLS of a request: the fingerprint, offering HTTP/2 then HTTP/1.1.
-fn configuration(fingerprint: &Fingerprint, verify: bool) -> Result<ConnectConfiguration> {
+fn configuration(
+    fingerprint: &Fingerprint,
+    verify_host: Option<&str>,
+) -> Result<ConnectConfiguration> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
     fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
-    if verify {
+    if verify_host.is_some() {
         if crate::tls::load_os_roots(&mut builder) == 0 {
             return Err(AetherError::Tls(
-                "TLS verification enabled but no OS root CA certificates could be loaded".into(),
+                "certificates are to be checked, but no root certificates of the system could be loaded; --insecure skips the check".into(),
             ));
         }
         builder.set_verify(boring::ssl::SslVerifyMode::PEER);
@@ -271,8 +274,14 @@ fn configuration(fingerprint: &Fingerprint, verify: bool) -> Result<ConnectConfi
         .build()
         .configure()
         .map_err(|e| AetherError::Tls(e.to_string()))?;
-    if verify {
-        config.set_verify_hostname(true);
+    if let Some(host) = verify_host {
+        config.set_verify_hostname(false);
+        let param = config.param_mut();
+        match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => param.set_ip(ip),
+            Err(_) => param.set_host(host),
+        }
+        .map_err(|e| AetherError::Tls(format!("the name to check, {host}: {e}")))?;
     }
     fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
     Ok(config)

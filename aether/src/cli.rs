@@ -60,6 +60,7 @@ flag beats a variable.
   aether --wg --thorough --noize gfw       classic wireguard on a strict network
   aether --gool --wiw-outer 162.159.192.1:2408 --wiw-inner 188.114.96.1:2408
   aether --mim                             two masque hops, for a different exit
+  aether --h3 --handshake-via DE           exit from Germany at full speed
 
 Connection:
   --bind <addr>            local SOCKS5 listen address (default 127.0.0.1:1819)
@@ -124,13 +125,22 @@ Protocol:
                            use classic WireGuard
   --gool, --wiw            use gool: a wireguard warp tunnel carried inside a
                            masque one. The wireguard hop is dialled from
-                           inside warp, so cloudflare gives it another exit
-                           than your own address would get. Its identity is
+                           inside warp through a public NAT64, so cloudflare
+                           puts its exit in that NAT64's country rather than
+                           yours (see --nat64). Its identity is
                            <masque config>-gool.toml: --register gool makes
                            it, and the tunnel registers one from inside warp
                            when there is none
   --gool-peer <ip:port>    the wireguard endpoint gool dials inside the tunnel
                            (default: the one its registration names, port 2408)
+  --nat64 <spec>           how gool reaches its wireguard hop. auto (default)
+                           goes through a public NAT64 in NL, GB, FI or US,
+                           whichever --exit-loc accepts, and dials directly
+                           when none answers or with --handshake-via. A
+                           country, or a list such as NL,GB, uses only the
+                           NAT64s there; /96 prefixes of your own, such as
+                           2a00:1098:2b::1:0:0/96, only those. off always
+                           dials directly
   --gool-classic           the older gool: wireguard tunneled in wireguard
   --mim, --masque-in-masque
                            use MASQUE-in-MASQUE: a masque tunnel carried inside
@@ -210,8 +220,26 @@ Out-of-band QUIC bootstrap:
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
   --h3, --quic             use HTTP/3 (QUIC), without asking
-  --no-quic-v2             do not send the QUIC pre-handshake primer
-  --quic-primer <mode>     off | stun | 0rtt | v2 | poly (default poly)
+  --handshake-via <CC|url> make the HTTP/3 handshake through a helper abroad,
+                           then move the connection over to this line: the
+                           exit stays where the helper is, and the traffic
+                           goes direct at full speed. A two-letter region such
+                           as DE starts psiphon there; a socks5:// or http://
+                           URL uses that proxy. The helper has to reach the
+                           Cloudflare node this line reaches (from Iran, DE
+                           does). --exit-loc defaults to the region. It moves
+                           the outer hop of --gool and --mim too, so their
+                           exit follows. Not with --h2 or -6
+  --opener <what>          what goes ahead of every HTTP/3 handshake. Some
+                           networks, Iran's among them, cut a UDP flow they do
+                           not recognise after a dozen packets, and let one
+                           through that starts like a call. stun sends a STUN
+                           request first, quic-v2 a QUIC v2 packet the gateway
+                           answers, off nothing. auto (default) sends both, and
+                           a scan also tries some gateways without the STUN
+                           request and keeps to what answers
+  --no-quic-v2             leave the QUIC v2 packet out of auto
+  --quic-primer <mode>     off | stun | 0rtt | v2 | poly (explicit primer override)
   --quic-cc <algo>         bbr2 | cubic | reno (default bbr2)
   --masque-mtu <n>         inner tunnel MTU (576..=1400 on HTTP/3, 576..=1500 on HTTP/2)
   --quic-migrate-secs <n>  periodic passive UDP port hopping interval in seconds (0=off, min 5)
@@ -234,23 +262,35 @@ MASQUE transport:
 TLS:
   the TLS handshakes of the tunnel and its setup, MASQUE over HTTP/2 and HTTP/3,
   the calls to the WARP API and the DoH lookup of --ech-dns, have Chrome's
-  fingerprint as BoringSSL writes it, with what these change; certificates go
-  unchecked, but for the MASQUE gateway's with --team or --tls-verify
-  --masque-sni <spec>      server name(s) the MASQUE handshakes, over HTTP/3 and
-                           HTTP/2, put in their ClientHello (default
-                           www.cloudflare.com; the WARP client sends
-                           consumer-masque.cloudflareclient.com). Accepts a domain,
-                           none (omit the SNI extension), auto (built-in neutral
-                           rotation pool), *.domain (random subdomain per dial), or
-                           a comma-separated list. The HTTP host, the :authority of
-                           the CONNECT request, stays cloudflareaccess.com. With
-                           --ech it is the name inside the encrypted ClientHello
+  fingerprint as BoringSSL writes it, with what these change. The Zero Trust
+  sign-in and the bridge fetches check the server's certificate against the
+  system's roots; with --team or --tls-verify, the WARP API calls and the DoH
+  lookup do too, and the MASQUE gateway's is held to aether's pins
+  --masque-sni <names>     the server names the MASQUE handshakes, over HTTP/3 and
+                           HTTP/2, put in their ClientHello: one name to always
+                           send it, a comma list to pick from, none (omit SNI),
+                           *.domain (random subdomain per dial), or auto (default:
+                           www.cloudflare.com first, then a few more names of
+                           Cloudflare's own). A scan tries about one gateway in
+                           four with another name of the list, or with another
+                           opener; when only those answer, the run moves to
+                           that and keeps it for the next start. The WARP
+                           client sends
+                           consumer-masque.cloudflareclient.com; the HTTP host,
+                           the :authority of the CONNECT request, stays
+                           cloudflareaccess.com. With --ech it is the name
+                           inside the encrypted ClientHello
   --masque-sni-file <path> load one or more MASQUE SNI entries (domain, none, auto,
                            or *.domain) from a newline- or comma-separated file;
                            # starts a comment
   --tls-verify             hold the certificate of the MASQUE gateway to the
-                           pins aether carries (on by default with --team;
-                           AETHER_TLS_VERIFY=0 turns it off)
+                           pins aether carries, and check the WARP API's and
+                           the DoH lookup's against the system's roots (on by
+                           default with --team; AETHER_TLS_VERIFY=0 turns it
+                           off)
+  --insecure               skip the root checks: of the Zero Trust sign-in, the
+                           bridge fetches, the WARP API calls and the DoH
+                           lookup. The MASQUE gateway stays pinned
   --ech <auto|base64>      enable Encrypted Client Hello on the MASQUE handshakes
                            and the calls to the WARP API, with the key looked up
                            (auto) or given in base64; without a key it can
@@ -403,6 +443,8 @@ Tor:
                            <config>-psiphon beside the identity file)
   --psiphon-bin <path>     the psiphon-tunnel-core binary to run, when it is not
                            next to aether, in ./pt, or on PATH
+  --native-lib-dir <dir>   Android nativeLibraryDir searched for libpsiphon.so
+                           and liblyrebird.so before writable paths
   --psiphon-server-entries <path>
                            a file of server entries psiphon starts with, in the
                            form the remote list unpacks to, so that the first
@@ -568,6 +610,7 @@ Environment variables:
   AETHER_PSIPHON_REGION            --psiphon-region
   AETHER_PSIPHON_DIR               --psiphon-dir
   AETHER_PSIPHON_BIN               --psiphon-bin
+  AETHER_NATIVE_LIB_DIR            --native-lib-dir
   AETHER_PSIPHON_SERVER_ENTRIES    --psiphon-server-entries
   AETHER_PSIPHON_READY_SECS        how long to wait for psiphon to tunnel (180)
   AETHER_TOR_DIR                   --tor-dir
@@ -588,6 +631,7 @@ Environment variables:
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
   AETHER_AUTO                      1 for --auto (automatic MASQUE transport selection)
   AETHER_GOOL_INNER                --gool-peer
+  AETHER_NAT64                     --nat64
   AETHER_GOOL_MODE                 classic for --gool-classic
   AETHER_WIW_OUTER_PEER            --wiw-outer
   AETHER_WIW_INNER_PEER            --wiw-inner
@@ -599,7 +643,9 @@ Environment variables:
   AETHER_MASQUE_PORTS              --masque-ports (comma-separated port list)
   AETHER_NOIZE                     --noize
   AETHER_MASQUE_HTTP2              --h2 (1), or --h3 (0)
-  AETHER_QUIC_V2                   0 for --no-quic-v2 (the opener is on by default)
+  AETHER_HANDSHAKE_VIA             --handshake-via
+  AETHER_OPENER                    --opener
+  AETHER_QUIC_V2                   0 for --no-quic-v2
   AETHER_QUIC_PRIMER               --quic-primer (off, stun, 0rtt, v2 or poly)
   AETHER_QUIC_CC                   --quic-cc (bbr2, cubic or reno)
   AETHER_MASQUE_MTU                --masque-mtu (576..=1400 H3, 576..=1500 H2)
@@ -622,6 +668,7 @@ Environment variables:
   AETHER_MASQUE_SNI                --masque-sni
   AETHER_MASQUE_SNI_FILE           --masque-sni-file
   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
+  AETHER_INSECURE                  1 for --insecure
   AETHER_ECH                       --ech
   AETHER_ECH_DNS                   --ech-dns
   AETHER_ECH_DOMAIN                --ech-domain
@@ -839,6 +886,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--psiphon-cdn-sets" => set("AETHER_PSIPHON_CDN_SETS", next_value!()),
             "--psiphon-dir" => set("AETHER_PSIPHON_DIR", next_value!()),
             "--psiphon-bin" => set("AETHER_PSIPHON_BIN", next_value!()),
+            "--native-lib-dir" => set("AETHER_NATIVE_LIB_DIR", next_value!()),
             "--psiphon-server-entries" => set("AETHER_PSIPHON_SERVER_ENTRIES", next_value!()),
             "--mark" => set("AETHER_MARK", next_value!()),
             "--egress-iface" => set("AETHER_EGRESS_IFACE", next_value!()),
@@ -874,6 +922,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_INNER", next_value!())
             }
+            "--nat64" => set("AETHER_NAT64", next_value!()),
             "--gool-classic" => {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_MODE", "classic")
@@ -900,10 +949,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--h2" | "--http2" => set("AETHER_MASQUE_HTTP2", "1"),
             "--h3" | "--quic" => set("AETHER_MASQUE_HTTP2", "0"),
-            "--no-quic-v2" => {
-                set("AETHER_QUIC_V2", "0");
-                set("AETHER_QUIC_PRIMER", "off");
-            }
+            "--handshake-via" => set("AETHER_HANDSHAKE_VIA", next_value!()),
+            "--opener" => set("AETHER_OPENER", next_value!()),
+            "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--quic-primer" => set("AETHER_QUIC_PRIMER", next_value!()),
             "--quic-cc" => set("AETHER_QUIC_CC", next_value!()),
             "--masque-mtu" => set("AETHER_MASQUE_MTU", next_value!()),
@@ -1001,7 +1049,6 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--config-json" => set("AETHER_CONFIG_JSON_FILE", next_value!()),
             "--data-dir" => set("AETHER_CONFIG_DIR", next_value!()),
             "--ephemeral" => set("AETHER_EPHEMERAL", "1"),
-            "--native-lib-dir" => set("AETHER_NATIVE_LIB_DIR", next_value!()),
             "--tun-fd" => {
                 set("AETHER_TUN_FD", next_value!());
                 set("AETHER_TUN", "1");

@@ -553,7 +553,7 @@ async fn open_ephemeral_region_proxy(
             local_ipv4: cfg.local_ipv4,
             quiet: true,
             max_datagram: cfg.max_datagram,
-            version_bait: false,
+            opener: crate::opener::Opener::NONE,
         };
         let stack = crate::netstack::spawn(
             &format!("{}/32", cfg.local_ipv4),
@@ -1839,7 +1839,7 @@ mod tests {
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
             quiet: true,
             max_datagram: 1350,
-            version_bait: false,
+            opener: crate::opener::Opener::NONE,
         };
 
         let (chans, internals) = quic::channels();
@@ -2105,7 +2105,7 @@ mod tests {
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
             quiet: true,
             max_datagram: 1350,
-            version_bait: false,
+            opener: crate::opener::Opener::NONE,
         };
 
         let (_chans, internals) = quic::channels();
@@ -2158,7 +2158,10 @@ mod tests {
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
             quiet: true,
             max_datagram: 1350,
-            version_bait: true,
+            opener: crate::opener::Opener {
+                stun: false,
+                quic_v2: true,
+            },
         };
 
         crate::settings::set("AETHER_UPSTREAM", "http://127.0.0.1:8080");

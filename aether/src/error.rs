@@ -57,6 +57,9 @@ pub enum AetherError {
     ExitLocation(#[from] crate::exitloc::ExitLocationError),
 
     #[error(transparent)]
+    Handoff(#[from] crate::handoff::HandoffError),
+
+    #[error(transparent)]
     Config(#[from] crate::config::ConfigError),
 
     #[error(transparent)]
@@ -73,6 +76,12 @@ pub enum AetherError {
 
     #[error(transparent)]
     Egress(#[from] crate::egress::EgressError),
+
+    #[error(transparent)]
+    Nat64(#[from] crate::nat64::Nat64Error),
+
+    #[error(transparent)]
+    Opener(#[from] crate::opener::OpenerError),
 
     #[error(transparent)]
     Bridge(#[from] crate::bridges::BridgeError),
@@ -115,7 +124,11 @@ impl AetherError {
     /// - 1: generic fallback error
     pub fn exit_code(&self) -> u8 {
         match self {
-            AetherError::Cli(_) | AetherError::Config(_) | AetherError::Endpoint(_) => 2,
+            AetherError::Cli(_)
+            | AetherError::Config(_)
+            | AetherError::Endpoint(_)
+            | AetherError::Nat64(_)
+            | AetherError::Opener(_) => 2,
             AetherError::NoCleanEndpoint
             | AetherError::Quic(_)
             | AetherError::H3(_)
@@ -127,6 +140,7 @@ impl AetherError {
             | AetherError::Upstream(_)
             | AetherError::TunnelPing(_)
             | AetherError::ExitLocation(_)
+            | AetherError::Handoff(_)
             | AetherError::Tunnel(_)
             | AetherError::Carrier(_)
             | AetherError::Bridge(_)

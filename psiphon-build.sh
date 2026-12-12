@@ -150,7 +150,6 @@ go_notices() {
 }
 
 repo="https://github.com/CluvexStudio/psiphon-tunnel-core.git"
-branch="shirokhorshid"
 commit="83aa73b9b982e7421e00117f5b0c5aceb5dda452"
 
 if ! command -v go >/dev/null 2>&1; then
@@ -162,13 +161,13 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 src="$work/psiphon"
-if ! git -c core.longpaths=true clone --quiet --depth 50 --branch "$branch" "$repo" "$src"; then
-    echo "psiphon-build: cannot reach github" >&2
+git init --quiet "$src"
+git -C "$src" config core.longpaths true
+if ! git -C "$src" fetch --quiet --depth 1 "$repo" "$commit"; then
+    echo "psiphon-build: cannot fetch the pinned commit $commit from $repo" >&2
     exit 1
 fi
-
-git -C "$src" checkout --quiet "$commit" 2>/dev/null ||
-    echo "psiphon-build: pinned commit is gone, using $branch as it stands" >&2
+git -C "$src" checkout --quiet FETCH_HEAD
 
 ext=""
 if [ "$goos" = "windows" ]; then
@@ -179,10 +178,17 @@ mkdir -p "$out"
 
 (
     cd "$src"
-    # psiphon-tls asserts exact stdlib crypto/tls.ConnectionState layout; honor go.mod's pinned toolchain so newer Go releases (e.g. 1.27+) do not panic at init.
     pinned_tc="$(awk '/^toolchain / {print $2; exit}' go.mod 2>/dev/null || true)"
-    if [ -n "$pinned_tc" ] && [ -z "${GOTOOLCHAIN:-}" ]; then
-        export GOTOOLCHAIN="$pinned_tc"
+    if [ -n "$pinned_tc" ]; then
+        local_tc="$(cd / && GOTOOLCHAIN=local go env GOVERSION)"
+        pinned_minor="${pinned_tc#go}"
+        local_minor="${local_tc#go}"
+        if [ "${local_minor%.*}" = "${pinned_minor%.*}" ]; then
+            export GOTOOLCHAIN=local
+        else
+            export GOTOOLCHAIN="$pinned_tc"
+        fi
+        echo "psiphon-build: go.mod pins $pinned_tc, local Go is $local_tc; building with GOTOOLCHAIN=$GOTOOLCHAIN"
     fi
     if [ "$goos" = "android" ]; then
         if [ -z "${CC:-}" ]; then

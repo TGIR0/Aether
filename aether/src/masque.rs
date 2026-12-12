@@ -480,7 +480,7 @@ fn oct(e: octets::BufferTooShortError) -> AetherError {
 
 pub fn build_dns_probe_packet(src: Ipv4Addr) -> Vec<u8> {
     let dns = crate::dns::probe_query();
-    let dst = Ipv4Addr::new(1, 1, 1, 1);
+    let dst = crate::dns::probe_resolver();
     let udp_len = 8 + dns.len();
     let total_len = 20 + udp_len;
 
@@ -836,16 +836,20 @@ mod tests {
         assert_eq!(pkt[0], 0x45);
         assert_eq!(pkt[9], 17);
         assert_eq!(&pkt[12..16], &src.octets());
-        assert_eq!(&pkt[16..20], &[1, 1, 1, 1]);
+        let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        assert!(
+            matches!(
+                dst.octets(),
+                [9, 9, 9, 9] | [208, 67, 222, 222] | [94, 140, 14, 14] | [8, 8, 8, 8]
+            ),
+            "unexpected probe resolver {dst}"
+        );
         assert_eq!(ipv4_header_checksum(&pkt[0..20]), 0);
         assert_eq!(u16::from_be_bytes([pkt[22], pkt[23]]), 53);
 
         let udp_csum = u16::from_be_bytes([pkt[26], pkt[27]]);
         assert_ne!(udp_csum, 0);
-        assert_eq!(
-            udp_ipv4_raw_sum(src, Ipv4Addr::new(1, 1, 1, 1), &pkt[20..]),
-            0xffff
-        );
+        assert_eq!(udp_ipv4_raw_sum(src, dst, &pkt[20..]), 0xffff);
     }
 
     #[test]

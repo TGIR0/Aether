@@ -1,6 +1,6 @@
 use parking_lot::Mutex as StdMutex;
 use std::collections::VecDeque;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -900,7 +900,7 @@ fn udp_ipv4_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_segment: &[u8]) -> u16 {
 
 fn build_dataplane_probe(src: Ipv4Addr) -> Vec<u8> {
     let dns = crate::dns::probe_query();
-    let dst = Ipv4Addr::new(1, 1, 1, 1);
+    let dst = crate::dns::probe_resolver();
     let udp_len = 8 + dns.len();
     let total_len = 20 + udp_len;
     let mut pkt = Vec::with_capacity(total_len);
@@ -1298,6 +1298,14 @@ pub fn wg_prefixes_v6() -> Vec<&'static str> {
     crate::prober::prioritize(WG_PREFIXES_V6, WG_ZT_PREFIXES_V6)
 }
 
+pub(crate) fn known_endpoint(ip: IpAddr) -> bool {
+    WG_PREFIXES_V4
+        .iter()
+        .chain(WG_PREFIXES_V6)
+        .filter_map(|range| range.parse::<ipnet::IpNet>().ok())
+        .any(|range| range.contains(&ip))
+}
+
 pub fn wg_seeds_v4() -> Vec<&'static str> {
     crate::prober::prioritize(WG_SEEDS_V4, &["162.159.193.1"])
 }
@@ -1444,15 +1452,19 @@ mod tests {
         let pkt = build_dataplane_probe(src);
         assert!(pkt.len() > 28);
         assert_eq!(&pkt[12..16], &src.octets());
-        assert_eq!(&pkt[16..20], &[1, 1, 1, 1]);
+        let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        assert!(
+            matches!(
+                dst.octets(),
+                [9, 9, 9, 9] | [208, 67, 222, 222] | [94, 140, 14, 14] | [8, 8, 8, 8]
+            ),
+            "unexpected probe resolver {dst}"
+        );
         assert_eq!(ipv4_checksum(&pkt[0..20]), 0);
         let udp_csum = u16::from_be_bytes([pkt[26], pkt[27]]);
         assert_ne!(udp_csum, 0);
         // Recomputing with checksum included folds to 0xffff (complement 0x0000 -> mapped 0xffff).
-        assert_eq!(
-            udp_ipv4_checksum(src, Ipv4Addr::new(1, 1, 1, 1), &pkt[20..]),
-            0xffff
-        );
+        assert_eq!(udp_ipv4_checksum(src, dst, &pkt[20..]), 0xffff);
     }
 
     #[test]

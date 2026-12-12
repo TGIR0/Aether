@@ -27,6 +27,8 @@ use crate::tls::{self, ALPN_H2_HTTP1};
 pub enum H2Error {
     #[error("h2 verify timed out during {0}")]
     VerifyTimeout(&'static str),
+    #[error("h2 connect-ip status {0}")]
+    Refused(u16),
 }
 
 /// The largest DATA frame we let the edge send us. The h2 default is the RFC
@@ -162,6 +164,12 @@ fn log_or_debug(quiet: bool, msg: String) {
 }
 
 const DATA_PROBE_RESEND: Duration = Duration::from_millis(700);
+
+fn data_probe(local: Ipv4Addr) -> Bytes {
+    Bytes::from(masque::encode_datagram_capsule(
+        &masque::build_dns_probe_packet(local),
+    ))
+}
 
 fn h2_keepalive_interval() -> Duration {
     let secs = crate::settings::var("AETHER_MASQUE_H2_KEEPALIVE_SECS")
@@ -529,8 +537,18 @@ async fn connect_tls(
     }
 }
 
+const CONNECT_IP_TRIES: usize = 4;
+
+fn from_a_server_without_masque(error: &AetherError) -> bool {
+    match error {
+        AetherError::MasqueH2(H2Error::Refused(status)) => *status == 400,
+        AetherError::Tls(reason) => reason.contains("CERTIFICATE_VERIFY_FAILED"),
+        _ => false,
+    }
+}
+
 async fn drive_until<IO, F, T>(
-    conn: &mut Pin<&mut h2::client::Connection<IO, Bytes>>,
+    conn: &mut Pin<Box<h2::client::Connection<IO, Bytes>>>,
     fut: F,
     label: &str,
 ) -> Result<T>
@@ -567,32 +585,48 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
         } else {
             FragmentConfig::disabled()
         };
-        let tls = connect_tls(cfg, frag_cfg).await?;
-        stage.store(1, Ordering::Relaxed);
-        let buffered = BufWriter::with_capacity(H2_PROBE_WRITE_BUF_BYTES, tls);
-        let (h2, connection) = h2_probe_builder()
-            .handshake(buffered)
-            .await
-            .map_err(|e| AetherError::Masque(format!("h2 handshake: {e}")))?;
-        tokio::pin!(connection);
+        let mut tries = 1;
+        let (h2, connection, response, mut send_stream, req_sent) = loop {
+            stage.store(0, Ordering::Relaxed);
+            let established = async {
+                let tls = connect_tls(cfg, frag_cfg).await?;
+                stage.store(1, Ordering::Relaxed);
+                let buffered = BufWriter::with_capacity(H2_PROBE_WRITE_BUF_BYTES, tls);
+                let (h2, connection) = h2_probe_builder()
+                    .handshake(buffered)
+                    .await
+                    .map_err(|e| AetherError::Masque(format!("h2 handshake: {e}")))?;
+                let mut connection = Box::pin(connection);
 
-        stage.store(2, Ordering::Relaxed);
-        let mut h2 = drive_until(&mut connection, h2.ready(), "h2 ready").await?;
-        stage.store(3, Ordering::Relaxed);
-        let req = build_connect_request(cfg)?;
-        let req_sent = Instant::now();
-        let (resp_fut, mut send_stream) = h2
-            .send_request(req, false)
-            .map_err(|e| AetherError::Masque(format!("send_request: {e}")))?;
-        let response = drive_until(&mut connection, resp_fut, "await response").await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(AetherError::Masque(format!(
-                "h2 connect-ip status {}",
-                status.as_u16()
-            )));
-        }
-        check_capsule_protocol(response.headers())?;
+                stage.store(2, Ordering::Relaxed);
+                let mut h2 = drive_until(&mut connection, h2.ready(), "h2 ready").await?;
+                stage.store(3, Ordering::Relaxed);
+                let req = build_connect_request(cfg)?;
+                let req_sent = Instant::now();
+                let (resp_fut, send_stream) = h2
+                    .send_request(req, false)
+                    .map_err(|e| AetherError::Masque(format!("send_request: {e}")))?;
+                let response = drive_until(&mut connection, resp_fut, "await response").await?;
+                let status = response.status();
+                if !status.is_success() {
+                    return Err(H2Error::Refused(status.as_u16()).into());
+                }
+                check_capsule_protocol(response.headers())?;
+                Ok((h2, connection, response, send_stream, req_sent))
+            }
+            .await;
+            match established {
+                Err(e) if tries < CONNECT_IP_TRIES && from_a_server_without_masque(&e) => {
+                    tries += 1;
+                    log::debug!(
+                        "[h2] {} answered from a server without masque ({e}); connecting again, try {tries}",
+                        cfg.peer
+                    );
+                }
+                outcome => break outcome?,
+            }
+        };
+        let mut connection = connection;
 
         if !data_check {
             let rtt = req_sent.elapsed();
@@ -608,11 +642,10 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
 
         let mut recv_body = response.into_body();
         let mut capsules = CapsuleParser::new();
-        // Each probe uses a fresh IP ID, UDP src port, and DNS tx_id so edge/1.1.1.1
+        // Each probe uses a fresh IP ID, UDP src port, and DNS tx_id so edge/resolver
         // never deduplicates the follow-up probe and stalls on the 700ms resend timer.
         let mut probe_sent = Instant::now();
-        let framed = masque::encode_datagram_capsule(&masque::build_dns_probe_packet(cfg.local_ipv4));
-        send_capsule_driving(&mut send_stream, Bytes::from(framed), &mut connection).await?;
+        send_capsule_driving(&mut send_stream, data_probe(cfg.local_ipv4), &mut connection).await?;
 
         let mut probe_successes: u32 = 0;
         let mut best_probe_rtt: Option<Duration> = None;
@@ -659,10 +692,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                                             return Ok(rtt);
                                         }
                                         probe_sent = Instant::now();
-                                        let framed = masque::encode_datagram_capsule(
-                                            &masque::build_dns_probe_packet(cfg.local_ipv4),
-                                        );
-                                        send_capsule_driving(&mut send_stream, Bytes::from(framed), &mut connection).await?;
+                                        send_capsule_driving(&mut send_stream, data_probe(cfg.local_ipv4), &mut connection).await?;
                                         resend.reset();
                                     }
                                     Some(_) => continue,
@@ -681,10 +711,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
 
                 _ = resend.tick() => {
                     probe_sent = Instant::now();
-                    let framed = masque::encode_datagram_capsule(
-                        &masque::build_dns_probe_packet(cfg.local_ipv4),
-                    );
-                    send_capsule_driving(&mut send_stream, Bytes::from(framed), &mut connection).await?;
+                    send_capsule_driving(&mut send_stream, data_probe(cfg.local_ipv4), &mut connection).await?;
                 }
             }
         }
@@ -703,7 +730,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
 async fn send_capsule_driving<IO>(
     send: &mut h2::SendStream<Bytes>,
     mut data: Bytes,
-    conn: &mut Pin<&mut h2::client::Connection<IO, Bytes>>,
+    conn: &mut Pin<Box<h2::client::Connection<IO, Bytes>>>,
 ) -> Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
@@ -772,18 +799,40 @@ pub async fn run(
         );
     }
 
-    let tls = connect_tls(&cfg, frag_cfg).await?;
-    log_or_debug(
-        quiet,
-        format!(
-            "[h2] tls established; alpn={} resumed={}",
-            String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or(b"")),
-            tls.ssl().session_reused()
-        ),
-    );
+    let mut tries = 1;
+    let (h2, connection, response, send_stream, ping_pong, initial_rtt_ms) = loop {
+        let established = async {
+            let tls = connect_tls(&cfg, frag_cfg).await?;
+            log_or_debug(
+                quiet,
+                format!(
+                    "[h2] tls established; alpn={} resumed={}",
+                    String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or(b"")),
+                    tls.ssl().session_reused()
+                ),
+            );
+            establish_h2_stream(tls, &cfg, h2_builder()).await
+        }
+        .await;
+        match established {
+            Err(e) if tries < CONNECT_IP_TRIES && from_a_server_without_masque(&e) => {
+                tries += 1;
+                log::debug!(
+                    "[h2] {} answered from a server without masque ({e}); connecting again, try {tries}",
+                    cfg.peer
+                );
+            }
+            outcome => break outcome?,
+        }
+    };
 
-    run_over_io(
-        tls,
+    run_established_h2(
+        h2,
+        connection,
+        response,
+        send_stream,
+        ping_pong,
+        initial_rtt_ms,
         &cfg,
         internals,
         addr_tx,
@@ -791,35 +840,28 @@ pub async fn run(
         masque::data_check_enabled(),
         h2_keepalive_interval(),
         h2_keepalive_timeout(),
-        h2_builder(),
     )
     .await
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal H2 tunnel loop receives split channels and handshake state"
-)]
-async fn run_over_io<IO>(
+type EstablishedH2<IO> = (
+    h2::client::SendRequest<Bytes>,
+    Pin<Box<h2::client::Connection<BufWriter<IO>, Bytes>>>,
+    http::Response<h2::RecvStream>,
+    h2::SendStream<Bytes>,
+    h2::PingPong,
+    u32,
+);
+
+async fn establish_h2_stream<IO>(
     io: IO,
     cfg: &H2TunnelConfig,
-    internals: Internals,
-    addr_tx: Option<mpsc::Sender<AssignedAddr>>,
-    mut ready_tx: Option<oneshot::Sender<()>>,
-    data_check: bool,
-    keepalive_period: Duration,
-    keepalive_timeout: Duration,
     builder: h2::client::Builder,
-) -> Result<()>
+) -> Result<EstablishedH2<IO>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
     let quiet = cfg.quiet;
-    let mut ready_fired = false;
-    let mut validate_successes: u32 = 0;
-    let stats = Arc::new(H2Stats::default());
-
     let buffered = BufWriter::with_capacity(H2_WRITE_BUF_BYTES, io);
     let (h2, mut connection) = builder
         .handshake(buffered)
@@ -841,11 +883,11 @@ where
         ),
     );
 
-    let mut ping_pong = connection
+    let ping_pong = connection
         .ping_pong()
         .ok_or_else(|| AetherError::Masque("h2 connection does not support ping".into()))?;
 
-    tokio::pin!(connection);
+    let mut connection = Box::pin(connection);
 
     let mut h2 = drive_until(&mut connection, h2.ready(), "h2 ready").await?;
     let req = build_connect_request(cfg)?;
@@ -870,12 +912,78 @@ where
         format!("[h2] connect-ip status: {}", status.as_u16()),
     );
     if !status.is_success() {
-        return Err(AetherError::Masque(format!(
-            "h2 connect-ip status {}",
-            status.as_u16()
-        )));
+        return Err(H2Error::Refused(status.as_u16()).into());
     }
     check_capsule_protocol(response.headers())?;
+    Ok((h2, connection, response, send_stream, ping_pong, initial_rtt_ms))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal H2 tunnel loop receives split channels and handshake state"
+)]
+async fn run_over_io<IO>(
+    io: IO,
+    cfg: &H2TunnelConfig,
+    internals: Internals,
+    addr_tx: Option<mpsc::Sender<AssignedAddr>>,
+    ready_tx: Option<oneshot::Sender<()>>,
+    data_check: bool,
+    keepalive_period: Duration,
+    keepalive_timeout: Duration,
+    builder: h2::client::Builder,
+) -> Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (h2, connection, response, send_stream, ping_pong, initial_rtt_ms) =
+        establish_h2_stream(io, cfg, builder).await?;
+    run_established_h2(
+        h2,
+        connection,
+        response,
+        send_stream,
+        ping_pong,
+        initial_rtt_ms,
+        cfg,
+        internals,
+        addr_tx,
+        ready_tx,
+        data_check,
+        keepalive_period,
+        keepalive_timeout,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal H2 tunnel loop receives split channels and handshake state"
+)]
+async fn run_established_h2<IO>(
+    h2: h2::client::SendRequest<Bytes>,
+    mut connection: Pin<Box<h2::client::Connection<BufWriter<IO>, Bytes>>>,
+    response: http::Response<h2::RecvStream>,
+    send_stream: h2::SendStream<Bytes>,
+    mut ping_pong: h2::PingPong,
+    initial_rtt_ms: u32,
+    cfg: &H2TunnelConfig,
+    internals: Internals,
+    addr_tx: Option<mpsc::Sender<AssignedAddr>>,
+    mut ready_tx: Option<oneshot::Sender<()>>,
+    data_check: bool,
+    keepalive_period: Duration,
+    keepalive_timeout: Duration,
+) -> Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
+    let quiet = cfg.quiet;
+    let mut ready_fired = false;
+    let mut validate_successes: u32 = 0;
+    let stats = Arc::new(H2Stats::default());
 
     let mut recv_body = response.into_body();
     let mut capsules = CapsuleParser::new();
@@ -894,9 +1002,7 @@ where
 
     let mut validate_deadline: Option<tokio::time::Instant> = None;
     if data_check {
-        let framed =
-            masque::encode_datagram_capsule(&masque::build_dns_probe_packet(cfg.local_ipv4));
-        if sender_tx.send(Bytes::from(framed)).await.is_err() {
+        if sender_tx.send(data_probe(cfg.local_ipv4)).await.is_err() {
             log::debug!("[h2] initial data-plane probe: the send path is gone");
         }
         validate_deadline = Some(tokio::time::Instant::now() + masque::validation_timeout());
@@ -1073,10 +1179,7 @@ where
             }
 
             _ = probe_interval.tick(), if data_check && !ready_fired => {
-                let framed = masque::encode_datagram_capsule(
-                    &masque::build_dns_probe_packet(cfg.local_ipv4),
-                );
-                if sender_tx.try_send(Bytes::from(framed)).is_err() {
+                if sender_tx.try_send(data_probe(cfg.local_ipv4)).is_err() {
                     log::trace!("[h2] data-plane probe resend was dropped");
                 }
             }
@@ -1252,10 +1355,7 @@ where
                                 }
                                 log_or_debug(quiet, "[h2] tunnel validated (end-to-end data confirmed); exposing socks5".to_string());
                             } else {
-                                let framed = masque::encode_datagram_capsule(
-                                    &masque::build_dns_probe_packet(cfg.local_ipv4),
-                                );
-                                if sender_tx.try_send(Bytes::from(framed)).is_err() {
+                                if sender_tx.try_send(data_probe(cfg.local_ipv4)).is_err() {
                                     log::trace!("[h2] follow-up data-plane probe was dropped");
                                 }
                                 probe_interval.reset();
@@ -1334,7 +1434,7 @@ async fn shutdown_connection<IO>(
     recv_body: h2::RecvStream,
     outcome: &mut oneshot::Receiver<Result<()>>,
     h2: h2::client::SendRequest<Bytes>,
-    conn: &mut Pin<&mut h2::client::Connection<IO, Bytes>>,
+    conn: &mut Pin<Box<h2::client::Connection<IO, Bytes>>>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin,
 {

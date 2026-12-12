@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::masque::{self, CapsuleParser};
 use crate::noize::{self, NoizeConfig};
+use crate::opener::{KeptOpen, Opener};
 use crate::tls::{self, TlsParams};
 use crate::{consts, error::AetherError, error::Result};
 
@@ -291,7 +292,7 @@ pub struct TunnelConfig {
     pub local_ipv4: Ipv4Addr,
     pub quiet: bool,
     pub max_datagram: usize,
-    pub version_bait: bool,
+    pub opener: Opener,
 }
 
 impl TunnelConfig {
@@ -1379,7 +1380,7 @@ fn connect(
 }
 
 const QUIC_V2_VERSION: u32 = 0x6b33_43cf;
-const QUIC_V2_BAIT_WAIT: Duration = Duration::from_millis(600);
+pub(crate) const QUIC_V2_BAIT_WAIT: Duration = Duration::from_millis(600);
 const QUIC_V2_BAIT_LEN: usize = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1490,11 +1491,16 @@ async fn send_primer(
 
 /// Coordinated pre-handshake obfuscation pipeline: avoids emitting conflicting double openers
 /// when both `--noize` and default `--quic-primer` are active.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pre-handshake evasion coordinates primer, opener, and noize parameters"
+)]
 async fn send_pre_handshake_evasion(
     sock: &UdpSocket,
     target: SocketAddr,
     peer: SocketAddr,
     primer: QuicPrimer,
+    opener: Opener,
     noize_cfg: &NoizeConfig,
     v2_wait: Duration,
     v2_tries: usize,
@@ -1508,7 +1514,7 @@ async fn send_pre_handshake_evasion(
     } else if noize_cfg.is_enabled() {
         noize::pre_handshake(sock, peer, noize_cfg).await;
     } else {
-        send_primer(sock, target, primer, v2_wait, v2_tries).await;
+        opener.send(sock, target, v2_wait, v2_tries).await;
     }
 }
 
@@ -1555,7 +1561,12 @@ fn build_version_bait() -> Vec<u8> {
     pkt
 }
 
-async fn send_version_bait(sock: &UdpSocket, target: SocketAddr, wait: Duration, tries: usize) {
+pub(crate) async fn send_version_bait(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    wait: Duration,
+    tries: usize,
+) {
     let bait = build_version_bait();
     let connected = sock.peer_addr().is_ok();
     let mut buf = [0u8; 2048];
@@ -2054,12 +2065,11 @@ pub async fn run(
     let peer = cfg.peer;
     let quiet = cfg.quiet;
     let data_check = masque::data_check_enabled();
-    let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
     let mut ready_tx = ready_tx;
     let mut ready_fired = false;
     let mut validate_deadline: Option<Instant> = None;
     let mut validate_successes: u32 = 0;
-    let primer = if cfg.version_bait {
+    let primer = if cfg.opener != Opener::NONE {
         configured_primer()
     } else {
         QuicPrimer::Off
@@ -2076,6 +2086,7 @@ pub async fn run(
         target,
         peer,
         primer,
+        cfg.opener,
         &cfg.noize,
         QUIC_V2_BAIT_WAIT,
         2,
@@ -2150,7 +2161,7 @@ pub async fn run(
 
     let mut h3_body_buf = vec![0u8; 65535];
     let mut enc_buf = Vec::with_capacity(quic_send_mtu);
-    let mut tx_pacer = PacedTx::new(quic_send_mtu);
+    let mut tx_pacer = PacedTx::new(quic_send_mtu, cfg.opener);
     let mut last_ptb_at: Option<Instant> = None;
     let mut outbound_fq = OutboundFairQueue::new();
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
@@ -2235,6 +2246,7 @@ pub async fn run(
                         peer,
                         &mut active_quiche_local,
                         primer,
+                        cfg.opener,
                         cfg.local_ipv4,
                         req_stream,
                         datagram,
@@ -2380,6 +2392,7 @@ pub async fn run(
                             peer,
                             &mut active_quiche_local,
                             primer,
+                            cfg.opener,
                             cfg.local_ipv4,
                             req_stream,
                             datagram,
@@ -2514,6 +2527,7 @@ pub async fn run(
                 octets::varint_len(qsid) + octets::varint_len(consts::CONNECT_IP_CONTEXT_ID);
             if let Some(max_dgram) = conn.dgram_max_writable_len() {
                 let max_ip = max_dgram.saturating_sub(hdr_len).clamp(576, 1500) as u16;
+                let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
                 if let Some(ptb) = masque::synthesize_icmp_ptb(&probe_packet, max_ip) {
                     pending_inbound.push_back(ptb);
                     log::debug!(
@@ -2730,6 +2744,7 @@ fn poll_h3(
                             }
                             accepted = true;
                         }
+                        accepted |= stream_id == req_stream;
                     }
                 }
             }
@@ -2895,10 +2910,11 @@ struct PacedTx {
     retry_at: Option<Instant>,
     retry_gen: u64,
     consecutive_enobufs: u32,
+    kept: KeptOpen,
 }
 
 impl PacedTx {
-    fn new(datagram: usize) -> Self {
+    fn new(datagram: usize, opener: Opener) -> Self {
         Self {
             datagram,
             scratch: vec![0u8; datagram],
@@ -2909,6 +2925,7 @@ impl PacedTx {
             retry_at: None,
             retry_gen: 0,
             consecutive_enobufs: 0,
+            kept: KeptOpen::new(opener),
         }
     }
 
@@ -2986,6 +3003,7 @@ impl PacedTx {
         if count == 0 || self.gso_buf.is_empty() {
             return Ok(true);
         }
+        self.kept.before_packet(sock, to).await;
         let step = seg_size.max(1);
         if count == 1 || !self.gso_enabled || seg_size == 0 {
             let mut chunks = self.gso_buf.chunks(step);
@@ -3214,6 +3232,7 @@ async fn do_migrate(
     peer: SocketAddr,
     active_quiche_local: &mut SocketAddr,
     primer: QuicPrimer,
+    opener: Opener,
     local_v4: Ipv4Addr,
     req_stream: Option<u64>,
     datagram: usize,
@@ -3230,10 +3249,13 @@ async fn do_migrate(
     let new_sock = bind_udp_fast(bind_addr_for(&peer)).await?;
     let new_detour = crate::upstream::attach_detour(&new_sock, peer).await?;
     let new_local = new_sock.local_addr()?;
-    let new_sock = Arc::new(new_sock);
-
     let target = crate::upstream::relay_target(new_local, peer);
-    send_migration_primer(&new_sock, target, primer).await;
+    if primer_explicitly_configured() {
+        send_migration_primer(&new_sock, target, primer).await;
+    } else {
+        opener.send(&new_sock, target, QUIC_V2_BAIT_WAIT, 1).await;
+    }
+    let new_sock = Arc::new(new_sock);
 
     let new_gen = *next_gen;
     *next_gen = next_gen.wrapping_add(1);
@@ -3331,11 +3353,8 @@ pub fn default_sni() -> &'static str {
     consts::DEFAULT_MASQUE_SNI
 }
 
-/// The server name the MASQUE handshakes put in their ClientHello, over HTTP/3 and HTTP/2:
-/// that of --masque-sni (AETHER_MASQUE_SNI), see `masque_sni_of`. Only the TLS name changes;
-/// the HTTP host, the :authority of the CONNECT request, stays `default_authority`.
 pub fn masque_sni() -> Result<String> {
-    crate::sni::primary_wire_sni()
+    crate::sni::current()
 }
 
 /// The server name `value`, given to --masque-sni, makes the MASQUE handshakes send: none
@@ -3368,6 +3387,7 @@ pub struct VerifyParams {
     pub noize: NoizeConfig,
     pub timeout: Duration,
     pub local_ipv4: Ipv4Addr,
+    pub opener: Opener,
 }
 
 pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
@@ -3409,6 +3429,8 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let mut req_stream: Option<u64> = None;
 
     let data_check = masque::data_check_enabled();
+    let probe =
+        |sid| masque::encode_ip_datagram(sid, &masque::build_dns_probe_packet(p.local_ipv4));
     let mut connect_ip_ok = false;
     let mut last_probe = Instant::now();
     let mut dgram_buf = vec![0u8; 65535];
@@ -3423,6 +3445,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
         p.peer,
         p.peer,
         configured_primer(),
+        p.opener,
         &p.noize,
         Duration::from_millis(500),
         1,
@@ -3515,10 +3538,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
                                     }
                                     connect_ip_ok = true;
                                     if let Some(sid) = req_stream {
-                                        let probe = masque::build_dns_probe_packet(p.local_ipv4);
-                                        if let Ok(framed) =
-                                            masque::encode_ip_datagram(sid, &probe)
-                                        {
+                                        if let Ok(framed) = probe(sid) {
                                             let _ = conn.dgram_send(&framed);
                                         }
                                     }
@@ -3541,8 +3561,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
         if connect_ip_ok {
             if last_probe.elapsed() >= Duration::from_millis(700) {
                 if let Some(sid) = req_stream {
-                    let probe = masque::build_dns_probe_packet(p.local_ipv4);
-                    if let Ok(framed) = masque::encode_ip_datagram(sid, &probe) {
+                    if let Ok(framed) = probe(sid) {
                         let _ = conn.dgram_send(&framed);
                     }
                 }
@@ -3573,8 +3592,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
                                         .unwrap_or_else(|| start.elapsed());
                                     return Ok(rtt);
                                 }
-                                let probe = masque::build_dns_probe_packet(p.local_ipv4);
-                                if let Ok(framed) = masque::encode_ip_datagram(sid, &probe) {
+                                if let Ok(framed) = probe(sid) {
                                     let _ = conn.dgram_send(&framed);
                                 }
                                 last_probe = Instant::now();
@@ -4267,7 +4285,10 @@ mod quic_datapath_tests {
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
             quiet: true,
             max_datagram: MAX_DATAGRAM_SIZE,
-            version_bait: true,
+            opener: Opener {
+                stun: false,
+                quic_v2: true,
+            },
         }
     }
 
@@ -5392,7 +5413,7 @@ mod quic_datapath_tests {
         assert_eq!(
             crate::cli::parse_args(vec![
                 "--quic-primer".into(),
-                "stun".into(),
+                "off".into(),
                 "--no-quic-v2".into(),
                 "--quic-migrate-secs".into(),
                 u64::MAX.to_string(),
@@ -5401,6 +5422,7 @@ mod quic_datapath_tests {
             crate::cli::Parsed::Run
         );
         assert_eq!(configured_primer(), QuicPrimer::Off);
+        assert!(!crate::opener::current().expect("opener").quic_v2);
         assert_eq!(
             configured_migrate_interval(),
             Some(Duration::from_secs(MAX_MIGRATE_SECS))
@@ -5455,7 +5477,7 @@ mod quic_datapath_tests {
         coalesced.extend_from_slice(&tail);
         expected.push(tail);
 
-        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE);
+        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE, Opener::NONE);
         pacer.gso_buf.extend_from_slice(&coalesced);
         assert!(
             pacer
@@ -5511,7 +5533,7 @@ mod quic_datapath_tests {
 
     #[test]
     fn paced_tx_schedules_future_wakeup_and_clears_on_migration() {
-        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE);
+        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE, Opener::NONE);
         let now = Instant::now();
         assert_eq!(pacer.next_wakeup(now), None);
         pacer.deferred = Some(DeferredTx {
@@ -5528,7 +5550,7 @@ mod quic_datapath_tests {
 
     #[test]
     fn paced_tx_preserves_retry_queue_and_schedules_enobufs_wakeup() {
-        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE);
+        let mut pacer = PacedTx::new(MAX_DATAGRAM_SIZE, Opener::NONE);
         let to: SocketAddr = "127.0.0.1:4443".parse().unwrap();
         pacer.retry_queue.push_back((to, vec![1u8; 64]));
         pacer.retry_queue.push_back((to, vec![2u8; 64]));
@@ -5657,7 +5679,7 @@ mod quic_datapath_tests {
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
             quiet: true,
             max_datagram: 1147,
-            version_bait: false,
+            opener: Opener::NONE,
         };
         assert_eq!(base.datagram_budget(), MIN_DEGRADED_DATAGRAM_SIZE);
         assert_eq!(base.quic_send_mtu(), MIN_DATAGRAM_SIZE);

@@ -199,7 +199,6 @@ impl Drop for Identity {
         self.access_token.clear();
     }
 }
-
 pub struct MasqueKeyPair {
     pub key_pem: Vec<u8>,
     pub cert_pem: Vec<u8>,

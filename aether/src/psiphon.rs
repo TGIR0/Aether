@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -102,7 +101,7 @@ fn region() -> Option<String> {
         .filter(|value| value.len() == 2 && value.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-fn ready_timeout() -> Duration {
+pub(crate) fn ready_timeout() -> Duration {
     let secs = crate::settings::var("AETHER_PSIPHON_READY_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -257,7 +256,7 @@ pub fn install_hint() -> String {
 
     let looked = search_dirs()
         .iter()
-        .take(4)
+        .take(2)
         .map(|dir| dir.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
@@ -265,9 +264,9 @@ pub fn install_hint() -> String {
     format!(
         "psiphon needs the psiphon-tunnel-core console client, and it was not in {looked} or on \
          PATH. every release archive ships it in the pt folder beside the binary, so keep that \
-         folder next to aether instead of moving the binary out on its own. from source run \
-         'bash psiphon-build.sh {goos} {goarch} pt'. point AETHER_PSIPHON_BIN at one you already \
-         have"
+         folder next to aether instead of moving the binary out on its own. from source build it \
+         into that folder with 'bash psiphon-build.sh {goos} {goarch} <folder>'. point \
+         AETHER_PSIPHON_BIN at one you already have"
     )
 }
 
@@ -559,16 +558,16 @@ fn build_config(
     upstream: Option<String>,
     placement: Placement,
 ) -> Result<String> {
-    build_config_with_region(state, socks, http, upstream, placement, None)
+    build_config_in(state, socks, http, upstream, placement, None)
 }
 
-fn build_config_with_region(
+fn build_config_in(
     state: &Path,
     socks: SocketAddr,
     http: Option<SocketAddr>,
     upstream: Option<String>,
     placement: Placement,
-    region_override: Option<&str>,
+    egress: Option<&str>,
 ) -> Result<String> {
     let mut map = serde_json::Map::new();
 
@@ -732,7 +731,7 @@ fn build_config_with_region(
         }
     }
 
-    let chosen_region = region_override
+    let chosen_region = egress
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
         .or_else(region);
@@ -911,6 +910,10 @@ pub struct Running {
 }
 
 impl Running {
+    pub(crate) fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     pub async fn wait(&mut self) -> Result<()> {
         let status = self.child.wait().await.map_err(PsiphonError::Io)?;
         Err(PsiphonError::Stopped(status).into())
@@ -989,32 +992,32 @@ pub async fn start(
     upstream: Option<String>,
     placement: Placement,
 ) -> Result<Running> {
-    start_inner(state, socks, http, upstream, placement, None).await
+    start_in(state, socks, http, upstream, placement, None).await
 }
 
 pub(crate) async fn start_for_region(
     state: &Path,
     upstream: Option<String>,
-    region_code: &str,
+    region: &str,
 ) -> Result<Running> {
-    start_inner(
+    start_in(
         state,
         BEHIND_HELD,
         None,
         upstream,
         Placement::BehindHeld,
-        Some(region_code),
+        Some(region),
     )
     .await
 }
 
-async fn start_inner(
+async fn start_in(
     state: &Path,
     socks: SocketAddr,
     http: Option<SocketAddr>,
     upstream: Option<String>,
     placement: Placement,
-    region_override: Option<&str>,
+    egress: Option<&str>,
 ) -> Result<Running> {
     let exe = binary().ok_or_else(|| PsiphonError::NotInstalled(install_hint()))?;
 
@@ -1023,8 +1026,7 @@ async fn start_inner(
         error,
     })?;
 
-    let config =
-        build_config_with_region(state, socks, http, upstream, placement, region_override)?;
+    let config = build_config_in(state, socks, http, upstream, placement, egress)?;
     let config_path = state.join("aether-psiphon.json");
     // The config can carry the password of the upstream proxy.
     crate::config::write_private_file(&config_path, &config)
@@ -1056,7 +1058,7 @@ async fn start_inner(
         command.pre_exec(move || {
             if libc::prctl(
                 libc::PR_SET_PDEATHSIG,
-                libc::SIGTERM as libc::c_ulong,
+                libc::SIGKILL as libc::c_ulong,
                 0 as libc::c_ulong,
                 0 as libc::c_ulong,
                 0 as libc::c_ulong,
@@ -1103,7 +1105,7 @@ async fn start_inner(
     let mut socks_port: Option<u16> = None;
     let mut http_port: Option<u16> = None;
     let mut tunnelled = false;
-    let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(3);
+    let mut early_output = EarlyOutput::default();
 
     let deadline = tokio::time::Instant::now() + ready_timeout();
 
@@ -1116,7 +1118,7 @@ async fn start_inner(
                     .await
                     .ok()
                     .and_then(|r| r.ok());
-                let detail = format_early_exit_detail(status, &stderr_tail);
+                let detail = format_early_exit_detail(status, &early_output.lines());
                 if !detail.is_empty() {
                     log::warn!("[-] psiphon exited before ready{detail}");
                 }
@@ -1129,14 +1131,7 @@ async fn start_inner(
             Ok(notice) => notice,
             Err(_) => {
                 log::debug!("[psiphon] {line}");
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    if stderr_tail.len() == 3 {
-                        stderr_tail.pop_front();
-                    }
-                    let capped: String = trimmed.chars().take(240).collect();
-                    stderr_tail.push_back(capped);
-                }
+                early_output.note(&line);
                 continue;
             }
         };
@@ -1201,17 +1196,42 @@ async fn start_inner(
     })
 }
 
-fn format_early_exit_detail(
-    status: Option<std::process::ExitStatus>,
-    stderr_tail: &VecDeque<String>,
-) -> String {
+#[derive(Default)]
+struct EarlyOutput {
+    first: Vec<String>,
+    last: Option<String>,
+}
+
+impl EarlyOutput {
+    fn note(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let capped: String = line.chars().take(240).collect();
+        if self.first.len() < 2 {
+            self.first.push(capped);
+        } else {
+            self.last = Some(capped);
+        }
+    }
+
+    fn lines(&self) -> Vec<&str> {
+        self.first
+            .iter()
+            .map(String::as_str)
+            .chain(self.last.as_deref())
+            .collect()
+    }
+}
+
+fn format_early_exit_detail(status: Option<std::process::ExitStatus>, lines: &[&str]) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(s) = status {
         parts.push(s.to_string());
     }
-    if !stderr_tail.is_empty() {
-        let joined: Vec<&str> = stderr_tail.iter().map(String::as_str).collect();
-        parts.push(joined.join(" | "));
+    if !lines.is_empty() {
+        parts.push(lines.join(" | "));
     }
     if parts.is_empty() {
         String::new()
@@ -1262,7 +1282,7 @@ pub async fn run_only(
     announce(running.socks, "psiphon");
     let _ready = crate::control::ReadyGuard::acquire();
 
-    relay_to(running, listen, listener, http).await
+    relay_to(running, listen, listener, http, crate::socks::Count::Here).await
 }
 
 pub async fn run_chain(through: SocketAddr, state: PathBuf) -> Result<()> {
@@ -1292,7 +1312,14 @@ pub async fn run_chain(through: SocketAddr, state: PathBuf) -> Result<()> {
     log::info!("[+] psiphon is ready; {listen} leaves through psiphon, carried by the tunnel");
     announce(running.socks, "psiphon through the tunnel");
 
-    relay_to(running, listen, socks_listener, http).await
+    relay_to(
+        running,
+        listen,
+        socks_listener,
+        http,
+        crate::socks::Count::FurtherOn,
+    )
+    .await
 }
 
 /// Binds Psiphon's http proxy when one is asked for, with --psiphon-http, to be held for it: the
@@ -1316,14 +1343,48 @@ async fn relay_to(
     listen: SocketAddr,
     socks_listener: tokio::net::TcpListener,
     http: Option<(SocketAddr, tokio::net::TcpListener)>,
+    count: crate::socks::Count,
 ) -> Result<()> {
-    let socks_relay = crate::socks::forward(socks_listener, "psiphon socks5", running.socks);
+    let routed = crate::socks::routes_given();
+    let through = crate::upstream::Upstream::parse(&format!("socks5://{}", running.socks))?;
+    let connector = move |host: String, port: u16| {
+        let through = through.clone();
+        async move {
+            through
+                .connect_host(&host, port)
+                .await
+                .map_err(std::io::Error::other)
+        }
+    };
+    let behind_socks = running.socks;
+    let http_connector = connector.clone();
+    let socks_relay = async move {
+        if routed {
+            crate::socks::serve_connector(socks_listener, "psiphon socks5", true, count, connector)
+                .await
+        } else {
+            crate::socks::forward(socks_listener, "psiphon socks5", behind_socks, count).await
+        }
+    };
     let behind_http = running.http;
     let http_relay = async {
         match (http, behind_http) {
+            (Some((address, listener)), _) if routed => {
+                if let Err(e) = crate::socks::serve_http_connector(
+                    listener,
+                    "psiphon http proxy",
+                    count,
+                    http_connector,
+                )
+                .await
+                {
+                    log::error!("[-] psiphon's http proxy on {address} stopped: {e}");
+                }
+            }
             (Some((address, listener)), Some(behind)) if behind.port() != 0 => {
                 log::info!("[+] psiphon http proxy on {address}");
-                if let Err(e) = crate::socks::forward(listener, "psiphon http proxy", behind).await
+                if let Err(e) =
+                    crate::socks::forward(listener, "psiphon http proxy", behind, count).await
                 {
                     log::error!("[-] psiphon's http proxy on {address} stopped: {e}");
                 }
@@ -1952,20 +2013,41 @@ mod tests {
 
     #[test]
     fn early_exit_detail_surfaces_stderr_lines_and_handles_empty() {
-        let mut tail = VecDeque::new();
-        assert_eq!(format_early_exit_detail(None, &tail), "");
+        assert_eq!(format_early_exit_detail(None, &[]), "");
 
-        tail.push_back(
-            r#"error: "/data/data/com.termux/files/usr/bin/pt/psiphon-tunnel-core" has unexpected e_type: 2"#
-                .to_string(),
+        let mut output = EarlyOutput::default();
+        output.note(
+            r#"error: "/data/data/com.termux/files/usr/bin/pt/psiphon-tunnel-core" has unexpected e_type: 2"#,
         );
-        let detail = format_early_exit_detail(None, &tail);
+        let detail = format_early_exit_detail(None, &output.lines());
         assert!(detail.contains("unexpected e_type: 2"), "{detail}");
         let err = PsiphonError::StoppedBeforeReady { detail };
         assert!(
             err.to_string()
                 .starts_with("psiphon stopped before it was ready: "),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_go_panic_keeps_its_first_line_and_the_last() {
+        let mut output = EarlyOutput::default();
+        for line in [
+            "panic: psiphon-tls: ConnectionState layout mismatch",
+            "",
+            "goroutine 1 [running]:",
+            "github.com/Psiphon-Labs/psiphon-tls.init.0()",
+            "\t/src/unsafe.go:44 +0x1d",
+        ] {
+            output.note(line);
+        }
+        assert_eq!(
+            output.lines(),
+            vec![
+                "panic: psiphon-tls: ConnectionState layout mismatch",
+                "goroutine 1 [running]:",
+                "/src/unsafe.go:44 +0x1d",
+            ]
         );
     }
 
