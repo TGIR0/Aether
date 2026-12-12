@@ -38,7 +38,7 @@ Ready-to-run starter scripts live in [`scripts/start/`](scripts/start/) and are 
 | **Linux (x86_64 glibc)** | `aether-linux-x86_64.tar.gz` | [`start-linux.sh`](scripts/start/start-linux.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
 | **macOS (Apple Silicon / Intel)** | `aether-macos-arm64.tar.gz` / `aether-macos-x86_64.tar.gz` | [`start-macos.sh`](scripts/start/start-macos.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
 | **Android (Termux + SDK v2)** | `aether-android-arm64.tar.gz` / `armv7` / `x86_64` | [`start-android-termux.sh`](scripts/start/start-android-termux.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
-| **OpenWrt / Static Linux (musl)** | `aether-linux-aarch64-musl.tar.gz` / `x86_64-musl` | [`start-openwrt.sh`](scripts/start/start-openwrt.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
+| **OpenWrt / Static Linux (musl)** | `aether-linux-aarch64-musl.tar.gz` / `armv7-musl` / `x86_64-musl` | [`start-openwrt.sh`](scripts/start/start-openwrt.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
 | **Docker** | Build via `Dockerfile` | [`start-docker.sh`](scripts/start/start-docker.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
 
 ### 1. Windows

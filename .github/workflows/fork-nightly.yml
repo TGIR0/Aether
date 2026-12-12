@@ -360,12 +360,23 @@ jobs:
             target: x86_64-unknown-linux-musl
             cross_prefix: x86_64-unknown-linux-musl
             goarch: amd64
+            goarm: ""
+            rustflags: ""
             archive: aether-linux-x86_64-musl.tar.gz
           - arch: aarch64
             target: aarch64-unknown-linux-musl
             cross_prefix: aarch64-unknown-linux-musl
             goarch: arm64
+            goarm: ""
+            rustflags: ""
             archive: aether-linux-aarch64-musl.tar.gz
+          - arch: armv7
+            target: armv7-unknown-linux-musleabihf
+            cross_prefix: armv7-unknown-linux-musleabihf
+            goarch: arm
+            goarm: "7"
+            rustflags: "--cfg libc_unstable_musl_v1_2_3"
+            archive: aether-linux-armv7-musl.tar.gz
     env:
       RUST_LIBC_UNSTABLE_MUSL_V1_2_3: "1"
     defaults:
@@ -425,8 +436,8 @@ jobs:
       - name: Build transports (cache miss only)
         if: steps.pt-cache.outputs.cache-hit != 'true'
         run: |
-          bash ../pt-build.sh linux ${{ matrix.goarch }} "$PWD/pt" "" "$PWD/LICENSES"
-          bash ../psiphon-build.sh linux ${{ matrix.goarch }} "$PWD/pt" "" "$PWD/LICENSES"
+          bash ../pt-build.sh linux ${{ matrix.goarch }} "$PWD/pt" "${{ matrix.goarm }}" "$PWD/LICENSES"
+          bash ../psiphon-build.sh linux ${{ matrix.goarch }} "$PWD/pt" "${{ matrix.goarm }}" "$PWD/LICENSES"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: aether
@@ -435,6 +446,7 @@ jobs:
       - name: Build static musl binary
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'fast' }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           if [ "$BUILD_PROFILE" = "fast" ]; then
             export CARGO_PROFILE_RELEASE_OPT_LEVEL=2

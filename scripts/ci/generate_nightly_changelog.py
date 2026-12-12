@@ -263,7 +263,7 @@ Each platform archive already bundles its ready-to-run starter script (also atta
 | **Linux (x86_64 glibc)** | `aether-linux-x86_64.tar.gz` | `start-linux.sh` |
 | **macOS (Apple Silicon / Intel)** | `aether-macos-arm64.tar.gz`, `aether-macos-x86_64.tar.gz` | `start-macos.sh` |
 | **Android (Termux + C-ABI SDK v2)** | `aether-android-arm64.tar.gz`, `aether-android-armv7.tar.gz`, `aether-android-x86_64.tar.gz` | `start-android-termux.sh` |
-| **OpenWrt / Static Linux (musl)** | `aether-linux-aarch64-musl.tar.gz`, `aether-linux-x86_64-musl.tar.gz` | `start-openwrt.sh` |
+| **OpenWrt / Static Linux (musl)** | `aether-linux-aarch64-musl.tar.gz`, `aether-linux-armv7-musl.tar.gz`, `aether-linux-x86_64-musl.tar.gz` | `start-openwrt.sh` |
 | **Docker** | Build from repo `Dockerfile` | `start-docker.sh` |
 
 Full history: [`CHANGELOG.nightly.md`](https://github.com/TGIR0/Aether/blob/main/CHANGELOG.nightly.md). Verify downloads against `SHA256SUMS.txt` before running.

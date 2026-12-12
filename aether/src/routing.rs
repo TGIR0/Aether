@@ -727,9 +727,36 @@ impl RuleSet {
 }
 
 fn parse_list(raw: &str) -> Vec<Matcher> {
-    raw.split(['\n', ',', ';'])
-        .filter_map(Matcher::parse)
-        .collect()
+    let mut out = Vec::new();
+    for segment in raw.split(['\n', ';']) {
+        let mut rest = segment.trim();
+        while !rest.is_empty() {
+            if is_regexp_entry(rest) {
+                // Commas are valid regexp syntax (e.g. `{2,4}` or literal `,`), so a
+                // regexp entry owns the rest of its line or `;`-delimited segment.
+                out.extend(Matcher::parse(rest));
+                break;
+            }
+            match rest.split_once(',') {
+                Some((head, tail)) => {
+                    out.extend(Matcher::parse(head));
+                    rest = tail.trim();
+                }
+                None => {
+                    out.extend(Matcher::parse(rest));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_regexp_entry(entry: &str) -> bool {
+    entry.split_once(':').is_some_and(|(kind, _)| {
+        let kind = kind.trim();
+        kind.eq_ignore_ascii_case("regexp") || kind.eq_ignore_ascii_case("regex")
+    })
 }
 
 fn push_list(target: &mut String, extra: &str) {
@@ -1216,6 +1243,34 @@ mod tests {
                 Some(TransportProto::Tcp),
             ),
             Action::Direct
+        );
+    }
+
+    #[test]
+    fn regexp_rules_preserve_commas_on_line_and_semicolon_segments() {
+        let rules = RuleSet::parse(
+            "ads.example,regexp:^ad[0-9]{2,4}\\.example$;regexp:^tracker,inc\\.example$",
+            "regexp:^(bank|shop)[0-9]{1,2}\\.example$",
+        );
+        assert_eq!(
+            rules.decide(Host::Domain("ads.example"), 443),
+            Action::Block
+        );
+        assert_eq!(
+            rules.decide(Host::Domain("ad123.example"), 443),
+            Action::Block
+        );
+        assert_eq!(
+            rules.decide(Host::Domain("tracker,inc.example"), 443),
+            Action::Block
+        );
+        assert_eq!(
+            rules.decide(Host::Domain("bank7.example"), 443),
+            Action::Direct
+        );
+        assert_eq!(
+            rules.decide(Host::Domain("ad1.example"), 443),
+            Action::Proxy
         );
     }
 }
