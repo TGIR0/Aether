@@ -2,7 +2,7 @@
 
 ![Aether](Docs/Aether_ar.png)
 
-**[🇬🇧 English README](README.md)** · **[دانلود بیلدهای آزمایشی Nightly](https://github.com/TGIR0/Aether/releases/tag/nightly)** · **[اسکریپت‌های استارت تمام دستگاه‌ها](scripts/start/)** · **[مستندات SDK v2](Docs/SDK.md)** · **[راهنمای کامل](Docs/DOCS.fa.md)** · **[امنیت](SECURITY.md)**
+**[🇬🇧 English README](README.md)** · **[دانلود بیلدهای آزمایشی Nightly](https://github.com/TGIR0/Aether/releases/tag/nightly)** · **[تغییرات نسخه‌ها (Changelog)](CHANGELOG.nightly.md)** · **[اسکریپت‌های استارت تمام دستگاه‌ها](scripts/start/)** · **[مستندات SDK v2](Docs/SDK.md)** · **[راهنمای کامل](Docs/DOCS.fa.md)** · **[امنیت](SECURITY.md)**
 
 > [!CAUTION]
 > **هشدار مهم — فورک توسعه‌ای و بیلدهای آزمایشی (`nightly`)**

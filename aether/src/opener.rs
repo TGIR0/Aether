@@ -1,7 +1,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use rand::{Rng, RngExt};
 use tokio::net::UdpSocket;
@@ -60,20 +60,20 @@ const FORGOTTEN_AFTER: Duration = Duration::from_secs(15);
 
 pub(crate) struct KeptOpen {
     opener: Opener,
-    last_sent: SystemTime,
+    last_sent: Instant,
 }
 
 impl KeptOpen {
     pub(crate) fn new(opener: Opener) -> Self {
         Self {
             opener,
-            last_sent: SystemTime::now(),
+            last_sent: Instant::now(),
         }
     }
 
     pub(crate) async fn before_packet(&mut self, sock: &UdpSocket, target: SocketAddr) {
-        let now = SystemTime::now();
-        let idle = now.duration_since(self.last_sent).unwrap_or_default();
+        let now = Instant::now();
+        let idle = now.saturating_duration_since(self.last_sent);
         self.last_sent = now;
         if idle >= FORGOTTEN_AFTER {
             self.opener.send_stun(sock, target).await;

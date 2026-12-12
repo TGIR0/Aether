@@ -2,7 +2,7 @@
 
 ![Aether](Docs/Aether_ar.png)
 
-**[فارسی (Persian README)](README.fa.md)** · **[Nightly Releases (Experimental)](https://github.com/TGIR0/Aether/releases/tag/nightly)** · **[Starter Scripts](scripts/start/)** · **[SDK v2 & C-ABI](Docs/SDK.md)** · **[Full Guide (EN)](Docs/DOCS.en.md)** · **[راهنمای کامل (FA)](Docs/DOCS.fa.md)** · **[Security](SECURITY.md)**
+**[فارسی (Persian README)](README.fa.md)** · **[Nightly Releases (Experimental)](https://github.com/TGIR0/Aether/releases/tag/nightly)** · **[Nightly Changelog](CHANGELOG.nightly.md)** · **[Starter Scripts](scripts/start/)** · **[SDK v2 & C-ABI](Docs/SDK.md)** · **[Full Guide (EN)](Docs/DOCS.en.md)** · **[راهنمای کامل (FA)](Docs/DOCS.fa.md)** · **[Security](SECURITY.md)**
 
 > [!CAUTION]
 > **Experimental Fork & Nightly Builds (`nightly` tag)**

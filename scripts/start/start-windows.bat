@@ -32,9 +32,6 @@ if not defined AETHER_MASQUE_SNI set "AETHER_MASQUE_SNI=www.cloudflare.com"
 if not defined AETHER_OPENER set "AETHER_OPENER=auto"
 if not defined AETHER_NOIZE set "AETHER_NOIZE=off"
 if not defined AETHER_TLS_PROFILE set "AETHER_TLS_PROFILE=chrome"
-rem Workaround: Cloudflare MASQUE mTLS never resumes QUIC (resumed=false), and re-offering
-rem the 1307B cached ticket bloats PQ ClientHello to 3 Initial packets and stalls H3.
-if not defined AETHER_DISABLE_SESSION_TICKET set "AETHER_DISABLE_SESSION_TICKET=1"
 if not defined AETHER_HEALTH_PROBE_SECS set "AETHER_HEALTH_PROBE_SECS=20"
 if not defined AETHER_HEALTH_PROBE_FAILS set "AETHER_HEALTH_PROBE_FAILS=2"
 if not defined AETHER_PERF_PROFILE set "AETHER_PERF_PROFILE=auto"
