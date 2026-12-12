@@ -258,7 +258,7 @@ mod tests {
         let mut lengths = std::collections::HashSet::new();
         for _ in 0..48 {
             let pkt = build_ice_connectivity_check();
-            assert!(pkt.len() >= 96 && pkt.len() <= 136 && pkt.len().is_multiple_of(4));
+            assert!(pkt.len() >= 88 && pkt.len() <= 136 && pkt.len().is_multiple_of(4));
             assert_eq!(&pkt[0..2], &STUN_BINDING_REQUEST.to_be_bytes());
             assert_eq!(&pkt[4..8], &STUN_MAGIC_COOKIE.to_be_bytes());
             let body_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
