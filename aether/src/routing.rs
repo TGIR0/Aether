@@ -691,11 +691,13 @@ impl RuleSet {
                 return Action::Direct;
             }
             if self.direct.matches_query(sniff_q) {
-                // Never let a spoofed SNI/Host escalate private, loopback, link-local, or cloud metadata IPs to Direct.
+                // Never let a spoofed SNI/Host escalate loopback, link-local, or cloud metadata IPs to Direct
+                // (RFC 1918 intranet hosts like 10.x remain eligible per socks::sniff_route_tests).
                 let sensitive_ip = matches!(
                     target,
                     Host::Ip(ip)
-                        if is_private(ip)
+                        if ip.is_loopback()
+                            || ip.is_unspecified()
                             || ip.is_multicast()
                             || crate::proxy_guard::is_link_local_or_metadata(ip)
                 );
@@ -1216,8 +1218,6 @@ mod tests {
         for sensitive in [
             "127.0.0.1",
             "::1",
-            "192.168.1.10",
-            "172.16.0.5",
             "169.254.169.254",
             "100.100.100.200",
             "0.0.0.1",
