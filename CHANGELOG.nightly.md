@@ -3,6 +3,16 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.12-34a324d (2026-12-12 22:17:40 UTC)
+_Changes since `nightly-2026.12.12-55aef28` (sanitized automatic changelog):_
+
+### Features
+- `34a324d` feat(handoff,nat64): add --handshake-via nat64 and live DE NAT64 prefix
+
+### خلاصه فارسی (`nightly-2026.12.12-34a324d`)
+- مجموع تغییرات سانسورشده در این نسخه: **1** کامیت (قابلیت جدید: 1 · رفع باگ: 0 · بهینه‌سازی: 0 · مستندات/CI: 0).
+- `34a324d`: feat(handoff,nat64): add --handshake-via nat64 and live DE NAT64 prefix
+
 ## nightly-2026.12.12-55aef28 (2026-12-12 21:12:04 UTC)
 _Changes since `nightly-2026.12.12-19846ac` (sanitized automatic changelog):_
 
