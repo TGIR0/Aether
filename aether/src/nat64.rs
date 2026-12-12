@@ -22,6 +22,10 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    pub(crate) fn country(&self) -> Option<&'static str> {
+        self.country
+    }
+
     const fn public(country: &'static str, net: Ipv6Addr) -> Self {
         Self {
             net,
@@ -48,6 +52,10 @@ const PUBLIC: [&[Prefix]; 3] = [
     &[
         Prefix::public("NL", Ipv6Addr::new(0x2a00, 0x1098, 0x2b, 0, 0, 1, 0, 0)),
         Prefix::public("GB", Ipv6Addr::new(0x2a00, 0x1098, 0x2c, 0, 0, 5, 0, 0)),
+        Prefix::public(
+            "DE",
+            Ipv6Addr::new(0x2a01, 0x4f8, 0xc2c, 0x123f, 0x64, 5, 0, 0),
+        ),
     ],
     &[Prefix::public(
         "FI",
@@ -57,6 +65,25 @@ const PUBLIC: [&[Prefix]; 3] = [
         Prefix::public("US", Ipv6Addr::new(0x2602, 0xfc59, 0x11, 0x64, 0, 0, 0, 0)),
         Prefix::public("US", Ipv6Addr::new(0x2602, 0xfc59, 0xb0, 0x64, 0, 0, 0, 0)),
     ],
+];
+
+/// NAT64 gateways ordered for `--handshake-via nat64` (DE first for FRA PoP
+/// co-location, followed by NL, FI, GB).
+const FOR_HANDSHAKE: [Prefix; 5] = [
+    Prefix::public(
+        "DE",
+        Ipv6Addr::new(0x2a01, 0x4f8, 0xc2c, 0x123f, 0x64, 5, 0, 0),
+    ),
+    Prefix::public(
+        "DE",
+        Ipv6Addr::new(0x2001, 0x67c, 0x2960, 0x6464, 0, 0, 0, 0),
+    ),
+    Prefix::public("NL", Ipv6Addr::new(0x2a00, 0x1098, 0x2b, 0, 0, 1, 0, 0)),
+    Prefix::public(
+        "FI",
+        Ipv6Addr::new(0x2a01, 0x4f9, 0xc010, 0x3f02, 0x64, 0, 0, 0),
+    ),
+    Prefix::public("GB", Ipv6Addr::new(0x2a00, 0x1098, 0x2c, 0, 0, 5, 0, 0)),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,8 +153,51 @@ fn country_of(net: Ipv6Addr) -> Option<&'static str> {
         .iter()
         .copied()
         .flatten()
+        .chain(FOR_HANDSHAKE.iter())
         .find(|prefix| prefix.net == net)
         .and_then(|prefix| prefix.country)
+}
+
+pub(crate) fn for_handshake(spec: &str) -> Result<Vec<Prefix>> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
+        return Ok(FOR_HANDSHAKE.to_vec());
+    }
+    let mut picked: Vec<Prefix> = Vec::new();
+    for item in spec.split(',').map(str::trim) {
+        let named: Vec<Prefix> = if item.len() == 2 && item.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            let country = item.to_ascii_uppercase();
+            let there: Vec<Prefix> = FOR_HANDSHAKE
+                .iter()
+                .copied()
+                .filter(|prefix| prefix.country == Some(country.as_str()))
+                .collect();
+            if there.is_empty() {
+                let mut known: Vec<&str> = FOR_HANDSHAKE.iter().filter_map(|p| p.country).collect();
+                known.dedup();
+                return Err(Nat64Error::NoneThere {
+                    country,
+                    known: known.join(", "),
+                }
+                .into());
+            }
+            there
+        } else {
+            let net = parse_prefix(item)
+                .ok_or_else(|| AetherError::from(Nat64Error::BadSetting(item.to_string())))?;
+            vec![Prefix {
+                net,
+                country: country_of(net),
+            }]
+        };
+        for prefix in named {
+            if !picked.iter().any(|known| known.net == prefix.net) {
+                picked.push(prefix);
+            }
+        }
+    }
+    Ok(picked)
 }
 
 fn parse_prefix(text: &str) -> Option<Ipv6Addr> {

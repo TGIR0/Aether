@@ -553,13 +553,18 @@ async fn open_ephemeral_region_proxy(
             ech_config_list: cfg.ech_config_list.clone(),
             noize: cfg.noize.clone(),
             local_ipv4: cfg.local_ipv4,
+            local_ipv6: cfg.local_ipv6.clone(),
             quiet: true,
             max_datagram: cfg.max_datagram,
             opener: crate::opener::Opener::NONE,
         };
+        let ipv6 = match cfg.local_ipv6.trim() {
+            "" => "2606:4700:110::2/128",
+            own => own,
+        };
         let stack = crate::netstack::spawn(
             &format!("{}/32", cfg.local_ipv4),
-            "2606:4700:110::2/128",
+            ipv6,
             1280,
             inbound_rx,
             outbound_tx,
@@ -1842,6 +1847,7 @@ mod tests {
             ech_config_list: None,
             noize: crate::noize::NoizeConfig::off(),
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
+            local_ipv6: String::new(),
             quiet: true,
             max_datagram: 1350,
             opener: crate::opener::Opener::NONE,
@@ -2108,6 +2114,7 @@ mod tests {
             ech_config_list: None,
             noize: crate::noize::NoizeConfig::off(),
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
+            local_ipv6: String::new(),
             quiet: true,
             max_datagram: 1350,
             opener: crate::opener::Opener::NONE,
@@ -2161,6 +2168,7 @@ mod tests {
             ech_config_list: None,
             noize: crate::noize::NoizeConfig::off(),
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
+            local_ipv6: String::new(),
             quiet: true,
             max_datagram: 1350,
             opener: crate::opener::Opener {

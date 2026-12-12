@@ -135,7 +135,7 @@ Protocol:
   --gool-peer <ip:port>    the wireguard endpoint gool dials inside the tunnel
                            (default: the one its registration names, port 2408)
   --nat64 <spec>           how gool and mim reach their inner hop. auto (default)
-                           goes through a public NAT64 in NL, GB, FI or US,
+                           goes through a public NAT64 in DE, NL, GB, FI or US,
                            whichever --exit-loc accepts, and dials directly
                            when none answers or with --handshake-via. A
                            country, or a list such as NL,GB, uses only the
@@ -222,16 +222,18 @@ Out-of-band QUIC bootstrap:
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
   --h3, --quic             use HTTP/3 (QUIC), without asking
-  --handshake-via <CC|url> make the HTTP/3 handshake through a helper abroad,
+  --handshake-via <CC|url|nat64>
+                           make the HTTP/3 handshake through a helper abroad,
                            then move the connection over to this line: the
                            exit stays where the helper is, and the traffic
                            goes direct at full speed. A two-letter region such
                            as DE starts psiphon there; a socks5:// or http://
-                           URL uses that proxy. The helper has to reach the
-                           Cloudflare node this line reaches (from Iran, DE
-                           does). --exit-loc defaults to the region. It moves
-                           the outer hop of --gool and --mim too, so their
-                           exit follows. Not with --h2 or -6
+                           URL uses that proxy; nat64 or nat64:DE,NL needs no
+                           helper and dials through a public NAT64. The helper
+                           has to reach the Cloudflare node this line reaches
+                           (from Iran, DE does). --exit-loc defaults to the
+                           region. It moves the outer hop of --gool and --mim
+                           too, so their exit follows. Not with --h2 or -6
   --opener <what>          what goes ahead of every HTTP/3 handshake. Some
                            networks, Iran's among them, cut a UDP flow they do
                            not recognise after a dozen packets, and let one

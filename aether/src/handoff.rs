@@ -101,10 +101,14 @@ fn spawn_direct_reader(
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandoffError {
-    #[error("--handshake-via: {0} is neither a two-letter region such as DE nor a socks5:// or http:// proxy")]
+    #[error("--handshake-via: {0} is neither a two-letter region such as DE, nor nat64, nor a socks5:// or http:// proxy")]
     BadValue(String),
     #[error("--handshake-via: the proxy URL could not be read")]
     BadProxy,
+    #[error("--handshake-via nat64: takes countries such as DE,NL,FI,GB or IPv6 /96 prefixes, not '{0}'")]
+    BadNat64(String),
+    #[error("--handshake-via nat64: none of the configured NAT64 gateways are accepted by --exit-loc")]
+    NoMatchingNat64,
     #[error("--handshake-via hands an HTTP/3 connection over to this line, so it does not work with --h2, --tor-reverse or --psiphon-reverse")]
     NeedsHttp3,
     #[error("--handshake-via hands an HTTP/3 connection over to this line, and {0} has none; use it with --masque, --gool or --mim")]
@@ -123,6 +127,7 @@ pub enum HandoffError {
 pub(crate) enum Via {
     Region(String),
     Proxy(String),
+    Nat64(Vec<crate::nat64::Prefix>),
 }
 
 impl std::fmt::Display for Via {
@@ -130,6 +135,7 @@ impl std::fmt::Display for Via {
         match self {
             Via::Region(code) => f.write_str(code),
             Via::Proxy(_) => f.write_str("the proxy"),
+            Via::Nat64(_) => f.write_str("a NAT64"),
         }
     }
 }
@@ -138,6 +144,12 @@ fn parse(value: &str) -> std::result::Result<Option<Via>, HandoffError> {
     let value = value.trim();
     if value.is_empty() {
         return Ok(None);
+    }
+    let (word, spec) = value.split_once(':').unwrap_or((value, ""));
+    if word.eq_ignore_ascii_case("nat64") && !spec.starts_with("//") {
+        return crate::nat64::for_handshake(spec)
+            .map(|prefixes| Some(Via::Nat64(prefixes)))
+            .map_err(|_| HandoffError::BadNat64(spec.to_string()));
     }
     if value.len() == 2 && value.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Ok(Some(Via::Region(value.to_ascii_uppercase())));
@@ -168,7 +180,7 @@ pub(crate) fn takes(peer: &SocketAddr) -> bool {
 pub(crate) fn startup_budget(default: Duration) -> Duration {
     let helper = match via() {
         Some(Via::Region(_)) => crate::psiphon::ready_timeout(),
-        Some(Via::Proxy(_)) => Duration::ZERO,
+        Some(Via::Proxy(_) | Via::Nat64(_)) => Duration::ZERO,
         None => return default,
     };
     default.max(helper + BOOTSTRAP_BUDGET) + backoff()
@@ -247,6 +259,7 @@ impl Helper {
 
 struct Carrier {
     url: String,
+    stack: crate::netstack::StackHandle,
     tunnel: tokio::task::AbortHandle,
     _ctrl: mpsc::Sender<Control>,
     _tasks: crate::relay::TaskGuard,
@@ -286,6 +299,7 @@ pub(crate) async fn exit_refused() {
     if via().is_some() {
         let before = BEFORE_THE_MOVE.load(Ordering::Relaxed);
         FAILURES.store(before.saturating_add(1), Ordering::Relaxed);
+        *LAST_BOOTSTRAP.lock() = None;
         helper_slot().lock().await.take();
     }
 }
@@ -444,6 +458,7 @@ async fn bind_direct_udp(peer: SocketAddr) -> Result<UdpSocket> {
 }
 
 struct BootstrapH2 {
+    _carrier: Option<Carrier>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
     inbound_rx: mpsc::Receiver<Vec<u8>>,
     ctrl_tx: mpsc::Sender<Control>,
@@ -483,13 +498,18 @@ async fn open_carrier(cfg: &TunnelConfig) -> Result<Carrier> {
         ech_config_list: cfg.ech_config_list.clone(),
         noize: cfg.noize.clone(),
         local_ipv4: cfg.local_ipv4,
+        local_ipv6: cfg.local_ipv6.clone(),
         quiet: true,
         max_datagram: cfg.max_datagram,
         opener: cfg.opener,
     };
+    let ipv6 = match cfg.local_ipv6.trim() {
+        "" => "2606:4700:110::2/128",
+        own => own,
+    };
     let stack = crate::netstack::spawn(
         &format!("{}/32", cfg.local_ipv4),
-        "2606:4700:110::2/128",
+        ipv6,
         1280,
         inbound_rx,
         outbound_tx,
@@ -537,14 +557,16 @@ async fn open_carrier(cfg: &TunnelConfig) -> Result<Carrier> {
     )
     .await?;
     let outer_addr = listener.local_addr()?;
+    let served = stack.clone();
     let socks_task = crate::context::spawn(async move {
-        if let Err(e) = crate::socks::serve_own(listener, stack).await {
+        if let Err(e) = crate::socks::serve_own(listener, served).await {
             log::warn!("[-] handoff: carrier socks5 listener ended: {e}");
         }
     });
     tasks.push(socks_task.abort_handle());
     Ok(Carrier {
         url: format!("socks5://{outer_addr}"),
+        stack,
         tunnel,
         _ctrl: ctrl_tx,
         _tasks: tasks,
@@ -579,6 +601,9 @@ async fn open_region_helper(cfg: &TunnelConfig, region: &str) -> Result<Helper> 
 
 async fn helper_upstream(cfg: &TunnelConfig, via: &Via) -> Result<Upstream> {
     match via {
+        Via::Nat64(_) => Err(AetherError::Masque(
+            "handoff: a NAT64 is not a helper to dial".into(),
+        )),
         Via::Proxy(raw) => Upstream::parse(raw),
         Via::Region(region) => {
             let mut held = helper_slot().lock().await;
@@ -597,18 +622,126 @@ async fn helper_upstream(cfg: &TunnelConfig, via: &Via) -> Result<Upstream> {
     }
 }
 
-async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2> {
-    let upstream = helper_upstream(cfg, via).await?;
+struct Route {
+    upstream: Option<Upstream>,
+    candidates: Vec<SocketAddr>,
+    carrier: Option<Carrier>,
+}
+
+fn edge_candidates(peer: IpAddr, ports: &[u16]) -> Vec<SocketAddr> {
     let fallback: IpAddr = "162.159.199.2".parse().expect("a static edge");
-    let mut candidates: Vec<SocketAddr> = LAST_BOOTSTRAP.lock().iter().copied().collect();
-    for port in [443u16, 8443, 4443, 8095] {
-        for ip in [cfg.peer.ip(), fallback] {
+    let mut candidates = Vec::new();
+    for &port in ports {
+        for ip in [peer, fallback] {
             let candidate = SocketAddr::new(ip, port);
             if !candidates.contains(&candidate) {
                 candidates.push(candidate);
             }
         }
     }
+    candidates
+}
+
+fn nat64_candidates(
+    prefixes: &[crate::nat64::Prefix],
+    peer: Ipv4Addr,
+    turn: usize,
+) -> Vec<SocketAddr> {
+    let mut prefixes = prefixes.to_vec();
+    if !prefixes.is_empty() {
+        let len = prefixes.len();
+        prefixes.rotate_left(turn % len);
+    }
+    let edges = edge_candidates(IpAddr::V4(peer), &[443]);
+    prefixes
+        .iter()
+        .flat_map(|prefix| {
+            edges.iter().filter_map(|edge| match edge.ip() {
+                IpAddr::V4(ip) => Some(SocketAddr::new(IpAddr::V6(prefix.embed(ip)), edge.port())),
+                IpAddr::V6(_) => None,
+            })
+        })
+        .collect()
+}
+
+fn promote_last_bootstrap(last: Option<SocketAddr>, mut planned: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if let Some(saved) = last {
+        if let Some(pos) = planned.iter().position(|&c| c == saved) {
+            let item = planned.remove(pos);
+            planned.insert(0, item);
+        }
+    }
+    planned
+}
+
+async fn answering_nat64(
+    stack: &crate::netstack::StackHandle,
+    prefixes: Vec<crate::nat64::Prefix>,
+) -> Vec<crate::nat64::Prefix> {
+    let probes = prefixes
+        .iter()
+        .map(|prefix| crate::nat64::answers(stack, prefix));
+    let answers = futures::future::join_all(probes).await;
+    prefixes
+        .into_iter()
+        .zip(answers)
+        .filter_map(|(prefix, answered)| {
+            if !answered {
+                log::info!("[-] [handoff] the NAT64 {prefix} does not answer, leaving it out");
+            }
+            answered.then_some(prefix)
+        })
+        .collect()
+}
+
+async fn nat64_route(cfg: &TunnelConfig, prefixes: &[crate::nat64::Prefix]) -> Result<Route> {
+    let IpAddr::V4(peer) = cfg.peer.ip() else {
+        return Err(HandoffError::Ipv6Peer(cfg.peer).into());
+    };
+    let mut prefixes = prefixes.to_vec();
+    if let Some(policy) = crate::exitloc::Policy::from_env() {
+        prefixes.retain(|prefix| prefix.country().is_none_or(|code| policy.accepts(code)));
+        if prefixes.is_empty() {
+            return Err(HandoffError::NoMatchingNat64.into());
+        }
+    }
+
+    let (upstream, carrier) = match crate::upstream::configured() {
+        Some(existing) => (Some(existing), None),
+        None => match open_carrier(cfg).await {
+            Ok(carrier) => {
+                prefixes = answering_nat64(&carrier.stack, prefixes).await;
+                (Some(Upstream::parse(&carrier.url)?), Some(carrier))
+            }
+            Err(error) => {
+                log::warn!("[-] {error}; dialling the NAT64 straight from this line instead");
+                (None, None)
+            }
+        },
+    };
+    if prefixes.is_empty() {
+        return Err(AetherError::Masque(
+            "handoff: no NAT64 answers from here".into(),
+        ));
+    }
+    let turn = FAILURES.load(Ordering::Relaxed) as usize;
+    Ok(Route {
+        upstream,
+        candidates: nat64_candidates(&prefixes, peer, turn),
+        carrier,
+    })
+}
+
+async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2> {
+    let mut route = match via {
+        Via::Nat64(prefixes) => nat64_route(cfg, prefixes).await?,
+        _ => Route {
+            upstream: Some(helper_upstream(cfg, via).await?),
+            candidates: edge_candidates(cfg.peer.ip(), &[443, 8443, 4443, 8095]),
+            carrier: None,
+        },
+    };
+    let candidates = promote_last_bootstrap(*LAST_BOOTSTRAP.lock(), std::mem::take(&mut route.candidates));
 
     let mut last_err = AetherError::Masque("handoff: no bootstrap tunnel came up".into());
     for (idx, h2_peer) in candidates.into_iter().enumerate() {
@@ -626,13 +759,15 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
             pin_endpoint: true,
             expected_pins: consts::MASQUE_PINS,
             ech_config_list: cfg.ech_config_list.clone(),
-            fragment: true,
+            fragment: route.carrier.is_none(),
         };
-        let task = crate::context::spawn(crate::upstream::through(
-            upstream.clone(),
-            masque_h2::run(h2_cfg, internals, None, Some(ready_tx)),
-        ));
+        let run = masque_h2::run(h2_cfg, internals, None, Some(ready_tx));
+        let task = match route.upstream.clone() {
+            Some(upstream) => crate::context::spawn(crate::upstream::through(upstream, run)),
+            None => crate::context::spawn(run),
+        };
         let mut bootstrap = BootstrapH2 {
+            _carrier: None,
             outbound_tx: chans.outbound_tx,
             inbound_rx: chans.inbound_rx,
             ctrl_tx: chans.ctrl_tx,
@@ -641,6 +776,7 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
         let failed = match tokio::time::timeout(H2_STARTUP_TIMEOUT, ready_rx).await {
             Ok(Ok(())) => {
                 *LAST_BOOTSTRAP.lock() = Some(h2_peer);
+                bootstrap._carrier = route.carrier.take();
                 return Ok(bootstrap);
             }
             Ok(Err(_)) => {
@@ -855,6 +991,9 @@ pub(crate) async fn run(
     };
     if !migrated {
         FAILURES.fetch_add(1, Ordering::Relaxed);
+        if matches!(via, Via::Nat64(_)) {
+            *LAST_BOOTSTRAP.lock() = None;
+        }
     }
     outcome
 }
@@ -1412,4 +1551,62 @@ async fn run_with_bootstrap(
 
     drop(active_reader);
     res
+}
+
+#[cfg(test)]
+mod nat64_route_tests {
+    use super::*;
+
+    fn nat64(value: &str) -> Vec<crate::nat64::Prefix> {
+        match parse(value) {
+            Ok(Some(Via::Nat64(prefixes))) => prefixes,
+            other => panic!("{value}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nat64_via_parsing_supports_countries_and_custom_prefixes() {
+        assert_eq!(nat64("nat64").len(), 5);
+        assert_eq!(nat64("NAT64:auto"), nat64("nat64"));
+        assert_eq!(nat64("nat64:de").len(), 2);
+        assert_eq!(nat64("nat64:NL,GB").len(), 2);
+        assert_eq!(nat64("nat64:2a01:4f8:c2c:123f:64:5::/96").len(), 1);
+        assert!(matches!(parse("nat64:FR"), Err(HandoffError::BadNat64(_))));
+        assert!(matches!(parse("nat64:x"), Err(HandoffError::BadNat64(_))));
+        assert!(matches!(
+            parse("socks5://127.0.0.1:1080"),
+            Ok(Some(Via::Proxy(_)))
+        ));
+        assert!(matches!(parse("de"), Ok(Some(Via::Region(code))) if code == "DE"));
+    }
+
+    #[test]
+    fn nat64_candidates_rotate_and_last_bootstrap_never_leaks_foreign_entry() {
+        let prefixes = nat64("nat64:NL,GB");
+        let peer = Ipv4Addr::new(162, 159, 198, 2);
+        let first = nat64_candidates(&prefixes, peer, 0);
+        assert_eq!(first.len(), 4);
+        assert_eq!(
+            first[0],
+            "[2a00:1098:2b::1:a29f:c602]:443"
+                .parse::<SocketAddr>()
+                .unwrap()
+        );
+        assert_eq!(
+            nat64_candidates(&prefixes, peer, 1)[0],
+            "[2a00:1098:2c::5:a29f:c602]:443"
+                .parse::<SocketAddr>()
+                .unwrap()
+        );
+        assert_eq!(nat64_candidates(&prefixes, peer, 2), first);
+        assert!(nat64_candidates(&[], peer, 3).is_empty());
+
+        // Stale peer outside current route must not be injected; matching peer moves to front.
+        let foreign: SocketAddr = "162.159.199.2:443".parse().unwrap();
+        assert_eq!(promote_last_bootstrap(Some(foreign), first.clone()), first);
+        let matching = first[2];
+        let promoted = promote_last_bootstrap(Some(matching), first.clone());
+        assert_eq!(promoted[0], matching);
+        assert_eq!(promoted.len(), first.len());
+    }
 }

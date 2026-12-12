@@ -290,6 +290,9 @@ pub struct TunnelConfig {
     pub ech_config_list: Option<Vec<u8>>,
     pub noize: NoizeConfig,
     pub local_ipv4: Ipv4Addr,
+    /// Identity's IPv6 address inside the tunnel; used when a carrier tunnel
+    /// forwards IPv6 traffic (e.g. `--handshake-via nat64`). Empty when unset.
+    pub local_ipv6: String,
     pub quiet: bool,
     pub max_datagram: usize,
     pub opener: Opener,
@@ -4351,6 +4354,7 @@ mod quic_datapath_tests {
             ech_config_list: None,
             noize: NoizeConfig::off(),
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
+            local_ipv6: String::new(),
             quiet: true,
             max_datagram: MAX_DATAGRAM_SIZE,
             opener: Opener {
@@ -5772,6 +5776,7 @@ mod quic_datapath_tests {
             ech_config_list: None,
             noize: NoizeConfig::off(),
             local_ipv4: Ipv4Addr::new(172, 16, 0, 2),
+            local_ipv6: String::new(),
             quiet: true,
             max_datagram: 1147,
             opener: Opener::NONE,

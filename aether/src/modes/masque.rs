@@ -833,6 +833,7 @@ pub(crate) async fn establish_masque(
             ech_config_list: ech,
             noize,
             local_ipv4: parse_local_v4(&identity.ipv4),
+            local_ipv6: identity.ipv6.clone(),
             quiet: false,
             max_datagram: datagram,
             opener: if outer {
