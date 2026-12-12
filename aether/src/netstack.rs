@@ -430,9 +430,11 @@ impl Drop for UdpSender {
 }
 
 const STALL_NUDGE_THRESHOLD: u32 = 3;
+const LARGE_RX_PACKET_THRESHOLD: usize = 900;
 
 struct StallState {
     rx_mark: std::sync::atomic::AtomicU64,
+    large_rx_mark: std::sync::atomic::AtomicU64,
     streak: std::sync::atomic::AtomicU32,
     nudge: tokio::sync::Notify,
 }
@@ -443,6 +445,8 @@ pub struct StackHandle {
     has_v4: std::sync::Arc<std::sync::atomic::AtomicBool>,
     has_v6: std::sync::Arc<std::sync::atomic::AtomicBool>,
     rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    rx_large_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    current_mtu: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stall: std::sync::Arc<StallState>,
 }
 
@@ -459,15 +463,30 @@ impl StackHandle {
         self.rx_packets.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn rx_large_packets(&self) -> u64 {
+        self.rx_large_packets
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn mtu(&self) -> usize {
+        self.current_mtu.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Record a stalled/failed dial; after `STALL_NUDGE_THRESHOLD` consecutive stalls with
-    /// zero inner RX progress, wake the data-plane watchdog immediately.
+    /// zero inner RX progress (or zero large-packet RX progress under size-based throttling),
+    /// wake the data-plane watchdog immediately.
     pub fn report_connect_stall(&self) {
         let cur_rx = self.rx_packets();
+        let cur_large = self.rx_large_packets();
         let prev_rx = self
             .stall
             .rx_mark
             .swap(cur_rx, std::sync::atomic::Ordering::Relaxed);
-        if cur_rx != prev_rx {
+        let prev_large = self
+            .stall
+            .large_rx_mark
+            .swap(cur_large, std::sync::atomic::Ordering::Relaxed);
+        if cur_rx != prev_rx && cur_large != prev_large {
             self.stall
                 .streak
                 .store(1, std::sync::atomic::Ordering::Relaxed);
@@ -814,6 +833,8 @@ fn spawn_with_limits(
     let (data_in_tx, data_in_rx) = mpsc::channel(app_queue());
 
     let rx_packets = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let rx_large_packets = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let current_mtu = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(mtu));
     let stack = NetStack {
         iface,
         device,
@@ -840,6 +861,8 @@ fn spawn_with_limits(
         inbound_rx,
         outbound_tx,
         std::sync::Arc::clone(&rx_packets),
+        std::sync::Arc::clone(&rx_large_packets),
+        std::sync::Arc::clone(&current_mtu),
     ));
 
     Ok(StackHandle {
@@ -847,8 +870,11 @@ fn spawn_with_limits(
         has_v4: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v4.is_some())),
         has_v6: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v6.is_some())),
         rx_packets,
+        rx_large_packets,
+        current_mtu,
         stall: std::sync::Arc::new(StallState {
             rx_mark: std::sync::atomic::AtomicU64::new(0),
+            large_rx_mark: std::sync::atomic::AtomicU64::new(0),
             streak: std::sync::atomic::AtomicU32::new(0),
             nudge: tokio::sync::Notify::new(),
         }),
@@ -1002,6 +1028,8 @@ async fn run(
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
     rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    rx_large_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    current_mtu: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<()> {
     let mut tx_dropped: usize = 0;
     let mut next_drop_report: usize = DROP_REPORT_STEP;
@@ -1045,12 +1073,14 @@ async fn run(
             maybe = inbound_rx.recv() => {
                 match maybe {
                     Some(pkt) => {
+                        let mut large_ingested: u64 = u64::from(pkt.len() >= LARGE_RX_PACKET_THRESHOLD);
                         ingest_inbound(&mut s, pkt);
                         let mut ingested: u64 = 1;
                         let mut n = 0;
                         while n < MAX_INGEST_PER_TICK {
                             match inbound_rx.try_recv() {
                                 Ok(p) => {
+                                    large_ingested += u64::from(p.len() >= LARGE_RX_PACKET_THRESHOLD);
                                     ingest_inbound(&mut s, p);
                                     ingested += 1;
                                     n += 1;
@@ -1060,6 +1090,11 @@ async fn run(
                         }
                         rx_packets
                             .fetch_add(ingested, std::sync::atomic::Ordering::Relaxed);
+                        if large_ingested > 0 {
+                            rx_large_packets
+                                .fetch_add(large_ingested, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        current_mtu.store(s.device.mtu, std::sync::atomic::Ordering::Relaxed);
                     }
                     None => return Ok(()),
                 }
@@ -1067,7 +1102,10 @@ async fn run(
 
             maybe = cmd_rx.recv() => {
                 match maybe {
-                    Some(cmd) => handle_cmd(&mut s, cmd),
+                    Some(cmd) => {
+                        handle_cmd(&mut s, cmd);
+                        current_mtu.store(s.device.mtu, std::sync::atomic::Ordering::Relaxed);
+                    }
                     None => return Ok(()),
                 }
             }
