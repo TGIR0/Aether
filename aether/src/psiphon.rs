@@ -129,6 +129,7 @@ fn search_dirs() -> Vec<PathBuf> {
         }
     }
 
+    // Never search untrusted relative CWD directories before PATH.
     if let Ok(path) = crate::settings::var("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
@@ -647,32 +648,46 @@ fn build_config_in(
         }
     }
 
-    map.insert(
-        "DataRootDirectory".into(),
+    // Strip case-insensitive duplicates before writing Aether-managed keys because Go's
+    // encoding/json unmarshals struct fields case-insensitively in key order.
+    let set_managed = |map: &mut serde_json::Map<String, serde_json::Value>,
+                       key: &str,
+                       val: serde_json::Value| {
+        map.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        map.insert(key.into(), val);
+    };
+
+    set_managed(
+        &mut map,
+        "DataRootDirectory",
         serde_json::Value::from(state.to_string_lossy().to_string()),
     );
-    map.insert(
-        "LocalSocksProxyPort".into(),
+    set_managed(
+        &mut map,
+        "LocalSocksProxyPort",
         serde_json::Value::from(socks.port()),
     );
-    map.insert(
-        "EmitDiagnosticNotices".into(),
+    set_managed(
+        &mut map,
+        "EmitDiagnosticNotices",
         serde_json::Value::from(true),
     );
-    map.insert(
-        "EmitDiagnosticNetworkParameters".into(),
+    set_managed(
+        &mut map,
+        "EmitDiagnosticNetworkParameters",
         serde_json::Value::from(true),
     );
-    map.insert("EmitServerAlerts".into(), serde_json::Value::from(true));
-    map.insert(
-        "EmitBytesTransferred".into(),
+    set_managed(&mut map, "EmitServerAlerts", serde_json::Value::from(true));
+    set_managed(
+        &mut map,
+        "EmitBytesTransferred",
         serde_json::Value::from(false),
     );
 
     match placement {
         Placement::Dialled => {
             if let Some(name) = listen_interface(socks) {
-                map.insert("ListenInterface".into(), serde_json::Value::from(name));
+                set_managed(&mut map, "ListenInterface", serde_json::Value::from(name));
             }
         }
         // Not even one that a config of the user's own names, written in any case: Psiphon reads
@@ -696,31 +711,38 @@ fn build_config_in(
 
     match http {
         Some(address) => {
-            map.insert(
-                "LocalHttpProxyPort".into(),
+            set_managed(
+                &mut map,
+                "LocalHttpProxyPort",
                 serde_json::Value::from(address.port()),
             );
-            map.insert(
-                "DisableLocalHTTPProxy".into(),
+            set_managed(
+                &mut map,
+                "DisableLocalHTTPProxy",
                 serde_json::Value::from(false),
             );
         }
         None => {
-            map.insert(
-                "DisableLocalHTTPProxy".into(),
+            set_managed(
+                &mut map,
+                "DisableLocalHTTPProxy",
                 serde_json::Value::from(true),
             );
         }
     }
 
-    if let Some(code) = egress.map(str::to_string).or_else(region) {
+    let chosen_region = egress
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .or_else(region);
+    if let Some(code) = chosen_region {
         log::info!("[*] psiphon is asked to leave from {code}");
-        map.insert("EgressRegion".into(), serde_json::Value::from(code));
+        set_managed(&mut map, "EgressRegion", serde_json::Value::from(code));
     }
 
     let through_proxy = upstream.is_some();
     if let Some(url) = upstream {
-        map.insert("UpstreamProxyURL".into(), serde_json::Value::from(url));
+        set_managed(&mut map, "UpstreamProxyURL", serde_json::Value::from(url));
     }
 
     log::info!(
@@ -756,10 +778,135 @@ struct Notice {
     data: serde_json::Value,
 }
 
+#[cfg(windows)]
+pub(crate) mod job_object {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFO: u32 = 9;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<JobObjectBasicLimitInformation>() == 64);
+        assert!(size_of::<IoCounters>() == 48);
+        assert!(size_of::<JobObjectExtendedLimitInformation>() == 144);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(size_of::<JobObjectBasicLimitInformation>() == 48);
+        assert!(size_of::<IoCounters>() == 48);
+        assert!(size_of::<JobObjectExtendedLimitInformation>() == 112);
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub(crate) struct JobGuard(*mut c_void);
+
+    // SAFETY: Win32 Job Object handles are process-global kernel objects safe to transfer across threads.
+    unsafe impl Send for JobGuard {}
+    // SAFETY: `JobGuard` only assigns processes via kernel-synchronized Win32 API and closes on `&mut self` drop.
+    unsafe impl Sync for JobGuard {}
+
+    impl JobGuard {
+        pub(crate) fn create() -> Option<Self> {
+            // SAFETY: Win32 `CreateJobObjectW` + `SetInformationJobObject` operate on a local zero-initialized
+            // `JobObjectExtendedLimitInformation` struct and close the handle on error.
+            unsafe {
+                let job = CreateJobObjectW(null(), null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub(crate) fn assign(&self, process_handle: *mut c_void) -> bool {
+            if process_handle.is_null() || self.0.is_null() {
+                return false;
+            }
+            // SAFETY: `self.0` is a live Job Object handle owned by `JobGuard` and `process_handle` is non-null.
+            unsafe { AssignProcessToJobObject(self.0, process_handle) != 0 }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is uniquely owned by `JobGuard` and nulled immediately after closing.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+}
+
 pub struct Running {
     child: Child,
     pub socks: SocketAddr,
     pub http: Option<SocketAddr>,
+    _tasks: crate::relay::TaskGuard,
+    #[cfg(windows)]
+    _job: Option<job_object::JobGuard>,
 }
 
 impl Running {
@@ -797,6 +944,14 @@ fn note(kind: &str, data: &serde_json::Value) {
                 if !named.is_empty() {
                     log::info!("[*] psiphon can leave from: {}", named.join(" "));
                 }
+            }
+        }
+        "Tunnels" => {
+            let count = data.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+            if count == 0 {
+                log::warn!("[-] psiphon lost its tunnel; it is reconnecting");
+            } else {
+                log::info!("[+] psiphon active tunnels: {count}");
             }
         }
         "ConnectingServer" | "ActiveTunnel" | "Homepage" => {
@@ -873,6 +1028,7 @@ async fn start_in(
 
     let config = build_config_in(state, socks, http, upstream, placement, egress)?;
     let config_path = state.join("aether-psiphon.json");
+    // The config can carry the password of the upstream proxy.
     crate::config::write_private_file(&config_path, &config)
         .map_err(PsiphonError::ConfigNotSaved)?;
 
@@ -885,6 +1041,9 @@ async fn start_in(
         );
     }
 
+    crate::config::verify_elevated_exec_safe(&exe).map_err(|e| {
+        crate::error::AetherError::Other(format!("unsafe psiphon binary '{}': {e}", exe.display()))
+    })?;
     let mut command = Command::new(&exe);
     command
         .args(client_arguments(&config_path, state, entries.as_deref()))
@@ -892,11 +1051,22 @@ async fn start_in(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // SAFETY: `prctl` and `getppid` are async-signal-safe between `fork` and `exec`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         let parent_pid = std::process::id();
         command.pre_exec(move || {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Close the fork-to-prctl race if the parent already exited.
             if libc::getppid() as u32 != parent_pid {
                 libc::_exit(1);
             }
@@ -909,15 +1079,26 @@ async fn start_in(
     }
     let mut child = command.spawn().map_err(PsiphonError::NotStarted)?;
 
+    #[cfg(windows)]
+    let _job = {
+        let guard = job_object::JobGuard::create();
+        if let (Some(job), Some(handle)) = (&guard, child.raw_handle()) {
+            let _ = job.assign(handle);
+        }
+        guard
+    };
+
     let notices = child.stderr.take().ok_or(PsiphonError::NoNotices)?;
+    let mut tasks = crate::relay::TaskGuard::new();
 
     if let Some(out) = child.stdout.take() {
-        tokio::spawn(async move {
+        let reader = crate::context::spawn(async move {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 log::debug!("[psiphon] {line}");
             }
         });
+        tasks.push(reader.abort_handle());
     }
 
     let mut lines = BufReader::new(notices).lines();
@@ -938,6 +1119,9 @@ async fn start_in(
                     .ok()
                     .and_then(|r| r.ok());
                 let detail = format_early_exit_detail(status, &early_output.lines());
+                if !detail.is_empty() {
+                    log::warn!("[-] psiphon exited before ready{detail}");
+                }
                 return Err(PsiphonError::StoppedBeforeReady { detail }.into());
             }
             Ok(Ok(Some(line))) => line,
@@ -992,7 +1176,7 @@ async fn start_in(
     let socks = SocketAddr::new(bound, socks_port.unwrap_or(socks.port()));
     let http = http.map(|address| SocketAddr::new(bound, http_port.unwrap_or(address.port())));
 
-    tokio::spawn(async move {
+    let notice_task = crate::context::spawn(async move {
         while let Ok(Some(line)) = lines.next_line().await {
             match serde_json::from_str::<Notice>(&line) {
                 Ok(notice) => note(&notice.kind, &notice.data),
@@ -1000,8 +1184,16 @@ async fn start_in(
             }
         }
     });
+    tasks.push(notice_task.abort_handle());
 
-    Ok(Running { child, socks, http })
+    Ok(Running {
+        child,
+        socks,
+        http,
+        _tasks: tasks,
+        #[cfg(windows)]
+        _job,
+    })
 }
 
 #[derive(Default)]
@@ -1050,7 +1242,7 @@ fn format_early_exit_detail(status: Option<std::process::ExitStatus>, lines: &[&
 
 fn announce(proxy: SocketAddr, what: &'static str) {
     let proxy = crate::socks::dialable(proxy);
-    tokio::spawn(async move {
+    crate::context::spawn(async move {
         crate::exitloc::report_through_socks(proxy, what).await;
     });
 }
@@ -1088,6 +1280,7 @@ pub async fn run_only(
     .await?;
     log::info!("[+] psiphon is ready; {listen} leaves through psiphon");
     announce(running.socks, "psiphon");
+    let _ready = crate::control::ReadyGuard::acquire();
 
     relay_to(running, listen, listener, http, crate::socks::Count::Here).await
 }
@@ -1240,7 +1433,7 @@ pub async fn start_reverse(state: PathBuf) -> Result<(SocketAddr, crate::carrier
     announce(socks, "psiphon");
 
     // Ended, it drops `running`, which stops the program.
-    let waiting = tokio::spawn(async move { running.wait().await });
+    let waiting = crate::context::spawn(async move { running.wait().await });
 
     Ok((socks, waiting))
 }
@@ -1780,6 +1973,45 @@ mod tests {
     }
 
     #[test]
+    fn search_dirs_excludes_relative_cwd_and_config_strips_case_shadowed_keys() {
+        let _held = hold();
+        clear();
+
+        let dirs = search_dirs();
+        assert!(!dirs.contains(&PathBuf::from(".")), "{dirs:?}");
+        assert!(!dirs.contains(&PathBuf::from("pt")), "{dirs:?}");
+
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("aether-psi-shadow-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"upstreamProxyURL": "", "localSocksProxyPort": 9999, "disableLocalHTTPProxy": false}"#,
+        )
+        .expect("write");
+        crate::settings::set("AETHER_PSIPHON_CONFIG", path.to_string_lossy());
+
+        let text = build_config(
+            &dir,
+            BEHIND_HELD,
+            None,
+            Some("socks5://127.0.0.1:1819".to_string()),
+            Placement::BehindHeld,
+        )
+        .expect("a config");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+        let obj = parsed.as_object().expect("an object");
+        assert_eq!(obj.get("UpstreamProxyURL").and_then(|v| v.as_str()), Some("socks5://127.0.0.1:1819"));
+        assert!(!obj.contains_key("upstreamProxyURL"), "case-shadowed key leaked: {parsed}");
+        assert!(!obj.contains_key("localSocksProxyPort"), "case-shadowed port leaked: {parsed}");
+        assert!(!obj.contains_key("disableLocalHTTPProxy"), "case-shadowed http flag leaked: {parsed}");
+        assert_eq!(obj.get("DisableLocalHTTPProxy").and_then(|v| v.as_bool()), Some(true));
+
+        crate::settings::remove("AETHER_PSIPHON_CONFIG");
+        let _ = std::fs::remove_file(&path);
+        clear();
+    }
+
+    #[test]
     fn early_exit_detail_surfaces_stderr_lines_and_handles_empty() {
         assert_eq!(format_early_exit_detail(None, &[]), "");
 
@@ -1828,5 +2060,12 @@ mod tests {
         assert!(http_listen_address().is_none());
 
         clear();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_creates_cleanly() {
+        let guard = job_object::JobGuard::create();
+        assert!(guard.is_some());
     }
 }

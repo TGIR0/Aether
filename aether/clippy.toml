@@ -1,0 +1,8 @@
+# Clippy frontier enforcement thresholds (shared by local dev and 3-OS CI).
+# Keep stack frames and async futures small enough to survive Windows' 1 MiB main-thread stack
+# and iOS NetworkExtension's 15 MiB Jetsam ceiling across dev/fast/release profiles.
+future-size-threshold = 16384
+array-size-threshold = 4096
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+msrv = "1.88.0"

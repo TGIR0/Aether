@@ -8,6 +8,9 @@ pub const API_FALLBACK_HOST: &str = "api.cloudflareclient.com";
 pub const API_VERSION: &str = "v0a4471";
 
 pub const API_FRONT_ADDRESSES: [&str; 2] = ["104.24.4.6", "104.18.0.6"];
+/// Live Cloudflare WARP API IPv6 edge addresses (`api.devices.cloudflare.com` AAAA) so IPv6-only
+/// networks with poisoned or blocked DNS can still reach device registration without IPv4.
+pub const API_FRONT_ADDRESSES_V6: [&str; 2] = ["2606:4700:7::a29f:8969", "2606:4700:7::a29f:8a69"];
 
 pub const CONNECT_SNI: &str = "consumer-masque.cloudflareclient.com";
 /// The server name the MASQUE handshakes send unless --masque-sni names another, in place of
@@ -18,7 +21,7 @@ pub const CONNECT_URI: &str = "https://cloudflareaccess.com";
 
 pub const ECH_PUBLIC_NAME: &str = "cloudflare-ech.com";
 
-pub const DEFAULT_MODEL: &str = "PC";
+pub const DEFAULT_MODEL: &str = "Android";
 pub const DEFAULT_LOCALE: &str = "en_US";
 
 pub const KEY_TYPE_MASQUE: &str = "secp256r1";
@@ -80,3 +83,36 @@ pub const MASQUE_PINS: &[Pin] = &[
         spki_sha256: *b"\x3f\xbb\x1d\x74\x52\xd3\x2b\x38\x81\xeb\x4b\x5d\x48\x42\x14\x45\xb6\xb9\xd8\xf5\x22\x59\x59\xf0\x33\x53\x2d\x50\x26\x37\xb0\x40",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn registration_identity_constants_are_self_consistent() {
+        assert_eq!(DEFAULT_MODEL, "Android");
+        assert!(UA_REGISTER.contains("Android"));
+        assert!(CF_CLIENT_VERSION.starts_with("a-"));
+    }
+
+    #[test]
+    fn static_address_pools_and_masque_pins_are_valid_and_distinct() {
+        for addr in API_FRONT_ADDRESSES.iter().chain(CDN_ANYCAST_POOL.iter()) {
+            assert!(addr.parse::<Ipv4Addr>().is_ok(), "invalid IPv4 literal: {addr}");
+        }
+        for addr in API_FRONT_ADDRESSES_V6 {
+            assert!(
+                addr.parse::<std::net::Ipv6Addr>().is_ok(),
+                "invalid IPv6 literal: {addr}"
+            );
+        }
+        let mut seen = HashSet::new();
+        assert!(!MASQUE_PINS.is_empty());
+        for pin in MASQUE_PINS {
+            assert_ne!(pin.spki_sha256, [0u8; 32], "pin {} must not be all-zero", pin.name);
+            assert!(seen.insert(pin.spki_sha256), "duplicate pin {}", pin.name);
+        }
+    }
+}
