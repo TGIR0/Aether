@@ -1453,29 +1453,39 @@ async fn send_primer(
     }
 }
 
+fn opener_explicitly_configured() -> bool {
+    crate::settings::var("AETHER_OPENER")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreHandshakeStrategy {
     Primer(QuicPrimer),
     Noize,
     Opener,
+    None,
 }
 
 fn select_pre_handshake_strategy(
     primer_explicit: bool,
     primer: QuicPrimer,
     noize_enabled: bool,
+    opener_explicit: bool,
 ) -> PreHandshakeStrategy {
     if primer_explicit && primer != QuicPrimer::Off {
         PreHandshakeStrategy::Primer(primer)
     } else if noize_enabled {
         PreHandshakeStrategy::Noize
-    } else {
+    } else if !primer_explicit || opener_explicit {
         PreHandshakeStrategy::Opener
+    } else {
+        PreHandshakeStrategy::None
     }
 }
 
 /// Coordinated pre-handshake obfuscation pipeline: avoids emitting conflicting double openers
-/// while ensuring `--quic-primer off` still lets `--noize` or `--opener` run.
+/// while letting an explicit `--opener` run even when `--quic-primer off` is also set.
 #[allow(
     clippy::too_many_arguments,
     reason = "pre-handshake evasion coordinates primer, opener, and noize parameters"
@@ -1494,6 +1504,7 @@ async fn send_pre_handshake_evasion(
         primer_explicitly_configured(),
         primer,
         noize_cfg.is_enabled(),
+        opener_explicitly_configured(),
     ) {
         PreHandshakeStrategy::Primer(active) => {
             send_primer(sock, target, active, v2_wait, v2_tries).await;
@@ -1504,6 +1515,7 @@ async fn send_pre_handshake_evasion(
         PreHandshakeStrategy::Opener => {
             opener.send(sock, target, v2_wait, v2_tries).await;
         }
+        PreHandshakeStrategy::None => {}
     }
 }
 
@@ -2153,9 +2165,12 @@ pub async fn run(
         primer_explicitly_configured(),
         primer,
         cfg.noize.is_enabled(),
+        opener_explicitly_configured(),
     ) {
         PreHandshakeStrategy::Opener => cfg.opener,
-        PreHandshakeStrategy::Primer(_) | PreHandshakeStrategy::Noize => Opener::NONE,
+        PreHandshakeStrategy::Primer(_)
+        | PreHandshakeStrategy::Noize
+        | PreHandshakeStrategy::None => Opener::NONE,
     };
     let mut tx_pacer = PacedTx::new(quic_send_mtu, kept_opener);
     let mut last_ptb_at: Option<Instant> = None;
@@ -5596,23 +5611,27 @@ mod quic_datapath_tests {
     #[test]
     fn pre_handshake_strategy_coordinates_primer_noize_and_opener() {
         assert_eq!(
-            select_pre_handshake_strategy(true, QuicPrimer::Off, false),
+            select_pre_handshake_strategy(true, QuicPrimer::Off, false, false),
+            PreHandshakeStrategy::None
+        );
+        assert_eq!(
+            select_pre_handshake_strategy(true, QuicPrimer::Off, false, true),
             PreHandshakeStrategy::Opener
         );
         assert_eq!(
-            select_pre_handshake_strategy(true, QuicPrimer::Off, true),
+            select_pre_handshake_strategy(true, QuicPrimer::Off, true, true),
             PreHandshakeStrategy::Noize
         );
         assert_eq!(
-            select_pre_handshake_strategy(true, QuicPrimer::Stun, true),
+            select_pre_handshake_strategy(true, QuicPrimer::Stun, true, true),
             PreHandshakeStrategy::Primer(QuicPrimer::Stun)
         );
         assert_eq!(
-            select_pre_handshake_strategy(false, QuicPrimer::Stun, true),
+            select_pre_handshake_strategy(false, QuicPrimer::Stun, true, true),
             PreHandshakeStrategy::Noize
         );
         assert_eq!(
-            select_pre_handshake_strategy(false, QuicPrimer::Stun, false),
+            select_pre_handshake_strategy(false, QuicPrimer::Stun, false, false),
             PreHandshakeStrategy::Opener
         );
     }
