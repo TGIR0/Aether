@@ -623,10 +623,10 @@ mod tests {
         let (h3_dgram, h3_mtu) = mim_inner_budget(TUNNEL_MTU, nat64_dial, false);
         assert!(h3_dgram >= quic::MIN_DATAGRAM_SIZE);
         assert!(h3_dgram + 48 <= TUNNEL_MTU);
-        assert!(h3_mtu >= 576 && h3_mtu < h3_dgram);
+        assert!((576..h3_dgram).contains(&h3_mtu));
 
         let (h2_dgram, h2_mtu) = mim_inner_budget(H2_TUNNEL_MTU, nat64_dial, true);
         assert_eq!(h2_dgram, quic::MAX_DATAGRAM_SIZE);
-        assert!(h2_mtu >= 1200 && h2_mtu < H2_TUNNEL_MTU);
+        assert!((1200..H2_TUNNEL_MTU).contains(&h2_mtu));
     }
 }
