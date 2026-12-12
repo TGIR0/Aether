@@ -3,6 +3,16 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.12-18647d2 (2026-12-12 22:23:22 UTC)
+_Changes since `nightly-2026.12.12-34a324d` (sanitized automatic changelog):_
+
+### Fixes
+- `18647d2` fix(mim,nat64): stop warning that --nat64 is ignored on MASQUE-in-MASQUE
+
+### خلاصه فارسی (`nightly-2026.12.12-18647d2`)
+- مجموع تغییرات سانسورشده در این نسخه: **1** کامیت (قابلیت جدید: 0 · رفع باگ: 1 · بهینه‌سازی: 0 · مستندات/CI: 0).
+- `18647d2`: fix(mim,nat64): stop warning that --nat64 is ignored on MASQUE-in-MASQUE
+
 ## nightly-2026.12.12-34a324d (2026-12-12 22:17:40 UTC)
 _Changes since `nightly-2026.12.12-55aef28` (sanitized automatic changelog):_
 
