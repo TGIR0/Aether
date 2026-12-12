@@ -3,6 +3,36 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.12-16e95f1 (2026-12-12 19:12:58 UTC)
+_Sanitized automatic nightly snapshot:_
+
+### Features
+- `797211a` feat(quic,opener,doctor): add QUIC loss H3->H2 demotion, polymorphic ICE STUN, safe gfw decoy, multi-subnet probes, and doctor --dpi
+
+### Fixes
+- `e3134e7` fix(quic): preserve primer=off suppression unless --opener is explicitly set
+- `3a7dab5` fix(quic,opener): remove harmful MASQUE QUIC ticket cache, coordinate opener/noize, and add sanitized nightly changelog
+
+### CI, Docs & Maintenance
+- `16e95f1` ci(fork): automate versioned nightly releases and sanitized changelog on main
+- `cc832ee` test(quic): allow polymorphic RFC 8445 ICE length up to 148B in migration primer test
+- `30f0a69` test(opener): allow 88-byte minimal RFC 8445 ICE packet when optional attrs are omitted
+- `f5b897a` docs,scripts: add multi-device starter scripts and bilingual README for nightly fork
+- `2bb4b32` style(socks): use is_ascii_uppercase in peek_is_http_proxy
+- `88393a6` release: 2.5.0
+- `6de3ac4` release: leave the text of a release to be written by hand
+- `abdfbba` docs: describe openers, exits abroad and the server name list
+- `4214536` socks: apply the routing rules on Tor's and Psiphon's proxies
+
+### خلاصه فارسی (`nightly-2026.12.12-16e95f1`)
+- مجموع تغییرات سانسورشده در این نسخه: **12** کامیت (قابلیت جدید: 1 · رفع باگ: 2 · بهینه‌سازی: 0 · مستندات/CI: 9).
+- `16e95f1`: ci(fork): automate versioned nightly releases and sanitized changelog on main
+- `cc832ee`: test(quic): allow polymorphic RFC 8445 ICE length up to 148B in migration primer test
+- `30f0a69`: test(opener): allow 88-byte minimal RFC 8445 ICE packet when optional attrs are omitted
+- `797211a`: feat(quic,opener,doctor): add QUIC loss H3->H2 demotion, polymorphic ICE STUN, safe gfw decoy, multi-subnet probes, and doctor --dpi
+- `e3134e7`: fix(quic): preserve primer=off suppression unless --opener is explicitly set
+- ... و 7 تغییر دیگر در فهرست بالا.
+
 ## 2026-12-12 (r2 — Empirical Anti-DPI & Quality Guard Update)
 
 ### Anti-DPI & Adaptive Transport
