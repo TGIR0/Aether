@@ -29,7 +29,7 @@ pub enum CliError {
     UnknownRegistration(String),
     #[error("--tor-reverse and --psiphon-reverse both want to carry the registration; pick one")]
     TwoRegistrationCarriers,
-    #[error("--fragment-mode takes tcp, tls, or oob, not '{0}'")]
+    #[error("--fragment-mode takes tcp, tls, oob, or disorder, not '{0}'")]
     UnknownFragmentMode(String),
     #[error("--log-format takes text or json, not '{0}'")]
     UnknownLogFormat(String),
@@ -224,7 +224,7 @@ MASQUE transport:
   --fragment               fragment the TLS ClientHello on the HTTP/2 transport,
                            WARP API calls, and DoH ECH lookups (off by default;
                            uses single-record TCP byte-1 + SNI split)
-  --fragment-mode <m>      fragmentation mode: tcp (default), tls, or oob
+  --fragment-mode <m>      fragmentation mode: tcp (default), tls, oob, or disorder
   --fragment-tcp           alias for --fragment-mode tcp
   --fragment-sni           split at the SNI midpoint (default on with --fragment)
   --no-fragment-sni        disable SNI midpoint splitting
@@ -614,7 +614,7 @@ Environment variables:
   AETHER_WG_RECONNECT_SECS         --reconnect-secs, WireGuard side
   AETHER_DNS                       --dns
   AETHER_MASQUE_H2_FRAGMENT        --fragment (default off)
-  AETHER_MASQUE_H2_FRAGMENT_MODE   --fragment-mode (tcp, tls, or oob; default tcp)
+  AETHER_MASQUE_H2_FRAGMENT_MODE   --fragment-mode (tcp, tls, oob, or disorder; default tcp)
   AETHER_MASQUE_H2_FRAGMENT_SNI    --fragment-sni / 0 for --no-fragment-sni
   AETHER_MASQUE_H2_FRAGMENT_HEADER 0 to skip 1-byte TCP header split (split at SNI only)
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
@@ -964,6 +964,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 if !mode.eq_ignore_ascii_case("tls")
                     && !mode.eq_ignore_ascii_case("tcp")
                     && !mode.eq_ignore_ascii_case("oob")
+                    && !mode.eq_ignore_ascii_case("disorder")
                 {
                     return Err(CliError::UnknownFragmentMode(raw.clone()).into());
                 }
@@ -1247,6 +1248,7 @@ mod tests {
 
             assert!(parse_args(vec!["--no-such-flag".into()]).is_err());
             assert!(parse_args(vec!["--bind".into()]).is_err());
+            assert!(parse_args(vec!["--fragment-mode".into(), "disorder".into()]).is_ok());
             assert!(parse_args(vec!["--fragment-mode".into(), "bogus".into()]).is_err());
             assert!(parse_args(vec!["--log-format".into(), "yaml".into()]).is_err());
             assert!(parse_args(vec!["--log-redact".into(), "bogus".into()]).is_err());

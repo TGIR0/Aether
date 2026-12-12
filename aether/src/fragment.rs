@@ -42,6 +42,7 @@ pub enum FragmentMode {
     TlsRecord,
     Tcp,
     Oob,
+    Disorder,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,6 +115,22 @@ impl FragmentConfig {
         }
     }
 
+    /// Single TLS record split at byte 1 (`0x16`) sent with IPv4 `IP_TTL=1` / IPv6 hop-limit `1`,
+    /// immediately restoring and verifying the original TTL before sending `buf[1..]` after a short
+    /// pause so the prefix is retransmitted out-of-order without duplicating any byte.
+    pub fn tcp_disorder_byte1() -> Self {
+        Self {
+            enabled: true,
+            mode: FragmentMode::Disorder,
+            size_min: usize::MAX,
+            size_max: usize::MAX,
+            delay_min_ms: 40,
+            delay_max_ms: 55,
+            sni_split: false,
+            header_split: 1,
+        }
+    }
+
     /// Multi-record TLS split at payload byte 1 (`0x16 0x03 0x01 0x00 0x01 0x01` + rest).
     pub fn tls_record_byte1() -> Self {
         Self {
@@ -138,20 +155,25 @@ impl FragmentConfig {
         {
             "tls" => FragmentMode::TlsRecord,
             "oob" => FragmentMode::Oob,
+            "disorder" => FragmentMode::Disorder,
             _ => FragmentMode::Tcp,
         };
 
         let default_size = match mode {
             FragmentMode::TlsRecord => (64, 128),
-            FragmentMode::Tcp | FragmentMode::Oob => (8, 16),
+            FragmentMode::Tcp | FragmentMode::Oob | FragmentMode::Disorder => (8, 16),
         };
         let (size_min, size_max) = parse_range(
             &crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_SIZE").unwrap_or_default(),
             default_size,
         );
+        let default_delay = match mode {
+            FragmentMode::Disorder => (40, 55),
+            _ => (2, 10),
+        };
         let (delay_min_ms, delay_max_ms) = parse_range(
             &crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_DELAY").unwrap_or_default(),
-            (2, 10),
+            default_delay,
         );
 
         let size_min = size_min.clamp(1, 16_384) as usize;
@@ -159,14 +181,19 @@ impl FragmentConfig {
         let delay_min_ms = delay_min_ms.min(60_000);
         let delay_max_ms = delay_max_ms.clamp(delay_min_ms, 60_000);
 
-        let sni_split = if enabled && mode != FragmentMode::Oob {
+        let sni_split = if enabled && !matches!(mode, FragmentMode::Oob | FragmentMode::Disorder) {
             crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_SNI")
                 .map(|v| crate::settings::is_truthy(&v))
                 .unwrap_or(true)
         } else {
             false
         };
-        let header_split = if enabled && matches!(mode, FragmentMode::Tcp | FragmentMode::Oob) {
+        let header_split = if enabled
+            && matches!(
+                mode,
+                FragmentMode::Tcp | FragmentMode::Oob | FragmentMode::Disorder
+            )
+        {
             match crate::settings::var("AETHER_MASQUE_H2_FRAGMENT_HEADER") {
                 Ok(v) => {
                     let trimmed = v.trim();
@@ -749,8 +776,10 @@ where
             }
         }
 
-        if matches!(this.cfg.mode, FragmentMode::Tcp | FragmentMode::Oob)
-            && this.cfg.header_split > 0
+        if matches!(
+            this.cfg.mode,
+            FragmentMode::Tcp | FragmentMode::Oob | FragmentMode::Disorder
+        ) && this.cfg.header_split > 0
         {
             if let Some(chunks) = fragment_tcp_client_hello(buf, &this.cfg) {
                 this.note_client_hello();
@@ -1161,9 +1190,263 @@ impl AsyncWrite for OobByte1Stream {
     }
 }
 
+#[cfg(windows)]
+const DEFAULT_SOCKET_TTL: u32 = 128;
+#[cfg(not(windows))]
+const DEFAULT_SOCKET_TTL: u32 = 64;
+
+fn socket_ttl(sock: &socket2::SockRef<'_>, is_v6: bool) -> u32 {
+    let raw = if is_v6 {
+        sock.unicast_hops_v6()
+    } else {
+        sock.ttl_v4()
+    };
+    match raw {
+        Ok(ttl) if (1..256).contains(&ttl) => ttl,
+        _ => DEFAULT_SOCKET_TTL,
+    }
+}
+
+fn set_socket_ttl(sock: &socket2::SockRef<'_>, is_v6: bool, ttl: u32) -> io::Result<()> {
+    if is_v6 {
+        sock.set_unicast_hops_v6(ttl)
+    } else {
+        sock.set_ttl_v4(ttl)
+    }
+}
+
+enum DisorderState {
+    Ready {
+        sent_hellos: u8,
+    },
+    WritingPrefix {
+        prefix: Vec<u8>,
+        off: usize,
+        tail: Vec<u8>,
+        sent_hellos: u8,
+    },
+    Sleeping {
+        sleep: Pin<Box<tokio::time::Sleep>>,
+        prefix_len: usize,
+        tail: Vec<u8>,
+        sent_hellos: u8,
+    },
+    WritingTail {
+        prefix_len: usize,
+        tail: Vec<u8>,
+        off: usize,
+        sent_hellos: u8,
+    },
+    Done,
+}
+
+/// Sends the first `split` bytes of a TLS ClientHello with TTL=1 (IPv4) / hop-limit=1 (IPv6),
+/// unconditionally restores and verifies the socket's original TTL, pauses briefly, then writes
+/// `buf[split..]` once without duplicating any byte.
+pub struct DisorderStream {
+    inner: tokio::net::TcpStream,
+    split: usize,
+    delay: Duration,
+    state: DisorderState,
+}
+
+impl DisorderStream {
+    pub fn new(inner: tokio::net::TcpStream, split: usize, delay: Duration) -> Self {
+        Self {
+            inner,
+            split: split.max(1),
+            delay,
+            state: DisorderState::Ready { sent_hellos: 0 },
+        }
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<usize>>> {
+        loop {
+            match &mut self.state {
+                DisorderState::Ready { .. } | DisorderState::Done => return Poll::Ready(Ok(None)),
+                DisorderState::WritingPrefix { prefix, off, .. } => {
+                    let is_v6 = self.inner.peer_addr().is_ok_and(|a| a.is_ipv6());
+                    while *off < prefix.len() {
+                        let (saved_ttl, lowered) = {
+                            let sock_ref = socket2::SockRef::from(&self.inner);
+                            let saved = socket_ttl(&sock_ref, is_v6);
+                            let ok = set_socket_ttl(&sock_ref, is_v6, 1).is_ok()
+                                && socket_ttl(&sock_ref, is_v6) == 1;
+                            if !ok {
+                                let _ = set_socket_ttl(&sock_ref, is_v6, saved);
+                            }
+                            (saved, ok)
+                        };
+                        let res = Pin::new(&mut self.inner).poll_write(cx, &prefix[*off..]);
+                        if lowered {
+                            let sock_ref = socket2::SockRef::from(&self.inner);
+                            let restore = set_socket_ttl(&sock_ref, is_v6, saved_ttl);
+                            let after = socket_ttl(&sock_ref, is_v6);
+                            if restore.is_err() || after != saved_ttl {
+                                self.state = DisorderState::Done;
+                                return Poll::Ready(Err(io::Error::other(format!(
+                                    "disorder: failed to restore socket TTL (stuck at {after}, expected {saved_ttl})"
+                                ))));
+                            }
+                        }
+                        match res {
+                            Poll::Ready(Ok(0)) => {
+                                self.state = DisorderState::Done;
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "disorder prefix write zero",
+                                )));
+                            }
+                            Poll::Ready(Ok(n)) => *off += n,
+                            Poll::Ready(Err(e)) => {
+                                self.state = DisorderState::Done;
+                                return Poll::Ready(Err(e));
+                            }
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+                    let prev = std::mem::replace(&mut self.state, DisorderState::Done);
+                    if let DisorderState::WritingPrefix {
+                        prefix,
+                        tail,
+                        sent_hellos,
+                        ..
+                    } = prev
+                    {
+                        let prefix_len = prefix.len();
+                        if self.delay.is_zero() {
+                            self.state = DisorderState::WritingTail {
+                                prefix_len,
+                                tail,
+                                off: 0,
+                                sent_hellos,
+                            };
+                        } else {
+                            self.state = DisorderState::Sleeping {
+                                sleep: Box::pin(tokio::time::sleep(self.delay)),
+                                prefix_len,
+                                tail,
+                                sent_hellos,
+                            };
+                        }
+                    }
+                }
+                DisorderState::Sleeping { sleep, .. } => match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        let prev = std::mem::replace(&mut self.state, DisorderState::Done);
+                        if let DisorderState::Sleeping {
+                            prefix_len,
+                            tail,
+                            sent_hellos,
+                            ..
+                        } = prev
+                        {
+                            self.state = DisorderState::WritingTail {
+                                prefix_len,
+                                tail,
+                                off: 0,
+                                sent_hellos,
+                            };
+                        }
+                    }
+                    Poll::Pending => return Poll::Pending,
+                },
+                DisorderState::WritingTail {
+                    prefix_len,
+                    tail,
+                    off,
+                    sent_hellos,
+                } => {
+                    while *off < tail.len() {
+                        match Pin::new(&mut self.inner).poll_write(cx, &tail[*off..]) {
+                            Poll::Ready(Ok(0)) => {
+                                self.state = DisorderState::Done;
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "disorder tail write zero",
+                                )));
+                            }
+                            Poll::Ready(Ok(n)) => *off += n,
+                            Poll::Ready(Err(e)) => {
+                                self.state = DisorderState::Done;
+                                return Poll::Ready(Err(e));
+                            }
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+                    let total = *prefix_len + tail.len();
+                    let next = sent_hellos.saturating_add(1);
+                    self.state = if next >= 2 {
+                        DisorderState::Done
+                    } else {
+                        DisorderState::Ready { sent_hellos: next }
+                    };
+                    return Poll::Ready(Ok(Some(total)));
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for DisorderStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DisorderStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(done) = std::task::ready!(this.poll_drain(cx))? {
+            return Poll::Ready(Ok(done));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if let DisorderState::Ready { sent_hellos } = this.state {
+            if starts_with_app_data(buf) {
+                this.state = DisorderState::Done;
+            } else if buf.len() >= 2 && is_client_hello(buf) {
+                let cut = this.split.clamp(1, buf.len() - 1);
+                this.state = DisorderState::WritingPrefix {
+                    prefix: buf[..cut].to_vec(),
+                    off: 0,
+                    tail: buf[cut..].to_vec(),
+                    sent_hellos,
+                };
+                if let Some(done) = std::task::ready!(this.poll_drain(cx))? {
+                    return Poll::Ready(Ok(done));
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(this.poll_drain(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(this.poll_drain(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
 enum TcpFragmentInner {
     Standard(FragmentingStream<tokio::net::TcpStream>),
     Oob(OobByte1Stream),
+    Disorder(DisorderStream),
 }
 
 pub struct TcpFragmentStream(TcpFragmentInner);
@@ -1175,8 +1458,16 @@ impl TcpFragmentStream {
                 tcp,
                 cfg.pick_delay(),
             )))
+        } else if cfg.enabled && cfg.mode == FragmentMode::Disorder && allow_oob {
+            Self(TcpFragmentInner::Disorder(DisorderStream::new(
+                tcp,
+                cfg.header_split.max(1),
+                cfg.pick_delay(),
+            )))
         } else {
-            let effective = if cfg.enabled && cfg.mode == FragmentMode::Oob {
+            let effective = if cfg.enabled
+                && matches!(cfg.mode, FragmentMode::Oob | FragmentMode::Disorder)
+            {
                 FragmentConfig::tcp_header_only(1)
             } else {
                 cfg
@@ -1193,6 +1484,7 @@ impl TcpFragmentStream {
                 Self(TcpFragmentInner::Standard(s.with_ech_record_split(enabled)))
             }
             TcpFragmentInner::Oob(s) => Self(TcpFragmentInner::Oob(s)),
+            TcpFragmentInner::Disorder(s) => Self(TcpFragmentInner::Disorder(s)),
         }
     }
 }
@@ -1206,6 +1498,7 @@ impl AsyncRead for TcpFragmentStream {
         match &mut self.get_mut().0 {
             TcpFragmentInner::Standard(s) => Pin::new(s).poll_read(cx, buf),
             TcpFragmentInner::Oob(s) => Pin::new(s).poll_read(cx, buf),
+            TcpFragmentInner::Disorder(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -1219,6 +1512,7 @@ impl AsyncWrite for TcpFragmentStream {
         match &mut self.get_mut().0 {
             TcpFragmentInner::Standard(s) => Pin::new(s).poll_write(cx, buf),
             TcpFragmentInner::Oob(s) => Pin::new(s).poll_write(cx, buf),
+            TcpFragmentInner::Disorder(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -1226,6 +1520,7 @@ impl AsyncWrite for TcpFragmentStream {
         match &mut self.get_mut().0 {
             TcpFragmentInner::Standard(s) => Pin::new(s).poll_flush(cx),
             TcpFragmentInner::Oob(s) => Pin::new(s).poll_flush(cx),
+            TcpFragmentInner::Disorder(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -1233,6 +1528,7 @@ impl AsyncWrite for TcpFragmentStream {
         match &mut self.get_mut().0 {
             TcpFragmentInner::Standard(s) => Pin::new(s).poll_shutdown(cx),
             TcpFragmentInner::Oob(s) => Pin::new(s).poll_shutdown(cx),
+            TcpFragmentInner::Disorder(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -1891,7 +2187,11 @@ mod tests {
         let (cert, pkey) = self_signed_cert();
         let host = "api.cloudflareclient.com";
 
-        for use_oob in [false, true] {
+        for cfg in [
+            FragmentConfig::tcp_header_sni(),
+            FragmentConfig::tcp_oob_byte1(),
+            FragmentConfig::tcp_disorder_byte1(),
+        ] {
             let mut acceptor =
                 boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls())
                     .unwrap();
@@ -1923,12 +2223,9 @@ mod tests {
 
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
             tcp.set_nodelay(true).unwrap();
+            let before_ttl = socket_ttl(&socket2::SockRef::from(&tcp), false);
 
-            let cfg = if use_oob {
-                FragmentConfig::tcp_oob_byte1()
-            } else {
-                FragmentConfig::tcp_header_sni()
-            };
+            let is_disorder = cfg.mode == FragmentMode::Disorder;
             let stream = TcpFragmentStream::new(tcp, cfg, true);
             let mut tls = tokio_boring::connect(config, host, stream)
                 .await
@@ -1939,6 +2236,15 @@ mod tests {
             let mut pong = [0u8; 4];
             tls.read_exact(&mut pong).await.unwrap();
             assert_eq!(&pong, b"pong");
+            if is_disorder {
+                if let TcpFragmentInner::Disorder(ref ds) = tls.get_ref().0 {
+                    assert_eq!(
+                        socket_ttl(&socket2::SockRef::from(&ds.inner), false),
+                        before_ttl,
+                        "DisorderStream must restore exact original socket TTL"
+                    );
+                }
+            }
             drop(tls);
             server_task.await.unwrap();
         }

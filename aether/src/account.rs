@@ -695,6 +695,7 @@ enum HandshakeRung {
     AutoEchTcpByte1,
     CompactNonPqTcpByte1,
     TcpOobByte1,
+    TcpDisorderByte1,
     TlsRecordByte1,
 }
 
@@ -707,6 +708,7 @@ impl HandshakeRung {
             Self::AutoEchTcpByte1 => "auto-ech-tcp-byte1",
             Self::CompactNonPqTcpByte1 => "compact-non-pq-tcp-byte1",
             Self::TcpOobByte1 => "tcp-oob-byte1",
+            Self::TcpDisorderByte1 => "tcp-disorder-byte1",
             Self::TlsRecordByte1 => "tls-record-byte1",
         }
     }
@@ -720,6 +722,7 @@ impl HandshakeRung {
             Self::TcpByte2 => crate::fragment::FragmentConfig::tcp_header_only(2),
             Self::AutoEchTcpByte1 => crate::fragment::FragmentConfig::tcp_header_only(1),
             Self::TcpOobByte1 => crate::fragment::FragmentConfig::tcp_oob_byte1(),
+            Self::TcpDisorderByte1 => crate::fragment::FragmentConfig::tcp_disorder_byte1(),
             Self::TlsRecordByte1 => crate::fragment::FragmentConfig::tls_record_byte1(),
         }
     }
@@ -762,14 +765,15 @@ fn next_handshake_rung(
 ) -> HandshakeRung {
     use crate::fragment::FragmentMode;
     let mut candidate = current;
-    for _ in 0..7 {
+    for _ in 0..8 {
         candidate = match candidate {
             HandshakeRung::Configured => HandshakeRung::TcpHeaderSni,
             HandshakeRung::TcpHeaderSni => HandshakeRung::TcpByte2,
             HandshakeRung::TcpByte2 => HandshakeRung::AutoEchTcpByte1,
             HandshakeRung::AutoEchTcpByte1 => HandshakeRung::CompactNonPqTcpByte1,
             HandshakeRung::CompactNonPqTcpByte1 => HandshakeRung::TcpOobByte1,
-            HandshakeRung::TcpOobByte1 => HandshakeRung::TlsRecordByte1,
+            HandshakeRung::TcpOobByte1 => HandshakeRung::TcpDisorderByte1,
+            HandshakeRung::TcpDisorderByte1 => HandshakeRung::TlsRecordByte1,
             HandshakeRung::TlsRecordByte1 => HandshakeRung::TcpHeaderSni,
         };
         let redundant_tcp_header = candidate == HandshakeRung::TcpHeaderSni
@@ -780,7 +784,10 @@ fn next_handshake_rung(
         let skip_auto_ech =
             candidate == HandshakeRung::AutoEchTcpByte1 && (explicit_ech || is_loopback);
         let skip_compact = candidate == HandshakeRung::CompactNonPqTcpByte1 && !has_pq;
-        let skip_oob = candidate == HandshakeRung::TcpOobByte1 && (has_upstream || is_loopback);
+        let skip_oob = matches!(
+            candidate,
+            HandshakeRung::TcpOobByte1 | HandshakeRung::TcpDisorderByte1
+        ) && (has_upstream || is_loopback);
         if !redundant_tcp_header && !skip_auto_ech && !skip_compact && !skip_oob {
             return candidate;
         }
@@ -2619,6 +2626,11 @@ mod tests {
         assert_eq!(
             next_handshake_rung(HandshakeRung::TcpByte2, &FragmentConfig::disabled(), false, true, false, false),
             HandshakeRung::TcpOobByte1
+        );
+        // After TcpOobByte1 on direct non-loopback paths, TcpDisorderByte1 (TTL=1) runs next.
+        assert_eq!(
+            next_handshake_rung(HandshakeRung::TcpOobByte1, &FragmentConfig::disabled(), false, true, false, false),
+            HandshakeRung::TcpDisorderByte1
         );
         // Compact non-PQ helper strips MLKEM/key_shares/ech_grease cleanly.
         let pq_fp = crate::tls::Fingerprint {
