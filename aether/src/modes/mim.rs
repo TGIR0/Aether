@@ -14,7 +14,7 @@ use crate::modes::masque::{
 };
 use crate::prompt::{select_ip_version, select_scan_mode_str, MIM_MANUAL_TIP};
 use crate::relay::{join_outcome, spawn_tcp_forwarder, spawn_udp_forwarder, TaskGuard};
-use crate::{account, exitloc, masque_h2, prober, quic, tls};
+use crate::{account, exitloc, masque_h2, nat64, prober, quic, tls};
 
 const MASQUE_DATAGRAM_OVERHEAD: usize = 70;
 
@@ -153,11 +153,23 @@ fn mim_inner_h2(outer_h2: bool) -> bool {
     outer_h2 && !crate::settings::flag("AETHER_MIM_INNER_H3")
 }
 
+fn mim_nat64_v4_fallback(outer: SocketAddr, pinned_inner: bool) -> Option<SocketAddr> {
+    if pinned_inner || outer.is_ipv4() {
+        return None;
+    }
+    prober::MASQUE_VERIFIED_GATEWAYS
+        .iter()
+        .filter_map(|entry| entry.parse::<IpAddr>().ok())
+        .find(IpAddr::is_ipv4)
+        .map(|ip| SocketAddr::new(ip, MASQUE_INNER_PORT))
+}
+
 async fn run_masque_in_masque(
     primary: &account::Identity,
     secondary: &account::Identity,
     peer: SocketAddr,
     inner_peers: &[SocketAddr],
+    pinned_inner: bool,
     ech: Option<Vec<u8>>,
     listeners: &Listeners,
 ) -> Result<()> {
@@ -183,17 +195,39 @@ async fn run_masque_in_masque(
         },
     )
     .await?;
+    let _outer_guard = TaskGuard(vec![outer.exit.abort_handle()]);
 
-    let mut chosen: Option<(SocketAddr, MasqueHop, TaskGuard)> = None;
-    let inner_h2 = mim_inner_h2(h2);
-
-    for inner_peer in inner_peers
+    let policy = exitloc::Policy::from_env();
+    let edges: Vec<SocketAddr> = inner_peers
         .iter()
         .copied()
         .filter(|candidate| candidate.ip() != peer.ip())
-    {
-        let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, inner_peer, inner_h2);
-        let headers = if inner_peer.is_ipv4() { 28 } else { 48 };
+        .collect();
+    let routes = nat64::resolve_inner_routes(
+        &outer.stack,
+        edges,
+        policy.as_ref(),
+        &secondary.device_id,
+        "mim",
+        "masque",
+        mim_nat64_v4_fallback(peer, pinned_inner),
+    )
+    .await?;
+
+    let mut chosen: Option<(nat64::Route, MasqueHop, TaskGuard)> = None;
+    let inner_h2 = mim_inner_h2(h2);
+    let mut through_nat64 = false;
+
+    for route in routes {
+        if through_nat64 && route.nat64.is_none() {
+            log::warn!(
+                "[-] no NAT64 carried the inner masque hop, so mim dials directly and comes out where you connect from"
+            );
+        }
+        through_nat64 = route.nat64.is_some();
+
+        let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, route.dial, inner_h2);
+        let headers = if route.dial.is_ipv4() { 28 } else { 48 };
 
         if !inner_h2 && inner_datagram + headers > outer_mtu {
             log::warn!(
@@ -203,12 +237,12 @@ async fn run_masque_in_masque(
         }
 
         let (forwarder, forwarder_guard) = if inner_h2 {
-            spawn_tcp_forwarder(&outer.stack, inner_peer).await?
+            spawn_tcp_forwarder(&outer.stack, route.dial).await?
         } else {
-            spawn_udp_forwarder(&outer.stack, inner_peer).await?
+            spawn_udp_forwarder(&outer.stack, route.dial).await?
         };
         log::info!(
-            "[*] trying inner MASQUE edge {inner_peer} through the outer tunnel via {forwarder}"
+            "[*] trying inner MASQUE edge {route} through the outer tunnel via {forwarder}"
         );
 
         match establish_masque(
@@ -230,29 +264,43 @@ async fn run_masque_in_masque(
         )
         .await
         {
-            Ok(hop) => {
-                log::info!("[+] inner MASQUE tunnel established through {inner_peer}");
-                chosen = Some((inner_peer, hop, forwarder_guard));
-                break;
-            }
+            Ok(mut hop) => match exitloc::settle(&hop.stack, &policy, "masque-in-masque").await {
+                Ok(()) => {
+                    if let Some(prefix) = &route.nat64 {
+                        nat64::remember(prefix);
+                    }
+                    log::info!("[+] inner MASQUE tunnel established through {route}");
+                    chosen = Some((route, hop, forwarder_guard));
+                    break;
+                }
+                Err(e) => {
+                    hop.exit.abort();
+                    let _ = (&mut hop.exit).await;
+                    if !through_nat64 {
+                        outer.exit.abort();
+                        let _ = (&mut outer.exit).await;
+                        return Err(e);
+                    }
+                    log::warn!("[-] inner MASQUE edge {route}: {e}");
+                }
+            },
             Err(e) => log::info!(
-                "[-] inner edge {inner_peer} does not serve masque from inside the tunnel: {e}"
+                "[-] inner edge {route} does not serve masque from inside the tunnel: {e}"
             ),
         }
     }
 
-    let Some((inner_peer, mut inner, _forwarder_guard)) = chosen else {
+    let Some((inner_route, mut inner, _forwarder_guard)) = chosen else {
+        outer.exit.abort();
+        let _ = (&mut outer.exit).await;
         return Err(AetherError::from(TunnelError::NoInnerMasqueEdge));
     };
-
-    let policy = exitloc::Policy::from_env();
-    exitloc::settle(&inner.stack, &policy, "masque-in-masque").await?;
 
     if let Some(ref tun_guard) = inner.tun_guard {
         tun_guard.activate_routes(peer.ip())?;
     }
 
-    log::info!("[+] masque-in-masque ready: {peer} (outer) and {inner_peer} (inner)");
+    log::info!("[+] masque-in-masque ready: {peer} (outer) and {inner_route} (inner)");
 
     #[derive(PartialEq)]
     enum Winner {
@@ -379,6 +427,7 @@ pub(crate) async fn run_mim(
             &secondary,
             outer,
             &candidates,
+            pinned.inner.is_some(),
             tls::session_ech(),
             &listeners,
         )
@@ -554,5 +603,30 @@ mod tests {
         assert!(dgram_h3 + 28 <= 1400 && mtu_h3 < dgram_h3);
 
         crate::settings::remove("AETHER_MIM_INNER_H3");
+    }
+
+    #[test]
+    fn mim_nat64_v4_fallback_only_fires_for_unpinned_ipv6_outer() {
+        let v4: SocketAddr = "162.159.199.2:443".parse().unwrap();
+        let v6: SocketAddr = "[2606:4700:d0::a29f:c601]:443".parse().unwrap();
+
+        assert_eq!(mim_nat64_v4_fallback(v4, false), None);
+        assert_eq!(mim_nat64_v4_fallback(v6, true), None);
+        let fb = mim_nat64_v4_fallback(v6, false).expect("verified v4 fallback");
+        assert!(fb.is_ipv4());
+        assert_eq!(fb.port(), MASQUE_INNER_PORT);
+    }
+
+    #[test]
+    fn mim_inner_budget_handles_nat64_ipv6_dial_for_h3_and_h2() {
+        let nat64_dial: SocketAddr = "[2a00:1098:2b::1:a29f:c602]:443".parse().unwrap();
+        let (h3_dgram, h3_mtu) = mim_inner_budget(TUNNEL_MTU, nat64_dial, false);
+        assert!(h3_dgram >= quic::MIN_DATAGRAM_SIZE);
+        assert!(h3_dgram + 48 <= TUNNEL_MTU);
+        assert!(h3_mtu >= 576 && h3_mtu < h3_dgram);
+
+        let (h2_dgram, h2_mtu) = mim_inner_budget(H2_TUNNEL_MTU, nat64_dial, true);
+        assert_eq!(h2_dgram, quic::MAX_DATAGRAM_SIZE);
+        assert!(h2_mtu >= 1200 && h2_mtu < H2_TUNNEL_MTU);
     }
 }
