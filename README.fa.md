@@ -1,202 +1,160 @@
-# Aether
+# Aether (اتر)
 
 ![Aether](Docs/Aether_ar.png)
 
-<a href="https://trendshift.io/repositories/112657" target="_blank"><img src="https://trendshift.io/api/badge/repositories/112657" alt="CluvexStudio%2FAether | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
+**[🇬🇧 English README](README.md)** · **[دانلود بیلدهای آزمایشی Nightly](https://github.com/TGIR0/Aether/releases/tag/nightly)** · **[اسکریپت‌های استارت تمام دستگاه‌ها](scripts/start/)** · **[مستندات SDK v2](Docs/SDK.md)** · **[راهنمای کامل](Docs/DOCS.fa.md)** · **[امنیت](SECURITY.md)**
 
-### اینترنت آزاد برای همه :))
+> [!CAUTION]
+> **هشدار مهم — فورک توسعه‌ای و بیلدهای آزمایشی (`nightly`)**
+>
+> این مخزن (`TGIR0/Aether`) فورک آزمایشی و در حال توسعه‌ی پروژه‌ی اصلی **[CluvexStudio/Aether](https://github.com/CluvexStudio/Aether)** (به‌روزشده روی `v2.5.0`) برای پیاده‌سازی و تست تکنیک‌های جدید ضد-DPI، ترابری، مسیریابی، امنیت و SDK موبایل پیش از ادغام در نسخه رسمی است.
+>
+> تمام فایل‌های باینری در بخش ریلیز با تگ [`nightly`](https://github.com/TGIR0/Aether/releases/tag/nightly) **آزمایشی هستند و ممکن است باگ، خطا یا ناپایداری داشته باشند**. برای نسخه پایدار و رسمی از [ریلیزهای CluvexStudio/Aether](https://github.com/CluvexStudio/Aether/releases/latest) استفاده کنید.
 
-**[🇬🇧 English README](README.md)** · **[📖 مستندات کامل](Docs/GUIDE.fa.md)** · **[SDK v2](Docs/SDK.md)** · **[امنیت](SECURITY.md)**
+---
 
-Aether یک کلاینت دور زدن سانسور اینترنت است که برای شبکه‌های به‌شدت محدود و فیلترشده طراحی شده است. این برنامه به‌صورت خودکار مسیرهای قابل‌دسترس را پیدا می‌کند، یک تونل رمزنگاری‌شده برقرار می‌کند و یک پراکسی محلی SOCKS5 در اختیار برنامه‌های شما قرار می‌دهد.
+## اتر (Aether) چیست؟
 
-برخلاف VPNهای سنتی، Aether برای محیط‌هایی ساخته شده که در آن‌ها بازرسی عمیق بسته‌ها (DPI)، شناسایی الگوی پروتکل، محدودسازی UDP و مسدودسازی مقصدها به‌طور گسترده انجام می‌شود.
+Aether یک کلاینت ضدسانسورِ نوشته‌شده با Rust بر پایه **Cloudflare WARP (پروتکل MASQUE روی HTTP/3 و HTTP/2 و همچنین WireGuard)** است. به‌طور خودکار گیت‌وی‌های سالم را پیدا می‌کند، پیش از باز کردن پراکسی محلی عبور واقعی داده (Data-Plane) را راستی‌آزمایی می‌کند و خودش را با شبکه‌های دارای DPI، محدودیت UDP، فیلتر SNI و ارسال RST تطبیق می‌دهد.
 
-## ویژگی‌ها
+```mermaid
+flowchart LR
+    Apps["مرورگر / برنامه‌ها / V2Ray / سیستم"] --> Inbound["ورودی محلی\nSOCKS5 + HTTP CONNECT + UDP/UoT\nیا TUN بومی (--tun)"]
+    Inbound --> Router["مسیریابی و DNS\nقواعد Trie · تشخیص SNI روی TLS/QUIC\nکش DoH/DoT · FakeIP v4/v6"]
+    Router --> Transport["انتخاب خودکار ترابری (--auto)\nH3 (QUIC BBR2) -> استخر H2 (x4)\nWireGuard · --gool · --mim · Tor · Psiphon"]
+    Transport --> Evasion["لایه ضد-DPI\nپروفایل Chrome 154 PQ · ECH بدون DNS\nSTUN ICE Opener / نویز RFC\nTCP OOB · تکه‌سازی رکورد TLS"]
+    Evasion --> Edge["لبه Cloudflare WARP\nمستقیم یا خروج خارجی (--handshake-via / --oob-region)"]
+```
 
-- کشف خودکار بهترین مسیر، همراه با تأیید واقعیِ عبور داده (data-plane) تا یه گیت‌وی فقط وقتی سالم حساب بشه که واقعاً داده رد کند، نه فقط چون به دست‌دادن جواب داده
-- پشتیبانی از MASQUE (HTTP/3 و HTTP/2)، با امکان فرگمنت کردن TLS ClientHello روی HTTP/2
-- پشتیبانی از WireGuard
-- WireGuard روی MASQUE (`--gool`)، یک تونل WireGuard داخل یک تونل MASQUE برای نشانی خروجی دیگر
-- حالت تونل‌در‌تونل WireGuard (`--gool-classic`)، با پیدا کردن خودکار هر دو هاپ یا دادن دستی نشانی آن‌ها
-- استتار ترافیک
-- قواعد مسیریابی بر اساس دامنه، نشانی یا پورت، که نام را از server name در TLS برمی‌دارد تا پشت tun هم کار کند
-- پشتیبانی از پراکسی بالادست، تا ایتر بتواند از دل یک VPN یا پراکسی دیگر که روی همان دستگاه اجراست بیرون برود
-- اتصال مجدد خودکار، و اتصال سریع به آخرین گیت‌وی سالم برای رد شدن از اسکن دوباره
-- پراکسی محلی SOCKS5 و HTTP CONNECT همراه با `--proxy-auth`، `--allow-from` و حالت بومی L3 `--tun` (با بازیابی خودکار مسیرها `--cleanup`)
-- جابه‌جایی جغرافیایی QUIC (`--oob-region auto|<CC>` و `--oob-proxy`) برای خروج خارجی روی UDP مستقیم
-- عیب‌یاب سریع (`aether doctor [--json]`)، حالت بدون نوشتن روی دیسک (`--ephemeral`)، لاگ ساخت‌یافته (`--log-format json`)، سقف مصرف اسکن (`--scan-max-bytes`) و کتابخانه C-ABI v2 ([`Docs/SDK.md`](Docs/SDK.md))
-- پرچم‌های خط فرمان، متغیرهای محیطی، فایل پیکربندی JSON v2 (`--config-json`)، یا سؤال‌های تعاملی — هرکدوم رو که بخوای
-- پشتیبانی از Linux، Windows، macOS و Android (Termux)
+---
 
-## دانلود
+## شروع سریع برای همه دستگاه‌های پشتیبانی‌شده
 
-نسخه‌های آماده (باینری) از بخش **Releases** برای سیستم‌عامل‌های زیر قابل دریافت هستند:
+فایل‌های استارت آماده در پوشه‌ی [`scripts/start/`](scripts/start/) قرار دارند و داخل بسته‌ی هر پلتفرم در ریلیز [`nightly`](https://github.com/TGIR0/Aether/releases/tag/nightly) هم گنجانده شده‌اند. تمام این فایل‌ها با بهترین تنظیمات پیش‌فرض (`--auto` با سوییچ خودکار H3→H2 Pool، پروفایل TLS کروم PQ، کنترل ازدحام BBR2، لاگ چرخشی با سانسور خودکار اطلاعات حساس، و بایند امن روی `127.0.0.1`) آماده شده‌اند و هر فلگ اضافی که بدهید مستقیماً به `aether` منتقل می‌کنند.
 
-- Linux
-- Windows
-- macOS
-- Android (Termux)
+| دستگاه / سیستم‌عامل | فایل دانلود (Nightly) | فایل استارت آماده | پراکسی پیش‌فرض |
+| --- | --- | --- | --- |
+| **ویندوز (x86_64)** | `aether-windows-x86_64.zip` | [`start-windows.bat`](scripts/start/start-windows.bat) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
+| **لینوکس (x86_64 glibc)** | `aether-linux-x86_64.tar.gz` | [`start-linux.sh`](scripts/start/start-linux.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
+| **مک (Apple Silicon / Intel)** | `aether-macos-arm64.tar.gz` / `x86_64` | [`start-macos.sh`](scripts/start/start-macos.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
+| **اندروید (Termux + SDK v2)** | `aether-android-arm64.tar.gz` / `armv7` / `x86_64` | [`start-android-termux.sh`](scripts/start/start-android-termux.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
+| **روتر OpenWrt / لینوکس استاتیک (`musl`)** | `aether-linux-aarch64-musl.tar.gz` / `x86_64-musl` | [`start-openwrt.sh`](scripts/start/start-openwrt.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
+| **داکر (Docker)** | بیلد از `Dockerfile` | [`start-docker.sh`](scripts/start/start-docker.sh) | SOCKS5 `127.0.0.1:1819` · HTTP `127.0.0.1:1820` |
 
-### نصب یک‌خطی روی Termux (اندروید)
+### ۱. ویندوز (Windows)
+1. فایل `aether-windows-x86_64.zip` را از [ریلیز `nightly`](https://github.com/TGIR0/Aether/releases/tag/nightly) دانلود و استخراج کنید.
+2. روی `start-windows.bat` دوبار کلیک کنید (یا از ترمینال با فلگ دلخواه اجرا کنید، مثلاً `start-windows.bat --h2` یا `start-windows.bat doctor`).
+3. پراکسی سیستم یا برنامه را روی `socks5h://127.0.0.1:1819` یا `http://127.0.0.1:1820` تنظیم کنید.
 
-این دستور رو کپی کن و توی ترموکس بزن:
-
+### ۲. لینوکس (Linux)
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CluvexStudio/aether/main/aether.sh -o aether.sh && chmod +x aether.sh && ./aether.sh install
+tar -xzf aether-linux-x86_64.tar.gz
+chmod +x aether start-linux.sh
+./start-linux.sh
 ```
 
-این اسکریپت خودش معماری دستگاهت رو تشخیص می‌ده، نسخه‌ی مناسب رو دانلود می‌کنه، چک‌سامش رو تأیید می‌کنه و `aether` رو توی `$PREFIX/bin` نصب می‌کنه. بعدش با دستور زیر اجراش کن:
-
+### ۳. مک (macOS)
 ```bash
-aether
+# برای مک‌های سری M از arm64 و برای اینتل از x86_64 استفاده کنید
+tar -xzf aether-macos-arm64.tar.gz
+chmod +x aether start-macos.sh
+./start-macos.sh   # به‌صورت خودکار quarantine مک را پاک می‌کند
 ```
 
-برای آپدیت بعداً: `./aether.sh update`
-برای حذف: `./aether.sh uninstall`
-
-## ساخت (Build)
-
-### پیش‌نیازها
-
-- Rust، آخرین نسخه‌ی پایدار
-- کامپایلر C/C++
-- CMake
-
-پوشه‌ی `quiche` باید در کنار پوشه‌ی `aether` قرار داشته باشد:
-
-```text
-<repo>/
-  aether/
-  quiche/
-```
-
-ساخت پروژه:
-
+### ۴. اندروید (Termux)
 ```bash
-cd aether
-cargo build --release
+tar -xzf aether-android-arm64.tar.gz
+chmod +x aether start-android-termux.sh
+./start-android-termux.sh
 ```
+بسته اندروید علاوه بر باینری CLI، شامل کتابخانه `libaether.so` (با هم‌ترازی 16KB برای اندروید ۱۵+ و بدون وابستگی به `libc++_shared.so`) و هدر `include/aether.h` برای سازندگان اپ است. راهنما: [`Docs/SDK.md`](Docs/SDK.md).
 
-فایل نهایی:
-
-```text
-aether/target/release/aether
+### ۵. روتر OpenWrt (`musl` استاتیک)
+معماری روتر را با `uname -m` چک کنید (`aarch64` یا `x86_64`؛ معماری MIPS پشتیبانی نمی‌شود):
+```sh
+tar -xzf aether-linux-aarch64-musl.tar.gz
+mv aether /usr/bin/aether
+chmod +x /usr/bin/aether start-openwrt.sh
+./start-openwrt.sh
 ```
+فایل `start-openwrt.sh` کاملاً سازگار با BusyBox/POSIX `sh` است، با پروفایل کم‌مصرف `ultralow` اجرا می‌شود، هویت WARP را در `/etc/aether` (حافظه دائمی) نگه می‌دارد و لاگ کم‌حجم را در `/tmp/aether.log` (رم) می‌نویسد تا به حافظه فلش روتر فشار نیاید. راهنمای سرویس بوت: [`Docs/OPENWRT.en.md`](Docs/OPENWRT.en.md).
 
-## داکر (Docker)
-
-شما می‌توانید Aether را در یک محیط ایزوله با استفاده از داکر اجرا کنید. ایمیج رسمی برنامه روی GitHub Container Registry (GHCR) در دسترس است.
-
-> **پراکسی SOCKS5 هیچ احراز هویتی ندارد.** هر کسی که به این پورت دسترسی داشته باشد می‌تواند از تونل شما استفاده کند. همه‌ی دستورهای زیر پورت را فقط روی `127.0.0.1` منتشر می‌کنند تا تنها از خود دستگاه شما قابل دسترسی باشد. آن را با `-p 1819:1819` عوض نکنید، چون آن شکل روی همه‌ی اینترفیس‌های سیستم گوش می‌دهد و پراکسی را به یک رله‌ی باز تبدیل می‌کند. اگر واقعاً نیاز دارید به دستگاه‌های دیگر سرویس بدهید، جلوی آن یک لایه‌ی با احراز هویت بگذارید و پورت را با فایروال محدود کنید.
-
-والیوم `-v aether-data:/data` هویت WARP ساخته‌شده را بین اجراها نگه می‌دارد. بدون آن، هر بار اجرا یک دستگاه کاملاً جدید ثبت می‌شود و Cloudflare کم‌کم آدرس شما را محدود می‌کند.
-
-دریافت و اجرای ایمیج از پیش‌ساخته‌شده (برای تنظیمات اولیه به حالت تعاملی نیاز است):
-
+### ۶. داکر (Docker)
 ```bash
-docker run -it -p 127.0.0.1:1819:1819 -v aether-data:/data ghcr.io/cluvexstudio/aether:latest
+./scripts/start/start-docker.sh
 ```
+هویت WARP را در والیوم `aether-data:/data` ذخیره می‌کند و پورت‌ها را فقط روی `127.0.0.1` باز می‌کند.
 
-همچنین می‌توانید با ارسال متغیرهای محیطی از پرسش‌های اولیه عبور کنید:
-
-```bash
-docker run -it -p 127.0.0.1:1819:1819 -v aether-data:/data \
-  -e AETHER_PROTOCOL=masque \
-  -e AETHER_SCAN=balanced \
-  ghcr.io/cluvexstudio/aether:latest
-```
-
-در صورتی که ترجیح می‌دهید ایمیج را خودتان بیلد کنید:
-
-```bash
-docker build -t aether .
-docker run -it -p 127.0.0.1:1819:1819 -v aether-data:/data aether
-```
-
-## اجرا
-
-برنامه را بدون هیچ آرگومانی اجرا کنید و به سؤال‌ها جواب بدید:
-
-```bash
-./target/release/aether
-```
-
-یا با پرچم‌ها از سؤال‌ها رد شید:
-
-```bash
-./target/release/aether --masque -4 --scan turbo --noize firewall
-```
-
-روی ویندوز، به‌جای اون کافیه روی `run-aether.bat` (که همراه zip ریلیز میاد) دابل‌کلیک کنی — یه ترمینال باز می‌کنه، `aether.exe` رو اجرا می‌کنه، و بعدش پنجره رو باز نگه می‌داره تا هر خطایی رو بتونی بخونی.
-
-هر سؤال یه پرچم و یه متغیر محیطی معادل داره. برای لیست کامل `aether help` (یا `--help`) رو بزن — همهٔ پرچم‌ها، همهٔ متغیرها و کار هرکدوم — یا به راهنماهای پایین‌تر مراجعه کن.
-
-پس از اجرا، پراکسی SOCKS5 روی آدرس زیر در دسترس خواهد بود:
-
-```text
-127.0.0.1:1819
-```
-
-نمونه تست:
-
+### تست سالم بودن اتصال
 ```bash
 curl -x socks5h://127.0.0.1:1819 https://www.cloudflare.com/cdn-cgi/trace
 ```
+اگر خروجی `warp=on` و کد دیتاسنتر کلودفلر (مثل `colo=FRA`) نمایش داده شد، تونل سالم و فعال است.
 
-## پروتکل‌های پشتیبانی‌شده
+---
 
-### MASQUE (پیشنهادی)
+## راهنمای یادگیری قابلیت‌های کلیدی اتر
 
-ترافیک را از طریق HTTP/3 (QUIC) یا HTTP/2 (TLS) عبور می‌دهد تا تا حد ممکن شبیه ترافیک عادی HTTPS باشد.
+### ۱. انتخاب خودکار ترابری (`--auto`) و استخر HTTP/2 (`--h2-pool`)
+- **MASQUE روی HTTP/3 (QUIC):** کمترین پینگ، کنترل ازدحام `BBR2`، ارسال دسته‌ای UDP (`GSO`/`GRO`)، مهاجرت پورت بدون قطع شدن اتصال، و پشتیبانی از MTUهای تخریب‌شده.
+- **MASQUE روی HTTP/2 (TCP) با استخر تونل (`--h2-pool 4`):** اگر روی اینترنت شما UDP/QUIC بسته باشد یا پکت‌لاس سنگین داشته باشد، `--auto` خودکار به HTTP/2 روی TCP می‌رود و ترافیک را بین چند تونل موازی پخش می‌کند تا هم مشکل Head-of-Line Blocking حذف شود و هم اگر DPI یکی از اتصال‌ها را RST کرد، بقیه اتصال‌ها بدون قطعی ادامه دهند.
+- **تأیید واقعی عبور داده و Watchdog:** اتر صرفاً با پاسخ هندشیک، پراکسی را باز نمی‌کند؛ اول عبور واقعی پکت را تست می‌کند و حین کار هم با پروب دوره‌ای (`--health-probe-secs`) اگر تونل به بلک‌هول رفت، خودکار ری‌کانکت می‌کند.
 
-### WireGuard
+### ۲. لایه ضد-DPI و استتار ترافیک
+- **پروفایل‌های فینگرپرینت TLS مرورگر (`--tls-profile`):** شبیه‌سازی واقعی `chrome` (کروم ۱۵۴ با `X25519MLKEM768` پساکوانتومی)، `firefox`، `safari`، `semi-python` و `semi-go`.
+- **ECH بدون نیاز به DNS:** پشتیبانی از RFC 9849 `retry_configs` و تکه‌سازی بایت-۱ همراه با مدیریت `HelloRetryRequest`.
+- **دور زدن DPI روی TCP/H2:** پشتیبانی از `--tcp-oob` (بدون نیاز به روت)، `--tls-record-merge` و `--tls-0len`.
+- **بازکننده STUN (`--opener`) در برابر نویز چندپروتکلی (`--noize`):**
+  - `--opener auto` (پیش‌فرض اسکریپت‌ها): ارسال پکت WebRTC/ICE STUN نسخه `v2.5.0` + `quic-v2` و بازگشایی مجدد فلو پس از ۱۵ ثانیه سکوت (`KeptOpen`).
+  - `--noize stealth|firewall|gfw|stun|0rtt|dtls|dns|ntp|ikev2`: پکت‌های فریب استاندارد RFC با طول و فاصله زمانی تصادفی (هم برای H3 و هم WireGuard).
 
-یک تونل سریع، سبک و کم‌هزینه که برای شبکه‌هایی با بازرسی کمتر مناسب است.
+### ۳. خروج با IP خارجی و زنجیره‌سازی
+- **مهاجرت جغرافیایی (`--handshake-via DE` / `--oob-region`):** هندشیک اولیه از مسیر کمکی خارج انجام می‌شود تا کلودفلر IP خروجی خارجی اختصاص دهد، سپس ترافیک اصلی با سرعت کامل روی خط مستقیم خودتان منتقل می‌شود.
+- **حالت‌های تونل‌در‌تونل و مکمل:** WireGuard کلاسیک (`--wg`)، وایرگارد روی MASQUE با خروج NAT64 (`--gool`)، وایرگارد دوگانه (`--gool-classic`)، MASQUE دوگانه (`--mim`)، و `--tor` / `--psiphon`.
+- **قفل کردن روی کارت شبکه خاص (`--egress-iface`):** اگر هم‌زمان چند اینترنت دارید (مثلاً مودم + هات‌اسپات USB موبایل)، می‌توانید تمام خروجی اتر را بدون تغییر روتینگ سیستم روی یک کارت شبکه مشخص ببندید.
 
-### WireGuard روی MASQUE (`--gool`)
+### ۴. ورودی‌ها، UDP/QUIC، TUN بومی، مسیریابی و عیب‌یابی
+- **پراکسی یکپارچه:** SOCKS5 (با پشتیبانی کامل UDP Associate و `UoT` v1/v2 برای انتقال ترافیک UDP/QUIC) + HTTP CONNECT، همراه با `--proxy-auth` و `--allow-from`.
+- **حالت TUN بومی (`--tun`):** پشتیبانی از WinTun ویندوز، `/dev/net/tun` لینوکس و `utun` مک، همراه با بازیابی خودکار روت پس از کرش (`--cleanup`) و جلوگیری از نشت IPv6 (`--tun-block-ipv6`).
+- **عیب‌یاب سریع (`aether doctor`):** وضعیت ساعت سیستم، دسترس‌پذیری IPv4/IPv6، پیشوند NAT64 و پورت‌های کلودفلر را در چند ثانیه گزارش می‌دهد.
+- **لاگ‌گیری امن و تمیز:** لاگ چرخشی (`--log-file`) با سانسور خودکار کلیدها و IPها (`--log-redact safe|strict`) و حالت کاملاً در رم (`--ephemeral`).
 
-یک تونل WireGuard که داخل یک تونل MASQUE اجرا می‌شود. شبکه‌ی شما فقط هاپ MASQUE را می‌بیند؛ هاپ WireGuard از داخل آن وصل می‌شود، پس کلادفلر به‌جای نشانی شما لبه‌ی MASQUE را می‌بیند و به تونل WireGuard یک IP خروجی دیگر می‌دهد. هاپ MASQUE با اسکن پیدا می‌شود یا با `--peer` داده می‌شود؛ هاپ WireGuard همان نقطه‌ای است که کلیدش نام می‌برد، روی پورت 2408، مگر اینکه `--gool-peer` نقطه‌ی دیگری بدهد.
+---
+
+## چند دستور کاربردی با اسکریپت‌های استارت
+
+بدون نیاز به ویرایش اسکریپت‌ها می‌توانید هر تنظیمی را موقع اجرا تغییر دهید:
 
 ```bash
-./target/release/aether --gool
+# اجبار به استفاده از HTTP/2 (مناسب وقتی اپراتور روی UDP پکت‌لاس سنگین دارد)
+./start-linux.sh --h2
+
+# اجبار به HTTP/3 با پروفایل نویز چندپروتکلی gfw
+AETHER_OPENER=off AETHER_NOIZE=gfw ./start-linux.sh --h3
+
+# اجرای تست سلامت شبکه و پورت‌ها
+./start-linux.sh doctor
+
+# بستن خروجی روی یک کارت شبکه مشخص (مثلاً اینترنت USB گوشی)
+./start-linux.sh --egress-iface eth1
+
+# فعال‌سازی تشخیص خودکار IPv6
+AETHER_IP=auto ./start-linux.sh
 ```
 
-### تونل‌در‌تونل WireGuard (`--gool-classic`)
+---
 
-gool قدیمی: یک اتصال WireGuard که داخل یک اتصال WireGuard دیگر اجرا می‌شود و یک لایه رمزنگاری اضافه فراهم می‌کند.
+## ساخت از سورس (Build)
 
-دو هاپ آن به‌صورت پیش‌فرض با اسکن پیدا می‌شوند. اگر خودتان نشانی‌هایی را می‌شناسید که روی شبکه‌تان کار می‌کنند، به‌جای اسکن آن‌ها را این‌طور بدهید: `--wiw-outer 162.159.192.1:2408 --wiw-inner 188.114.96.1:2408`، یا هر دو را با هم: `--wiw-peers 162.159.192.1:2408,188.114.96.1:2408`. نوشتن پورت الزامی است — اینکه کدام پورت رد می‌شود همان چیزی است که از شبکه‌ای به شبکه‌ی دیگر فرق می‌کند، پس پورتی فرض نمی‌شود. اگر فقط یکی را بدهید، اسکن دنبال آن یکی می‌گردد.
+پیش‌نیازها: آخرین نسخه پایدار Rust، کامپایلر C/C++، CMake، Ninja (و در ویندوز NASM؛ برای Tor/Psiphon نسخه Go 1.26+).
 
-## مستندات
+```bash
+cd aether
+cargo build --release --locked --bin aether
+```
 
-مستندات کامل در فایل‌های زیر موجود است:
+فایل خروجی: `aether/target/release/aether` (یا `aether.exe` در ویندوز).
 
-- [Docs/GUIDE.fa.md](Docs/GUIDE.fa.md) — راهنمای فارسی
-- [Docs/GUIDE.en.md](Docs/GUIDE.en.md) — English guide
+## سازنده اصلی
 
-## سازندگان
-
-توسعه داده شده توسط **CluvexStudio**. :))
-
-بخش MASQUE این پروژه بر پایه کتابخانه **Quiche** از Cloudflare توسعه یافته است.
-
-تلگرام: https://t.me/CluvexStudio
-
-## مشارکت
-
-**اگر توسعه‌دهنده باتجربه شبکه یا مهندس پروتکل هستید، از مشارکت شما استقبال می‌کنیم.**
-
-**لطفاً کد پروژه را تمیز، قابل نگهداری و مهندسی‌شده نگه دارید. مشارکت‌های بی‌کیفیت یا مبتنی بر وایب‌کدینگ پذیرفته نخواهند شد!!!**
-
-## حمایت مالی (Donate)
-
-اگه Aether به دردت خورده و می‌خوای از توسعه‌ش حمایت کنی:
-
-- **TRX (Tron):** `TRxVSHcoADZnBfztFmFb2TQopusAwWYEVR`
-- **BTC:** `bc1qnjnvzsa5avgj7n0uy383cv5zdxfjnvvp257egm`
-- **TON:** `UQAH75bXaaRUhZMwiF0ZujOXFDDmvLSPASKoOsWF0HNasiaM`
-
-## مجوز
-
-برای اطلاعات بیشتر، فایل `LICENSE` را مطالعه کنید.
+پروژه اصلی Aether توسط **[CluvexStudio](https://github.com/CluvexStudio/Aether)** ساخته و نگهداری می‌شود و تغییرات این فورک به‌صورت منظم در قالب Pull Request به مخزن رسمی ارسال می‌گردند.
