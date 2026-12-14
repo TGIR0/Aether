@@ -845,10 +845,12 @@ async fn nat64_route(cfg: &TunnelConfig, prefixes: &[crate::nat64::Prefix]) -> R
 async fn answering_nat64_udp(
     stack: &crate::netstack::StackHandle,
     prefixes: Vec<crate::nat64::Prefix>,
+    target_v4: Ipv4Addr,
+    port: u16,
 ) -> Vec<crate::nat64::Prefix> {
     let probes = prefixes
         .iter()
-        .map(|prefix| crate::nat64::answers_udp(stack, prefix));
+        .map(|prefix| crate::nat64::answers_udp(stack, prefix, target_v4, port));
     let answers = futures::future::join_all(probes).await;
     prefixes
         .into_iter()
@@ -888,7 +890,7 @@ async fn open_bootstrap_nat64_udp(
         .or_else(|| owned_carrier.as_ref().map(|c| &c.stack))
         .expect("carrier stack present");
 
-    prefixes = answering_nat64_udp(stack, prefixes).await;
+    prefixes = answering_nat64_udp(stack, prefixes, peer_v4, cfg.peer.port()).await;
     if prefixes.is_empty() {
         return Err(AetherError::Masque(
             "handoff: no NAT64 gateway answers UDP from here".into(),

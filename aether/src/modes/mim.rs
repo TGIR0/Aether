@@ -217,7 +217,11 @@ async fn run_masque_in_masque(
         }
         direct_edges
             .into_iter()
-            .map(nat64::Route::direct)
+            .map(|edge| nat64::Route {
+                edge,
+                dial: edge,
+                nat64: None,
+            })
             .collect::<Vec<_>>()
     } else {
         nat64::resolve_inner_routes(
