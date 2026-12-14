@@ -189,9 +189,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     handoff::forget();
     match cli::parse_args(args)? {
         cli::Parsed::Done => return Ok(()),
-        cli::Parsed::Doctor { json, dpi } => {
+        cli::Parsed::Doctor { json, dpi, nat64 } => {
             let _ = egress::init();
-            return Box::pin(doctor::run_cli(json, dpi)).await;
+            return Box::pin(doctor::run_cli(json, dpi, nat64)).await;
         }
         cli::Parsed::Run => {}
     }
@@ -238,6 +238,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     upstream::check_setting()?;
     handoff::check_setting()?;
     nat64::check_setting()?;
+    nat64::check_ingress_setting()?;
     proxy_guard::check_config()?;
     tun::validate_startup(
         tor::mode() == tor::Mode::Only,
@@ -323,11 +324,10 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         );
     }
 
-    let uses_nat64 = (protocol == Protocol::WarpInWarp && !gool_classic())
-        || protocol == Protocol::MasqueInMasque;
+    let uses_nat64 = protocol == Protocol::WarpInWarp || protocol == Protocol::MasqueInMasque;
     if !uses_nat64 && nat64::named()? {
         log::warn!(
-            "[-] the NAT64 you named is ignored on {}; only gool over MASQUE and MASQUE-in-MASQUE go through one",
+            "[-] the NAT64 you named is ignored on {}; only gool, gool-classic and MASQUE-in-MASQUE go through one",
             protocol.label()
         );
     }
@@ -335,6 +335,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     handoff::check_protocol(
         protocol.label(),
         !needs_udp_to_warp(protocol, gool_classic()),
+        protocol == Protocol::MasqueInMasque,
     )?;
 
     let mut tor_and_psiphon = TaskGuard::new();

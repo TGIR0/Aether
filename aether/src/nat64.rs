@@ -292,6 +292,75 @@ impl fmt::Display for Route {
 
 const NAT64_ANSWER_WAIT: Duration = Duration::from_secs(4);
 
+pub fn is_public_unicast_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_documentation()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_cgnat
+        && !is_benchmark
+}
+
+pub fn public_prefixes() -> Vec<Prefix> {
+    let mut out = Vec::new();
+    for prefix in PUBLIC
+        .iter()
+        .copied()
+        .flatten()
+        .chain(FOR_HANDSHAKE.iter())
+    {
+        if !out.iter().any(|p: &Prefix| p.net == prefix.net) {
+            out.push(*prefix);
+        }
+    }
+    out
+}
+
+pub fn check_ingress_setting() -> Result<()> {
+    ingress_setting().map(|_| ())
+}
+
+pub fn ingress_setting() -> Result<Setting> {
+    let raw = crate::settings::var("AETHER_INGRESS_NAT64").unwrap_or_default();
+    let spec = raw.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("off") {
+        return Ok(Setting::Off);
+    }
+    parse(spec)
+}
+
+/// Rewrites a public unicast IPv4 outer peer through `--ingress-nat64` when set.
+/// Loopback, private, link-local, and IPv6 addresses are returned unchanged.
+pub fn apply_ingress(addr: SocketAddr) -> Result<SocketAddr> {
+    let IpAddr::V4(v4) = addr.ip() else {
+        return Ok(addr);
+    };
+    if !is_public_unicast_v4(v4) {
+        return Ok(addr);
+    }
+    let prefix = match ingress_setting()? {
+        Setting::Prefixes(nets) => nets.first().copied(),
+        Setting::Auto => PUBLIC.first().and_then(|tier| tier.first()).map(|p| p.net),
+        Setting::Off => None,
+    };
+    let Some(net) = prefix else {
+        return Ok(addr);
+    };
+    let p = Prefix {
+        net,
+        country: country_of(net),
+    };
+    let translated = SocketAddr::new(IpAddr::V6(p.embed(v4)), addr.port());
+    log::info!("[+] ingress NAT64: dialing {addr} via {p} ({translated})");
+    Ok(translated)
+}
+
 pub async fn answers(outer: &netstack::StackHandle, prefix: &Prefix) -> bool {
     let through = IpAddr::V6(prefix.embed(Ipv4Addr::new(1, 1, 1, 1)));
     let dialled = outer.open_tcp(SocketAddr::new(through, 443));
@@ -299,6 +368,32 @@ pub async fn answers(outer: &netstack::StackHandle, prefix: &Prefix) -> bool {
         tokio::time::timeout(NAT64_ANSWER_WAIT, dialled).await,
         Ok(Ok(_))
     )
+}
+
+/// Probes NAT64 UDP reachability and 1200-byte MTU by sending a QUIC Version
+/// Negotiation probe (`0x0a0a0a0a`) to `[prefix::target_v4]:port`.
+pub async fn answers_udp(
+    outer: &netstack::StackHandle,
+    prefix: &Prefix,
+    target_v4: Ipv4Addr,
+    port: u16,
+) -> bool {
+    let Ok(udp) = outer.open_udp_tunnel().await else {
+        return false;
+    };
+    let (tx, mut rx) = udp.into_split();
+    let dst = SocketAddr::new(IpAddr::V6(prefix.embed(target_v4)), port);
+    let probe = crate::doctor::build_quic_vn_probe().to_vec();
+    if tx.send_to(dst, probe).await.is_err() {
+        tx.close().await;
+        return false;
+    }
+    let ok = match tokio::time::timeout(NAT64_ANSWER_WAIT, rx.recv()).await {
+        Ok(Some((_src, data))) => data.len() >= 7 && data[1..5] == [0, 0, 0, 0],
+        _ => false,
+    };
+    tx.close().await;
+    ok
 }
 
 pub fn plan_routes(
@@ -423,5 +518,43 @@ mod tests {
         assert_eq!(via_nat64[0].nat64, Some(nl));
         assert_eq!(via_nat64[1].dial, v6);
         assert_eq!(via_nat64[1].nat64, None);
+    }
+
+    #[test]
+    fn public_unicast_guard_blocks_private_loopback_and_cgnat() {
+        assert!(is_public_unicast_v4(Ipv4Addr::new(162, 159, 198, 2)));
+        assert!(is_public_unicast_v4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!is_public_unicast_v4(Ipv4Addr::LOCALHOST));
+        assert!(!is_public_unicast_v4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(!is_public_unicast_v4(Ipv4Addr::new(172, 16, 0, 2)));
+        assert!(!is_public_unicast_v4(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!is_public_unicast_v4(Ipv4Addr::new(169, 254, 169, 254)));
+        assert!(!is_public_unicast_v4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(!is_public_unicast_v4(Ipv4Addr::new(198, 18, 0, 1)));
+    }
+
+    #[tokio::test]
+    async fn apply_ingress_rewrites_public_v4_only_and_skips_loopback_and_v6() {
+        let ctx = std::sync::Arc::new(crate::context::InstanceContext::new());
+        crate::context::scope(ctx, async {
+            let pub_v4: SocketAddr = "162.159.198.2:443".parse().unwrap();
+            let lo_v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+            let v6: SocketAddr = "[2606:4700:d0::a29f:c602]:443".parse().unwrap();
+
+            assert_eq!(apply_ingress(pub_v4).unwrap(), pub_v4);
+
+            crate::settings::set("AETHER_INGRESS_NAT64", "NL");
+            assert_eq!(
+                apply_ingress(pub_v4).unwrap(),
+                "[2a00:1098:2b::1:a29f:c602]:443".parse().unwrap()
+            );
+            assert_eq!(apply_ingress(lo_v4).unwrap(), lo_v4);
+            assert_eq!(apply_ingress(v6).unwrap(), v6);
+
+            crate::settings::set("AETHER_INGRESS_NAT64", "off");
+            assert_eq!(apply_ingress(pub_v4).unwrap(), pub_v4);
+            assert!(public_prefixes().len() >= 5);
+        })
+        .await;
     }
 }

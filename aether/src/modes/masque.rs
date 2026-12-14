@@ -190,6 +190,7 @@ pub(crate) async fn quick_verify_masque_peer_rtt(
     ech: Option<Vec<u8>>,
     noize: noize::NoizeConfig,
 ) -> Option<std::time::Duration> {
+    let peer = crate::nat64::apply_ingress(peer).unwrap_or(peer);
     let (sni, opener) = match (crate::sni::current(), crate::opener::current()) {
         (Ok(sni), Ok(opener)) => (sni, opener),
         (Err(e), _) | (_, Err(e)) => {
@@ -734,6 +735,7 @@ pub(crate) struct Hop<'a> {
     pub(crate) startup: std::time::Duration,
     pub(crate) label: &'a str,
     pub(crate) tun: Option<&'a crate::tun::TunRuntime>,
+    pub(crate) handoff_carrier: Option<netstack::StackHandle>,
 }
 
 pub(crate) async fn establish_masque(
@@ -753,7 +755,16 @@ pub(crate) async fn establish_masque(
         startup,
         label,
         tun,
+        handoff_carrier,
     } = hop;
+    let peer = if handoff_carrier.is_none()
+        && (outer || (h2 && label.starts_with("masque-h2-")))
+        && !crate::handoff::enabled_for_hop(outer)
+    {
+        crate::nat64::apply_ingress(peer)?
+    } else {
+        peer
+    };
     let sni = crate::sni::current()?;
     let (chans, internals) = quic::channels();
     let quic::Channels {
@@ -842,7 +853,22 @@ pub(crate) async fn establish_masque(
                 Opener::NONE
             },
         };
-        if let Some(via) =
+        if let Some(carrier) = handoff_carrier {
+            let via_label = crate::handoff::via()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "handoff".to_string());
+            log::info!(
+                "[+] [{label}] MASQUE transport: HTTP/3 (QUIC) to {peer}, inner handshake through {via_label} then migrated onto outer tunnel (inner mtu {mtu}, datagram {})",
+                cfg.datagram_budget()
+            );
+            crate::context::spawn(crate::handoff::run_over_stack(
+                carrier,
+                cfg,
+                internals,
+                Some(addr_tx),
+                Some(ready_tx),
+            ))
+        } else if let Some(via) =
             crate::handoff::via().filter(|_| crate::handoff::enabled_for_hop(outer))
         {
             log::info!(
@@ -1029,6 +1055,7 @@ pub(crate) async fn run_masque_tunnel_with_peers(
             startup: masque_startup_timeout(),
             label: "masque",
             tun: listeners.tun(),
+            handoff_carrier: None,
         },
     )
     .await?;
@@ -1156,6 +1183,7 @@ async fn run_masque_h2_pool(
                     startup: target_startup,
                     label: &label,
                     tun: None,
+                    handoff_carrier: None,
                 },
             )
             .await
@@ -1180,6 +1208,7 @@ async fn run_masque_h2_pool(
                             startup,
                             label: &label,
                             tun: None,
+                            handoff_carrier: None,
                         },
                     )
                     .await
@@ -1249,6 +1278,7 @@ async fn run_masque_h2_pool(
                     startup,
                     label: &label,
                     tun: None,
+                    handoff_carrier: None,
                 },
             )
             .await;
@@ -1729,6 +1759,7 @@ mod tests {
                                     startup,
                                     label: "test",
                                     tun: None,
+                                    handoff_carrier: None,
                                 },
                             );
                             let _ = hop.await;
@@ -1847,6 +1878,7 @@ mod tests {
                     startup,
                     label: "test",
                     tun: None,
+                    handoff_carrier: None,
                 },
             );
             let _ = hop.await;

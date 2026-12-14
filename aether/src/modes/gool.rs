@@ -185,28 +185,81 @@ async fn run_warp_in_warp(
         establish_wg(&primary, peer, outer_mtu, true, keepalive, "outer", None).await?;
     tasks.push(outer_exit.abort_handle());
 
-    let (forwarder, _forwarder_guard) = spawn_udp_forwarder(&outer_stack, inner_peer).await?;
-    log::info!("[+] inner endpoint {inner_peer} tunneled through outer warp via {forwarder}");
-
-    log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
-    let (inner_stack, mut inner_exit, _tun_guard) = establish_wg(
-        &secondary,
-        forwarder,
-        inner_mtu,
-        false,
-        keepalive,
-        "inner",
-        listeners.tun(),
+    let policy = exitloc::Policy::from_env();
+    let routes = nat64::resolve_inner_routes(
+        &outer_stack,
+        vec![inner_peer],
+        policy.as_ref(),
+        &secondary.device_id,
+        "gool-classic",
+        "wireguard",
+        None,
     )
     .await?;
-    tasks.push(inner_exit.abort_handle());
 
-    let policy = exitloc::Policy::from_env();
-    exitloc::settle(&inner_stack, &policy, "warp-in-warp").await?;
+    let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
+    let mut chosen = None;
+    let mut through_nat64 = false;
+    for route in routes {
+        if through_nat64 && route.nat64.is_none() {
+            log::warn!("[-] no NAT64 carried the inner wireguard hop, {DIRECT_INNER_HOP}");
+        }
+        through_nat64 = route.nat64.is_some();
+        let (forwarder, forwarder_guard) = spawn_udp_forwarder(&outer_stack, route.dial).await?;
+        log::info!("[+] inner endpoint {route} tunneled through outer warp via {forwarder}");
+
+        log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
+        let (stack, exit, tun_guard) = match establish_wg(
+            &secondary,
+            forwarder,
+            inner_mtu,
+            false,
+            keepalive,
+            "inner",
+            listeners.tun(),
+        )
+        .await
+        {
+            Ok(hop) => hop,
+            Err(e) => {
+                log::warn!("[-] inner wireguard {route} failed: {e}");
+                last_error = e;
+                continue;
+            }
+        };
+        match exitloc::settle(&stack, &policy, "warp-in-warp").await {
+            Ok(()) => {
+                if let Some(prefix) = &route.nat64 {
+                    nat64::remember(prefix);
+                }
+                chosen = Some((route, stack, exit, tun_guard, forwarder_guard));
+                break;
+            }
+            Err(e) => {
+                exit.abort();
+                if !through_nat64 {
+                    outer_exit.abort();
+                    let _ = outer_exit.await;
+                    return Err(e);
+                }
+                log::warn!("[-] inner wireguard {route}: {e}");
+                last_error = e;
+            }
+        }
+    }
+
+    let Some((inner_route, inner_stack, mut inner_exit, _tun_guard, _forwarder_guard)) = chosen
+    else {
+        outer_exit.abort();
+        let _ = outer_exit.await;
+        return Err(last_error);
+    };
+    tasks.push(inner_exit.abort_handle());
 
     if let Some(ref tun_guard) = _tun_guard {
         tun_guard.activate_routes(peer.ip())?;
     }
+    log::info!("[+] warp-in-warp ready: {peer} (outer) and {inner_route} (inner)");
 
     #[derive(PartialEq)]
     enum Winner {
@@ -429,6 +482,7 @@ pub(crate) async fn run_gool_tunnel(
             startup: masque_startup_timeout(),
             label: "outer",
             tun: None,
+            handoff_carrier: None,
         },
     )
     .await?;

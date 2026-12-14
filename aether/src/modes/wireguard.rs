@@ -865,6 +865,11 @@ pub(crate) async fn establish_wg(
     TunnelExit,
     Option<crate::tun::TunAttachGuard>,
 )> {
+    let peer = if label != "inner" {
+        crate::nat64::apply_ingress(peer)?
+    } else {
+        peer
+    };
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
 

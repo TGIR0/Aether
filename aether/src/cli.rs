@@ -47,8 +47,8 @@ network, opens an encrypted tunnel, and serves it as a local SOCKS5 proxy.
 
 Usage:
   aether [OPTIONS]
-  aether doctor [--dpi] [--json]
-                           run read-only network, PoP, clock-skew, port & optional DPI diagnostics
+  aether doctor [--dpi] [--nat64] [--json]
+                           run read-only network, PoP, clock-skew, port, NAT64 & optional DPI diagnostics
   aether help              show this text
 
 Run it with no options and it asks for what it needs: protocol, scan mode, IP
@@ -134,7 +134,7 @@ Protocol:
                            when there is none
   --gool-peer <ip:port>    the wireguard endpoint gool dials inside the tunnel
                            (default: the one its registration names, port 2408)
-  --nat64 <spec>           how gool and mim reach their inner hop. auto (default)
+  --nat64 <spec>           how gool, gool-classic and mim reach their inner hop. auto (default)
                            goes through a public NAT64 in DE, NL, GB, FI or US,
                            whichever --exit-loc accepts, and dials directly
                            when none answers or with --handshake-via. A
@@ -142,6 +142,9 @@ Protocol:
                            NAT64s there; /96 prefixes of your own, such as
                            2a00:1098:2b::1:0:0/96, only those. off always
                            dials directly
+  --ingress-nat64 <spec>   dial the outer public IPv4 gateway through an IPv6
+                           NAT64 prefix (country or /96) on IPv6-capable ISPs;
+                           off by default (loopback/private targets untouched)
   --gool-classic           the older gool: wireguard tunneled in wireguard
   --mim, --masque-in-masque
                            use MASQUE-in-MASQUE: a masque tunnel carried inside
@@ -233,7 +236,9 @@ MASQUE transport:
                            has to reach the Cloudflare node this line reaches
                            (from Iran, DE does). --exit-loc defaults to the
                            region. It moves the outer hop of --gool and --mim
-                           too, so their exit follows. Not with --h2 or -6
+                           too, so their exit follows. With --mim --h2, migrates
+                           the inner QUIC hop inside the direct H2 tunnel. Not
+                           with plain --h2 or -6
   --opener <what>          what goes ahead of every HTTP/3 handshake. Some
                            networks, Iran's among them, cut a UDP flow they do
                            not recognise after a dozen packets, and let one
@@ -636,6 +641,7 @@ Environment variables:
   AETHER_AUTO                      1 for --auto (automatic MASQUE transport selection)
   AETHER_GOOL_INNER                --gool-peer
   AETHER_NAT64                     --nat64
+  AETHER_INGRESS_NAT64             --ingress-nat64
   AETHER_GOOL_MODE                 classic for --gool-classic
   AETHER_WIW_OUTER_PEER            --wiw-outer
   AETHER_WIW_INNER_PEER            --wiw-inner
@@ -792,7 +798,11 @@ loopback without authentication; pass --proxy-auth <user:pass> and --allow-from
 pub enum Parsed {
     Run,
     Done,
-    Doctor { json: bool, dpi: bool },
+    Doctor {
+        json: bool,
+        dpi: bool,
+        nat64: bool,
+    },
 }
 
 pub fn parse_and_apply() -> crate::error::Result<Parsed> {
@@ -805,6 +815,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut doctor = false;
     let mut doctor_json = false;
     let mut doctor_dpi = false;
+    let mut doctor_nat64 = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -930,7 +941,14 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_INNER", next_value!())
             }
-            "--nat64" => set("AETHER_NAT64", next_value!()),
+            "--nat64" => {
+                if doctor && (i + 1 >= args.len() || args[i + 1].starts_with('-')) {
+                    doctor_nat64 = true;
+                } else {
+                    set("AETHER_NAT64", next_value!());
+                }
+            }
+            "--ingress-nat64" => set("AETHER_INGRESS_NAT64", next_value!()),
             "--gool-classic" => {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_MODE", "classic")
@@ -1188,6 +1206,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
         return Ok(Parsed::Doctor {
             json,
             dpi: doctor_dpi,
+            nat64: doctor_nat64,
         });
     }
     if doctor_json {
