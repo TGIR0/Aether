@@ -3,6 +3,24 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.14-17a003b (2026-12-14 14:29:28 UTC)
+_Changes since `nightly-2026.12.12-18647d2` (sanitized automatic changelog):_
+
+### Fixes
+- `eb1f50d` fix(gool): Box::pin run_warp_in_warp to satisfy clippy::large_futures
+- `f4fee6d` fix(handoff,mim): pass target IPv4/port to nat64::answers_udp and construct Route directly
+
+### CI, Docs & Maintenance
+- `17a003b` revert(mim,handoff): remove H2-carried inner QUIC migration (falsified on live Cloudflare WARP egress), keep verified Phase N3
+- `1b9d513` handoff, nat64, mim, doctor: raw-UDP NAT64 handoff, H2-carried inner QUIC migration, ingress-nat64, gool-classic NAT64, and doctor --nat64
+
+### خلاصه فارسی (`nightly-2026.12.14-17a003b`)
+- مجموع تغییرات سانسورشده در این نسخه: **4** کامیت (قابلیت جدید: 0 · رفع باگ: 2 · بهینه‌سازی: 0 · مستندات/CI: 2).
+- `17a003b`: revert(mim,handoff): remove H2-carried inner QUIC migration (falsified on live Cloudflare WARP egress), keep verified Phase N3
+- `eb1f50d`: fix(gool): Box::pin run_warp_in_warp to satisfy clippy::large_futures
+- `f4fee6d`: fix(handoff,mim): pass target IPv4/port to nat64::answers_udp and construct Route directly
+- `1b9d513`: handoff, nat64, mim, doctor: raw-UDP NAT64 handoff, H2-carried inner QUIC migration, ingress-nat64, gool-classic NAT64, and doctor --nat64
+
 ## nightly-2026.12.12-18647d2 (2026-12-12 22:23:22 UTC)
 _Changes since `nightly-2026.12.12-34a324d` (sanitized automatic changelog):_
 
