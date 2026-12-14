@@ -335,7 +335,6 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     handoff::check_protocol(
         protocol.label(),
         !needs_udp_to_warp(protocol, gool_classic()),
-        protocol == Protocol::MasqueInMasque,
     )?;
 
     let mut tor_and_psiphon = TaskGuard::new();

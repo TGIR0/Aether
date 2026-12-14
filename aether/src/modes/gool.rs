@@ -482,7 +482,6 @@ pub(crate) async fn run_gool_tunnel(
             startup: masque_startup_timeout(),
             label: "outer",
             tun: None,
-            handoff_carrier: None,
         },
     )
     .await?;

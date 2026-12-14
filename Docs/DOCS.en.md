@@ -142,28 +142,24 @@ speed while the exit stays in the helper's country.
 
 ```sh
 aether --h3 --handshake-via DE
-aether --h3 --handshake-via nat64:DE
+aether --h3 --handshake-via nat64:FI
 aether --h3 --handshake-via socks5://127.0.0.1:1080
-aether --mim --h2 --handshake-via nat64:NL
 ```
 
 A two-letter region starts psiphon there and keeps it for the reconnects of the
-run; `nat64` (or `nat64:DE,NL` / `nat64:<prefix>/96`) bootstraps the QUIC
+run; `nat64` (or `nat64:FI,DE,NL` / `nat64:<prefix>/96`) bootstraps the QUIC
 handshake directly via raw UDP through an answering NAT64 gateway (falling back
 to HTTP/2 over NAT64 when UDP is filtered); a `socks5://` or `http://` URL uses
 that proxy instead. The helper carries only the handshake, a few kilobytes. It
 has to reach the Cloudflare node this line reaches, or the connection has
-nowhere to move to: from Iran, which lands on FRA, `DE` does. `--exit-loc`
-defaults to the region, so a session that came out anywhere else is refused
-rather than used, and the next try starts another psiphon. The move needs an
-HTTP/3 hop and an IPv4 gateway, so it does not combine with standalone `--h2`
-or `-6`; with `--mim --h2`, the outer hop stays on direct HTTP/2 (TCP) while the
-inner hop runs QUIC, performs its handshake through `--handshake-via`, and
-migrates onto the outer tunnel's direct IPv4 path so the helper or NAT64 carries
-zero steady-state traffic. On `--h3`, `--handshake-via` applies to the outer hop
-of `--gool` and `--mim` as well, whose inner hop then leaves from the same
-country. When the tunnel psiphon would start through carries no data, psiphon
-starts straight from this line.
+nowhere to move to (use `aether doctor --nat64` to inspect NAT64 PoPs).
+`--exit-loc` defaults to the region, so a session that came out anywhere else
+is refused rather than used, and the next try starts another psiphon. The move
+needs direct HTTP/3 and an IPv4 gateway, so it does not combine with `--h2` or
+`-6` (for H2-only lines, use `--mim --h2 --nat64` or `--gool --h2 --nat64`). It
+applies to the outer hop of `--gool` and `--mim` as well, whose inner hop then
+leaves from the same country. When the tunnel psiphon would start through
+carries no data, psiphon starts straight from this line.
 
 `--gool`, `--gool-classic`, and `--mim` also have a built-in inner-hop NAT64
 path that needs no helper. The inner hop dials through a public NAT64 gateway
@@ -210,7 +206,6 @@ Then pass that prefix to Aether:
 ```sh
 aether --gool --nat64 2001:db8:64::/96
 aether --h3 --handshake-via nat64:2001:db8:64::/96
-aether --mim --h2 --handshake-via nat64:2001:db8:64::/96
 ```
 
 ## Finding an endpoint
@@ -841,7 +836,7 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_REPROVISION` | replace an identity Cloudflare refused |
 | `AETHER_QUICK_RECONNECT` | reuse the saved endpoint |
 | `AETHER_MASQUE_HTTP2`, `AETHER_MASQUE_H2_PEER` | HTTP/2 carrier; `--h3` sets it to `0` |
-| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: region (psiphon), `nat64[:spec]`, or proxy URL for HTTP/3 handshake (and `--mim --h2` inner QUIC migration) |
+| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: region (psiphon), `nat64[:spec]`, or proxy URL for the HTTP/3 handshake |
 | `AETHER_OPENER` | what opens a UDP flow: `auto`, `stun`, `quic-v2` or `off` |
 | `AETHER_QUIC_V2` | `0` leaves the QUIC v2 packet out of the opener |
 | `AETHER_NAT64` | how inner hops (`--gool`, `--gool-classic`, `--mim`) reach WARP: `auto`, `off`, countries or `/96` prefixes |

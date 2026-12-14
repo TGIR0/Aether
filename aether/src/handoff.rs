@@ -47,8 +47,7 @@ fn jittered_pad_target(max_dgram: usize) -> usize {
 
 struct ReaderSlot {
     handle: tokio::task::JoinHandle<()>,
-    _detour: Option<crate::upstream::DetourGuard>,
-    _forwarder: Option<crate::relay::TaskGuard>,
+    _detour: crate::upstream::DetourGuard,
 }
 
 impl Drop for ReaderSlot {
@@ -60,7 +59,6 @@ impl Drop for ReaderSlot {
 fn spawn_direct_reader(
     sock: Arc<UdpSocket>,
     actual_local: SocketAddr,
-    peer_override: Option<SocketAddr>,
     net_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> tokio::task::JoinHandle<()> {
     crate::context::spawn(async move {
@@ -70,8 +68,7 @@ fn spawn_direct_reader(
             match sock.recv_from(&mut buf).await {
                 Ok((n, observed)) => {
                     transient_errors = 0;
-                    let from = peer_override
-                        .unwrap_or_else(|| crate::upstream::real_source(actual_local, observed));
+                    let from = crate::upstream::real_source(actual_local, observed);
                     if net_tx.send((from, buf[..n].to_vec())).await.is_err() {
                         break;
                     }
@@ -79,9 +76,7 @@ fn spawn_direct_reader(
                     while drained < MAX_NET_BATCH {
                         match sock.try_recv_from(&mut buf) {
                             Ok((n2, obs2)) => {
-                                let from2 = peer_override.unwrap_or_else(|| {
-                                    crate::upstream::real_source(actual_local, obs2)
-                                });
+                                let from2 = crate::upstream::real_source(actual_local, obs2);
                                 if net_tx.send((from2, buf[..n2].to_vec())).await.is_err() {
                                     return;
                                 }
@@ -114,7 +109,7 @@ pub enum HandoffError {
     BadNat64(String),
     #[error("--handshake-via nat64: none of the configured NAT64 gateways are accepted by --exit-loc")]
     NoMatchingNat64,
-    #[error("--handshake-via hands an HTTP/3 connection over to this line, so it does not work with --h2 (except with --mim), --tor-reverse or --psiphon-reverse")]
+    #[error("--handshake-via hands an HTTP/3 connection over to this line, so it does not work with --h2, --tor-reverse or --psiphon-reverse")]
     NeedsHttp3,
     #[error("--handshake-via hands an HTTP/3 connection over to this line, and {0} has none; use it with --masque, --gool or --mim")]
     NoHttp3Hop(String),
@@ -175,11 +170,7 @@ pub(crate) fn via() -> Option<Via> {
 }
 
 pub(crate) fn enabled_for_hop(outer_hop: bool) -> bool {
-    outer_hop && !masque_h2::enabled() && via().is_some()
-}
-
-pub(crate) fn enabled_for_mim_inner(outer_h2: bool) -> bool {
-    outer_h2 && via().is_some()
+    outer_hop && via().is_some()
 }
 
 pub(crate) fn takes(peer: &SocketAddr) -> bool {
@@ -200,6 +191,9 @@ pub(crate) fn check_setting() -> Result<()> {
     else {
         return Ok(());
     };
+    if masque_h2::enabled() {
+        return Err(HandoffError::NeedsHttp3.into());
+    }
     match &via {
         Via::Proxy(_) if crate::upstream::configured().is_some() => {
             return Err(HandoffError::ProxyWithUpstream.into());
@@ -232,15 +226,12 @@ pub(crate) fn check_setting() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_protocol(label: &str, carries_masque: bool, is_mim: bool) -> Result<()> {
+pub(crate) fn check_protocol(label: &str, carries_masque: bool) -> Result<()> {
     if via().is_none() {
         return Ok(());
     }
     if !carries_masque {
         return Err(HandoffError::NoHttp3Hop(label.to_string()).into());
-    }
-    if masque_h2::enabled() && !is_mim {
-        return Err(HandoffError::NeedsHttp3.into());
     }
     if crate::tor::mode() == crate::tor::Mode::Reverse
         || crate::psiphon::mode() == crate::psiphon::Mode::Reverse
@@ -468,7 +459,6 @@ async fn bind_direct_udp(peer: SocketAddr) -> Result<UdpSocket> {
 
 struct BootstrapH2 {
     _carrier: Option<Carrier>,
-    _socks_guard: Option<crate::relay::TaskGuard>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
     inbound_rx: mpsc::Receiver<Vec<u8>>,
     ctrl_tx: mpsc::Sender<Control>,
@@ -566,27 +556,6 @@ impl BootstrapLink {
             Self::RawUdp(udp) => udp.close_gracefully().await,
         }
     }
-}
-
-async fn serve_stack_socks5(
-    stack: &crate::netstack::StackHandle,
-) -> Result<(String, crate::relay::TaskGuard)> {
-    let listener = crate::socks::bind_listener(
-        "handoff socks5",
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        "--handshake-via",
-    )
-    .await?;
-    let addr = listener.local_addr()?;
-    let served = stack.clone();
-    let mut guard = crate::relay::TaskGuard::new();
-    let task = crate::context::spawn(async move {
-        if let Err(e) = crate::socks::serve_own(listener, served).await {
-            log::warn!("[-] handoff: carrier socks5 listener ended: {e}");
-        }
-    });
-    guard.push(task.abort_handle());
-    Ok((format!("socks5://{addr}"), guard))
 }
 
 async fn open_carrier(cfg: &TunnelConfig) -> Result<Carrier> {
@@ -869,7 +838,6 @@ async fn answering_nat64_udp(
 async fn open_bootstrap_nat64_udp(
     cfg: &TunnelConfig,
     prefixes: &[crate::nat64::Prefix],
-    existing_stack: Option<&crate::netstack::StackHandle>,
 ) -> Result<BootstrapUdp> {
     let IpAddr::V4(peer_v4) = cfg.peer.ip() else {
         return Err(HandoffError::Ipv6Peer(cfg.peer).into());
@@ -882,15 +850,8 @@ async fn open_bootstrap_nat64_udp(
         }
     }
 
-    let owned_carrier = match existing_stack {
-        Some(_) => None,
-        None => Some(open_carrier(cfg).await?),
-    };
-    let stack = existing_stack
-        .or_else(|| owned_carrier.as_ref().map(|c| &c.stack))
-        .expect("carrier stack present");
-
-    prefixes = answering_nat64_udp(stack, prefixes, peer_v4, cfg.peer.port()).await;
+    let carrier = open_carrier(cfg).await?;
+    prefixes = answering_nat64_udp(&carrier.stack, prefixes, peer_v4, cfg.peer.port()).await;
     if prefixes.is_empty() {
         return Err(AetherError::Masque(
             "handoff: no NAT64 gateway answers UDP from here".into(),
@@ -906,20 +867,28 @@ async fn open_bootstrap_nat64_udp(
         .collect();
     targets = promote_last_bootstrap(*LAST_BOOTSTRAP.lock(), targets);
     let target = targets[0];
-    let tunnel = stack.open_udp_tunnel().await?;
+    let tunnel = carrier.stack.open_udp_tunnel().await?;
     *LAST_BOOTSTRAP.lock() = Some(target);
     quic::log_or_debug(
         cfg.quiet,
         format!("[handoff] raw-UDP NAT64 bootstrap via {target} (no middle H2 tunnel)"),
     );
     Ok(BootstrapUdp {
-        _carrier: owned_carrier,
+        _carrier: Some(carrier),
         tunnel,
         target,
     })
 }
 
-async fn open_bootstrap_h2_with_route(cfg: &TunnelConfig, mut route: Route) -> Result<BootstrapH2> {
+async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2> {
+    let mut route = match via {
+        Via::Nat64(prefixes) => nat64_route(cfg, prefixes).await?,
+        _ => Route {
+            upstream: Some(helper_upstream(cfg, via).await?),
+            candidates: edge_candidates(cfg.peer.ip(), &[443, 8443, 4443, 8095]),
+            carrier: None,
+        },
+    };
     let candidates =
         promote_last_bootstrap(*LAST_BOOTSTRAP.lock(), std::mem::take(&mut route.candidates));
 
@@ -948,7 +917,6 @@ async fn open_bootstrap_h2_with_route(cfg: &TunnelConfig, mut route: Route) -> R
         };
         let mut bootstrap = BootstrapH2 {
             _carrier: None,
-            _socks_guard: None,
             outbound_tx: chans.outbound_tx,
             inbound_rx: chans.inbound_rx,
             ctrl_tx: chans.ctrl_tx,
@@ -976,119 +944,10 @@ async fn open_bootstrap_h2_with_route(cfg: &TunnelConfig, mut route: Route) -> R
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
-    Err(last_err)
-}
-
-async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2> {
-    let route = match via {
-        Via::Nat64(prefixes) => nat64_route(cfg, prefixes).await?,
-        _ => Route {
-            upstream: Some(helper_upstream(cfg, via).await?),
-            candidates: edge_candidates(cfg.peer.ip(), &[443, 8443, 4443, 8095]),
-            carrier: None,
-        },
-    };
-    let result = open_bootstrap_h2_with_route(cfg, route).await;
-    if result.is_err() && matches!(via, Via::Region(_)) {
+    if matches!(via, Via::Region(_)) {
         helper_slot().lock().await.take();
     }
-    result
-}
-
-async fn open_bootstrap_over_stack(
-    outer_stack: &crate::netstack::StackHandle,
-    cfg: &TunnelConfig,
-    via: &Via,
-) -> Result<BootstrapLink> {
-    match via {
-        Via::Nat64(prefixes) => {
-            match open_bootstrap_nat64_udp(cfg, prefixes, Some(outer_stack)).await {
-                Ok(udp) => return Ok(BootstrapLink::RawUdp(udp)),
-                Err(e) => {
-                    log::info!(
-                        "[-] [handoff] raw-UDP NAT64 bootstrap unavailable ({e}); trying H2 over NAT64"
-                    );
-                }
-            }
-            let IpAddr::V4(peer_v4) = cfg.peer.ip() else {
-                return Err(HandoffError::Ipv6Peer(cfg.peer).into());
-            };
-            let mut filtered = prefixes.clone();
-            if let Some(policy) = crate::exitloc::Policy::from_env() {
-                filtered.retain(|p| p.country().is_none_or(|code| policy.accepts(code)));
-                if filtered.is_empty() {
-                    return Err(HandoffError::NoMatchingNat64.into());
-                }
-            }
-            let answering = answering_nat64(outer_stack, filtered).await;
-            if answering.is_empty() {
-                return Err(AetherError::Masque(
-                    "handoff: no NAT64 gateway answers from the outer tunnel".into(),
-                ));
-            }
-            let (url, socks_guard) = serve_stack_socks5(outer_stack).await?;
-            let turn = FAILURES.load(Ordering::Relaxed) as usize;
-            let route = Route {
-                upstream: Some(Upstream::parse(&url)?),
-                candidates: nat64_candidates(&answering, peer_v4, turn),
-                carrier: None,
-            };
-            let mut h2 = open_bootstrap_h2_with_route(cfg, route).await?;
-            h2._socks_guard = Some(socks_guard);
-            Ok(BootstrapLink::H2(h2))
-        }
-        Via::Proxy(raw) => {
-            let route = Route {
-                upstream: Some(Upstream::parse(raw)?),
-                candidates: edge_candidates(cfg.peer.ip(), &[443, 8443, 4443, 8095]),
-                carrier: None,
-            };
-            Ok(BootstrapLink::H2(
-                open_bootstrap_h2_with_route(cfg, route).await?,
-            ))
-        }
-        Via::Region(region) => {
-            let (psiphon_upstream, socks_guard) = match crate::upstream::configured() {
-                Some(existing) => (Some(existing.psiphon_url()), None),
-                None => {
-                    let (url, guard) = serve_stack_socks5(outer_stack).await?;
-                    (Some(url), Some(guard))
-                }
-            };
-            let base =
-                crate::settings::var("AETHER_CONFIG").unwrap_or_else(|_| "aether.toml".to_string());
-            let state = crate::psiphon::state_dir(&base).join("handshake");
-            log::info!(
-                "[*] [handoff] starting psiphon in {region} through outer tunnel for inner QUIC handshake"
-            );
-            let running =
-                crate::psiphon::start_for_region(&state, psiphon_upstream, region).await?;
-            let address = crate::socks::dialable(running.socks);
-            let upstream = Upstream::parse(&format!("socks5://{address}"))?;
-            log::info!("[+] [handoff] psiphon in {region} is up on {address}");
-            let mut held = helper_slot().lock().await;
-            *held = Some(Helper {
-                upstream: upstream.clone(),
-                psiphon: running,
-                carrier: None,
-            });
-            drop(held);
-            let route = Route {
-                upstream: Some(upstream),
-                candidates: edge_candidates(cfg.peer.ip(), &[443, 8443, 4443, 8095]),
-                carrier: None,
-            };
-            let mut h2 = match open_bootstrap_h2_with_route(cfg, route).await {
-                Ok(h2) => h2,
-                Err(e) => {
-                    helper_slot().lock().await.take();
-                    return Err(e);
-                }
-            };
-            h2._socks_guard = socks_guard;
-            Ok(BootstrapLink::H2(h2))
-        }
-    }
+    Err(last_err)
 }
 
 fn poll_h3(
@@ -1230,7 +1089,6 @@ async fn flush_direct(
     conn: &mut quiche::Connection,
     sock: &Arc<UdpSocket>,
     active_local: SocketAddr,
-    target_override: Option<SocketAddr>,
     out: &mut [u8],
     kept: &mut KeptOpen,
 ) -> Result<usize> {
@@ -1238,14 +1096,8 @@ async fn flush_direct(
     loop {
         match conn.send(out) {
             Ok((write, send_info)) => {
-                let to = match target_override {
-                    Some(fwd) => fwd,
-                    None => {
-                        let resolved = crate::upstream::relay_target(active_local, send_info.to);
-                        kept.before_packet(sock, resolved).await;
-                        resolved
-                    }
-                };
+                let to = crate::upstream::relay_target(active_local, send_info.to);
+                kept.before_packet(sock, to).await;
                 sock.send_to(&out[..write], to).await?;
                 total += write;
             }
@@ -1277,7 +1129,7 @@ pub(crate) async fn run(
     let mut migrated = false;
     let bootstrap_res = match &via {
         Via::Nat64(prefixes) if crate::upstream::configured().is_none() => {
-            match Box::pin(open_bootstrap_nat64_udp(&cfg, prefixes, None)).await {
+            match Box::pin(open_bootstrap_nat64_udp(&cfg, prefixes)).await {
                 Ok(udp) => Ok(BootstrapLink::RawUdp(udp)),
                 Err(e) => {
                     log::info!(
@@ -1306,53 +1158,6 @@ pub(crate) async fn run(
                 addr_tx,
                 ready_tx,
                 bootstrap,
-                None,
-                &mut migrated,
-            ))
-            .await
-        }
-        Err(e) => Err(e),
-    };
-    if !migrated {
-        FAILURES.fetch_add(1, Ordering::Relaxed);
-        if matches!(via, Via::Nat64(_)) {
-            *LAST_BOOTSTRAP.lock() = None;
-        }
-    }
-    outcome
-}
-
-pub(crate) async fn run_over_stack(
-    outer_stack: crate::netstack::StackHandle,
-    mut cfg: TunnelConfig,
-    internals: Internals,
-    addr_tx: Option<mpsc::Sender<AssignedAddr>>,
-    ready_tx: Option<oneshot::Sender<()>>,
-) -> Result<()> {
-    let Some(via) = via() else {
-        return Err(AetherError::Masque(
-            "handoff: run_over_stack called without --handshake-via".into(),
-        ));
-    };
-    if cfg.peer.is_ipv6() {
-        return Err(HandoffError::Ipv6Peer(cfg.peer).into());
-    }
-    wait_before_retry(&via).await;
-    let mut migrated = false;
-    let outcome = match Box::pin(open_bootstrap_over_stack(&outer_stack, &cfg, &via)).await {
-        Ok(bootstrap) => {
-            if cfg.ech_config_list.is_some() {
-                if let Some(fresh) = tls::session_ech() {
-                    cfg.ech_config_list = Some(fresh);
-                }
-            }
-            Box::pin(run_with_bootstrap(
-                cfg,
-                internals,
-                addr_tx,
-                ready_tx,
-                bootstrap,
-                Some(&outer_stack),
                 &mut migrated,
             ))
             .await
@@ -1374,7 +1179,6 @@ async fn run_with_bootstrap(
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
     ready_tx: Option<oneshot::Sender<()>>,
     mut bootstrap: BootstrapLink,
-    migration_stack: Option<&crate::netstack::StackHandle>,
     migrated: &mut bool,
 ) -> Result<()> {
     let peer = cfg.peer;
@@ -1595,37 +1399,18 @@ async fn run_with_bootstrap(
     let mut bootstrap_open = true;
     let mig_deadline = Instant::now() + MIGRATE_TIMEOUT;
 
-    let (
-        direct_sock,
-        direct_detour,
-        direct_forwarder,
-        target_override,
-        peer_override,
-        active_local,
-        mut kept,
-    ) = loop {
-        let (direct_sock, direct_detour, direct_forwarder, target_override, peer_override) =
-            if let Some(outer_stack) = migration_stack {
-                let (fwd_addr, fwd_guard) =
-                    crate::relay::spawn_udp_forwarder(outer_stack, peer).await?;
-                let sock = bind_direct_udp(fwd_addr).await?;
-                (sock, None, Some(fwd_guard), Some(fwd_addr), Some(peer))
-            } else {
-                let sock = bind_direct_udp(peer).await?;
-                let detour = crate::upstream::attach_detour(&sock, peer).await?;
-                (sock, Some(detour), None, None, None)
-            };
+    let (direct_sock, direct_detour, active_local, mut kept) = loop {
+        let direct_sock = bind_direct_udp(peer).await?;
+        let direct_detour = crate::upstream::attach_detour(&direct_sock, peer).await?;
         let active_local = direct_sock.local_addr()?;
-        if target_override.is_none() {
-            cfg.opener
-                .send(
-                    &direct_sock,
-                    crate::upstream::relay_target(active_local, peer),
-                    quic::QUIC_V2_BAIT_WAIT,
-                    1,
-                )
-                .await;
-        }
+        cfg.opener
+            .send(
+                &direct_sock,
+                crate::upstream::relay_target(active_local, peer),
+                quic::QUIC_V2_BAIT_WAIT,
+                1,
+            )
+            .await;
         let mut kept = KeptOpen::new(cfg.opener);
         let direct_sock = Arc::new(direct_sock);
 
@@ -1637,7 +1422,6 @@ async fn run_with_bootstrap(
             &mut conn,
             &direct_sock,
             active_local,
-            target_override,
             &mut tx_out_buf,
             &mut kept,
         )
@@ -1679,9 +1463,7 @@ async fn run_with_bootstrap(
                     match r {
                         Ok((n, observed)) => {
                             transient_recv_errors = 0;
-                            let from = peer_override.unwrap_or_else(|| {
-                                crate::upstream::real_source(active_local, observed)
-                            });
+                            let from = crate::upstream::real_source(active_local, observed);
                             if conn.recv(&mut rbuf[..n], quiche::RecvInfo { from, to: logical_local }).is_ok() {
                                 direct_rx_accepted += 1;
                                 received_from_direct = true;
@@ -1734,7 +1516,6 @@ async fn run_with_bootstrap(
                 &mut conn,
                 &direct_sock,
                 active_local,
-                target_override,
                 &mut tx_out_buf,
                 &mut kept,
             )
@@ -1752,15 +1533,7 @@ async fn run_with_bootstrap(
         }
 
         if direct_rx_accepted > 0 && direct_dgram_confirmed {
-            break (
-                direct_sock,
-                direct_detour,
-                direct_forwarder,
-                target_override,
-                peer_override,
-                active_local,
-                kept,
-            );
+            break (direct_sock, direct_detour, active_local, kept);
         }
         if Instant::now() >= mig_deadline {
             bootstrap.close_gracefully().await;
@@ -1769,7 +1542,6 @@ async fn run_with_bootstrap(
                 &mut conn,
                 &direct_sock,
                 active_local,
-                target_override,
                 &mut tx_out_buf,
                 &mut kept,
             )
@@ -1799,9 +1571,8 @@ async fn run_with_bootstrap(
     let (net_tx, mut net_rx) =
         mpsc::channel::<(SocketAddr, Vec<u8>)>(crate::sysprofile::channel_capacity().max(1024));
     let active_reader = ReaderSlot {
-        handle: spawn_direct_reader(direct_sock.clone(), active_local, peer_override, net_tx),
+        handle: spawn_direct_reader(direct_sock.clone(), active_local, net_tx),
         _detour: direct_detour,
-        _forwarder: direct_forwarder,
     };
 
     let mut pending_outbound: VecDeque<Vec<u8>> = VecDeque::new();
@@ -1921,7 +1692,6 @@ async fn run_with_bootstrap(
             &mut conn,
             &direct_sock,
             active_local,
-            target_override,
             &mut tx_out_buf,
             &mut kept,
         )
@@ -1997,22 +1767,18 @@ mod nat64_route_tests {
     }
 
     #[tokio::test]
-    async fn h2_handoff_is_allowed_only_for_mim_inner_hop() {
+    async fn handoff_requires_http3_and_rejects_h2() {
         let _options = crate::tls::hold_options().await;
-        crate::settings::set("AETHER_HANDSHAKE_VIA", "nat64:NL");
+        crate::settings::set("AETHER_HANDSHAKE_VIA", "nat64:FI");
         crate::settings::set("AETHER_MASQUE_HTTP2", "1");
 
-        assert!(!enabled_for_hop(true));
-        assert!(enabled_for_mim_inner(true));
-        assert!(!enabled_for_mim_inner(false));
-        assert!(check_protocol("masque-in-masque", true, true).is_ok());
-        assert!(check_protocol("masque", true, false).is_err());
-        assert!(check_protocol("gool", true, false).is_err());
-        assert!(check_protocol("wireguard", false, false).is_err());
+        assert!(check_setting().is_err());
 
         crate::settings::set("AETHER_MASQUE_HTTP2", "0");
+        assert!(check_setting().is_ok());
         assert!(enabled_for_hop(true));
-        assert!(check_protocol("masque", true, false).is_ok());
+        assert!(check_protocol("masque", true).is_ok());
+        assert!(check_protocol("wireguard", false).is_err());
 
         crate::settings::remove("AETHER_HANDSHAKE_VIA");
         crate::settings::remove("AETHER_MASQUE_HTTP2");

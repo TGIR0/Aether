@@ -236,9 +236,7 @@ MASQUE transport:
                            has to reach the Cloudflare node this line reaches
                            (from Iran, DE does). --exit-loc defaults to the
                            region. It moves the outer hop of --gool and --mim
-                           too, so their exit follows. With --mim --h2, migrates
-                           the inner QUIC hop inside the direct H2 tunnel. Not
-                           with plain --h2 or -6
+                           too, so their exit follows. Not with --h2 or -6
   --opener <what>          what goes ahead of every HTTP/3 handshake. Some
                            networks, Iran's among them, cut a UDP flow they do
                            not recognise after a dozen packets, and let one

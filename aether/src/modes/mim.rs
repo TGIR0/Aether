@@ -150,9 +150,7 @@ fn sibling_candidates(outer: SocketAddr, count: usize) -> Vec<SocketAddr> {
 }
 
 fn mim_inner_h2(outer_h2: bool) -> bool {
-    outer_h2
-        && !crate::settings::flag("AETHER_MIM_INNER_H3")
-        && !crate::handoff::enabled_for_mim_inner(outer_h2)
+    outer_h2 && !crate::settings::flag("AETHER_MIM_INNER_H3")
 }
 
 fn mim_nat64_v4_fallback(outer: SocketAddr, pinned_inner: bool) -> Option<SocketAddr> {
@@ -194,7 +192,6 @@ async fn run_masque_in_masque(
             startup: masque_startup_timeout(),
             label: "outer",
             tun: None,
-            handoff_carrier: None,
         },
     )
     .await?;
@@ -206,35 +203,16 @@ async fn run_masque_in_masque(
         .copied()
         .filter(|candidate| candidate.ip() != peer.ip())
         .collect();
-    let inner_handoff = crate::handoff::enabled_for_mim_inner(h2);
-    let routes = if inner_handoff {
-        let mut direct_edges: Vec<SocketAddr> =
-            edges.iter().copied().filter(SocketAddr::is_ipv4).collect();
-        if direct_edges.is_empty() {
-            if let Some(fb) = mim_nat64_v4_fallback(peer, pinned_inner) {
-                direct_edges.push(fb);
-            }
-        }
-        direct_edges
-            .into_iter()
-            .map(|edge| nat64::Route {
-                edge,
-                dial: edge,
-                nat64: None,
-            })
-            .collect::<Vec<_>>()
-    } else {
-        nat64::resolve_inner_routes(
-            &outer.stack,
-            edges,
-            policy.as_ref(),
-            &secondary.device_id,
-            "mim",
-            "masque",
-            mim_nat64_v4_fallback(peer, pinned_inner),
-        )
-        .await?
-    };
+    let routes = nat64::resolve_inner_routes(
+        &outer.stack,
+        edges,
+        policy.as_ref(),
+        &secondary.device_id,
+        "mim",
+        "masque",
+        mim_nat64_v4_fallback(peer, pinned_inner),
+    )
+    .await?;
 
     let mut chosen: Option<(nat64::Route, MasqueHop, TaskGuard)> = None;
     let inner_h2 = mim_inner_h2(h2);
@@ -258,32 +236,19 @@ async fn run_masque_in_masque(
             );
         }
 
-        let (inner_peer, forwarder_guard, handoff_carrier, inner_startup) = if inner_handoff {
-            log::info!(
-                "[*] trying inner MASQUE QUIC edge {route} via --handshake-via over outer H2 tunnel"
-            );
-            (
-                route.dial,
-                TaskGuard::new(),
-                Some(outer.stack.clone()),
-                crate::handoff::startup_budget(mim_inner_startup()),
-            )
+        let (forwarder, forwarder_guard) = if inner_h2 {
+            spawn_tcp_forwarder(&outer.stack, route.dial).await?
         } else {
-            let (forwarder, guard) = if inner_h2 {
-                spawn_tcp_forwarder(&outer.stack, route.dial).await?
-            } else {
-                spawn_udp_forwarder(&outer.stack, route.dial).await?
-            };
-            log::info!(
-                "[*] trying inner MASQUE edge {route} through the outer tunnel via {forwarder}"
-            );
-            (forwarder, guard, None, mim_inner_startup())
+            spawn_udp_forwarder(&outer.stack, route.dial).await?
         };
+        log::info!(
+            "[*] trying inner MASQUE edge {route} through the outer tunnel via {forwarder}"
+        );
 
         match establish_masque(
             secondary,
             Hop {
-                peer: inner_peer,
+                peer: forwarder,
                 ech: None,
                 noize: crate::noize::NoizeConfig::off(),
                 h2: inner_h2,
@@ -292,10 +257,9 @@ async fn run_masque_in_masque(
                 version_bait: false,
                 fragment: false,
                 outer: false,
-                startup: inner_startup,
+                startup: mim_inner_startup(),
                 label: "inner",
                 tun: listeners.tun(),
-                handoff_carrier,
             },
         )
         .await
@@ -312,10 +276,7 @@ async fn run_masque_in_masque(
                 Err(e) => {
                     hop.exit.abort();
                     let _ = (&mut hop.exit).await;
-                    if inner_handoff {
-                        crate::handoff::exit_refused().await;
-                    }
-                    if !through_nat64 && !inner_handoff {
+                    if !through_nat64 {
                         outer.exit.abort();
                         let _ = (&mut outer.exit).await;
                         return Err(e);
@@ -630,23 +591,18 @@ mod tests {
     async fn mim_inner_h3_overrides_inner_hop_when_outer_is_h2() {
         let _options = crate::tls::hold_options().await;
         crate::settings::remove("AETHER_MIM_INNER_H3");
-        crate::settings::remove("AETHER_HANDSHAKE_VIA");
         assert!(!mim_inner_h2(false));
         assert!(mim_inner_h2(true));
 
         crate::settings::set("AETHER_MIM_INNER_H3", "1");
         assert!(!mim_inner_h2(false));
         assert!(!mim_inner_h2(true));
-        crate::settings::remove("AETHER_MIM_INNER_H3");
-
-        crate::settings::set("AETHER_HANDSHAKE_VIA", "nat64:NL");
-        assert!(!mim_inner_h2(true));
-        crate::settings::remove("AETHER_HANDSHAKE_VIA");
 
         let v4_peer: SocketAddr = "162.159.198.2:443".parse().unwrap();
-        let (dgram_h3, mtu_h3) = mim_inner_budget(1500, v4_peer, false);
-        assert_eq!(dgram_h3, quic::MAX_DATAGRAM_SIZE);
-        assert!(dgram_h3 + 28 <= 1500 && mtu_h3 < dgram_h3);
+        let (dgram_h3, mtu_h3) = mim_inner_budget(1400, v4_peer, mim_inner_h2(true));
+        assert!(dgram_h3 + 28 <= 1400 && mtu_h3 < dgram_h3);
+
+        crate::settings::remove("AETHER_MIM_INNER_H3");
     }
 
     #[test]
