@@ -141,13 +141,13 @@ pub(crate) async fn run_gool(
         inner_peer = Some(inner_peer_now);
 
         let started = Instant::now();
-        match run_warp_in_warp(
+        match Box::pin(run_warp_in_warp(
             primary.clone(),
             secondary.clone(),
             peer,
             inner_peer_now,
             &listeners,
-        )
+        ))
         .await
         {
             Ok(()) => log::warn!("[-] gool tunnel closed; reconnecting"),
