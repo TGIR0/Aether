@@ -12,7 +12,8 @@ const FAST_PROBE_RETRY_SECS: u64 = 1;
 const DEFAULT_PROBE_MAX_FAILS: u32 = 3;
 const DEFAULT_BACKOFF_MAX_SECS: u64 = 15;
 const DEFAULT_COOLDOWN_SECS: u64 = 300;
-const SIZE_PROBE_MAX_PAYLOAD_BYTES: usize = 1120;
+// 512B UDP DNS queries pass 1.1.1.1/8.8.8.8/9.9.9.9 (resolvers drop >=800B UDP queries) while still catching 400B DPI size-throttling.
+const SIZE_PROBE_MAX_PAYLOAD_BYTES: usize = 512;
 const SIZE_PROBE_MIN_PAYLOAD_BYTES: usize = 512;
 const SIZE_PROBE_ACTIVE_RX_THRESHOLD: u64 = 20;
 const WAN_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -228,6 +229,17 @@ async fn probe_dataplane_sized(
 ) -> bool {
     let (query, txid) = crate::dns::build_padded_query("cloudflare.com", 1, payload_len);
     Box::pin(probe_dataplane_query(stack, server, query, txid, timeout)).await
+}
+
+/// Runs one lightweight dataplane health probe on a single pool slot and returns its RTT.
+pub(crate) async fn probe_slot_health(stack: &StackHandle, timeout: Duration) -> Option<Duration> {
+    let server = probe_server(stack);
+    let started = Instant::now();
+    let ok = match size_probe_payload_len(stack.mtu(), server.is_ipv6()) {
+        Some(payload_len) => probe_dataplane_sized(stack, server, payload_len, timeout).await,
+        None => probe_dataplane_once(stack, server, timeout).await,
+    };
+    ok.then(|| started.elapsed())
 }
 
 pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
@@ -1087,9 +1099,10 @@ mod tests {
 
     #[test]
     fn size_probe_payload_len_respects_mtu_bounds() {
-        assert_eq!(size_probe_payload_len(1350, false), Some(1120));
-        assert_eq!(size_probe_payload_len(1280, true), Some(1120));
-        assert_eq!(size_probe_payload_len(1150, false), Some(1074));
+        assert_eq!(size_probe_payload_len(1500, false), Some(512));
+        assert_eq!(size_probe_payload_len(1350, false), Some(512));
+        assert_eq!(size_probe_payload_len(1280, true), Some(512));
+        assert_eq!(size_probe_payload_len(588, false), Some(512));
         assert_eq!(size_probe_payload_len(576, false), None);
     }
 
@@ -1233,11 +1246,12 @@ mod tests {
         let reply_tx = to_stack.clone();
         let healthy_mock = tokio::spawn(async move {
             while let Some(pkt) = from_stack.recv().await {
-                if pkt.len() >= 1000 {
-                    large_seen_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
                 if let Some((src, sp, dst, dp, payload)) = test_parse_ipv4_udp(&pkt) {
-                    if dp == 53 && payload.len() >= 12 {
+                    // Match real 1.1.1.1/8.8.8.8/9.9.9.9 behavior: drop oversized (>512B) UDP DNS queries.
+                    if dp == 53 && payload.len() >= 12 && payload.len() <= 512 {
+                        if payload.len() >= SIZE_PROBE_MIN_PAYLOAD_BYTES {
+                            large_seen_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let mut resp = payload[..12].to_vec();
                         resp[2] = 0x81;
                         resp[3] = 0x80;
