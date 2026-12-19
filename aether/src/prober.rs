@@ -537,6 +537,8 @@ pub const MASQUE_CIDRS_V6: &[&str] = &[
 
 pub const MASQUE_ZT_CIDRS_V4: &[&str] = &["162.159.197.0/24"];
 
+pub const MASQUE_ZT_SEEDS_V4: &[&str] = &["162.159.197.1", "162.159.197.2", "162.159.197.3"];
+
 pub const MASQUE_ZT_CIDRS_V6: &[&str] = &["2606:4700:102::/48"];
 
 pub fn zero_trust_mode() -> bool {
@@ -566,6 +568,10 @@ pub fn prioritize(all: &[&'static str], first: &[&'static str]) -> Vec<&'static 
 
 pub fn masque_cidrs_v4() -> Vec<&'static str> {
     prioritize(MASQUE_CIDRS_V4, MASQUE_ZT_CIDRS_V4)
+}
+
+pub fn masque_seeds_v4() -> Vec<&'static str> {
+    prioritize(MASQUE_SEEDS, MASQUE_ZT_SEEDS_V4)
 }
 
 pub fn masque_cidrs_v6() -> Vec<&'static str> {
@@ -1287,7 +1293,12 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
 
     if st.interleave_verified {
         let wave_v4: Vec<IpAddr> = if ip.want_v4() {
-            if team { MASQUE_SEEDS } else { MASQUE_STEALTH_GATEWAYS }
+            let seeds_v4: Vec<&'static str> = if team {
+                masque_seeds_v4()
+            } else {
+                MASQUE_STEALTH_GATEWAYS.to_vec()
+            };
+            seeds_v4
                 .iter()
                 .filter_map(|s| s.parse::<Ipv4Addr>().ok().map(IpAddr::V4))
                 .collect()
@@ -1314,9 +1325,9 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
 
     // Regular WARP's IPv4 scan is its gateways alone; a team's is the seeds, then the ranges.
     let (v4_seeds, ranges) = if team {
-        (MASQUE_SEEDS, masque_cidrs_v4())
+        (masque_seeds_v4(), masque_cidrs_v4())
     } else {
-        (MASQUE_GATEWAYS_V4, Vec::new())
+        (MASQUE_GATEWAYS_V4.to_vec(), Vec::new())
     };
     // Over IPv6, regular WARP's is its gateway, then its one range; a team's, the seeds, then
     // every range.
@@ -2046,6 +2057,15 @@ mod tests {
         assert!(both[1].0.is_ipv6());
         assert_eq!(both[0].1, 4443);
         assert_eq!(both[1].1, 4443);
+    }
+
+    #[tokio::test]
+    async fn zero_trust_masque_seeds_prioritize_197_range() {
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_TEAM", "acme");
+        let seeds = masque_seeds_v4();
+        assert_eq!(&seeds[..3], MASQUE_ZT_SEEDS_V4);
+        crate::settings::remove("AETHER_TEAM");
     }
 
     #[test]

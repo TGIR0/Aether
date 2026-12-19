@@ -353,23 +353,34 @@ pub(crate) async fn run_masque(
                 let mut ring = lastconn::usable_peers_for_family(&cached, carrier, ip_filter);
                 ring.retain(crate::handoff::takes);
                 if !ring.is_empty() && want_quick_reconnect(&cached, carrier).await {
-                    for peer in ring {
-                        log::info!("[*] verifying cached gateway {peer} before reuse");
-                        if quick_verify_masque_peer(
-                            &identity,
-                            peer,
-                            tls::session_ech(),
-                            noize_config(),
-                        )
-                        .await
-                        {
-                            log::info!("[+] cached gateway {peer} still works; skipping scan");
+                    use futures::stream::{FuturesUnordered, StreamExt};
+                    let candidates: Vec<SocketAddr> = ring.into_iter().take(4).collect();
+                    let ech_snap = tls::session_ech();
+                    let noize_snap = noize_config();
+                    log::info!(
+                        "[*] verifying {} cached gateway(s) in parallel before reuse",
+                        candidates.len()
+                    );
+                    let mut checks = FuturesUnordered::new();
+                    for peer in candidates {
+                        let id = &identity;
+                        let ech_i = ech_snap.clone();
+                        let noize_i = noize_snap.clone();
+                        checks.push(async move {
+                            let rtt = quick_verify_masque_peer_rtt(id, peer, ech_i, noize_i).await;
+                            (peer, rtt)
+                        });
+                    }
+                    while let Some((peer, rtt)) = checks.next().await {
+                        if let Some(rtt) = rtt {
+                            log::info!(
+                                "[+] cached gateway {peer} verified in {}ms; skipping scan",
+                                rtt.as_millis()
+                            );
                             quick_peer = Some(peer);
                             break;
                         }
-                        log::warn!(
-                            "[-] cached gateway {peer} no longer answers; trying the next one"
-                        );
+                        log::debug!("[-] cached gateway {peer} did not answer");
                     }
                     if quick_peer.is_none() {
                         log::warn!("[-] no remembered gateway answers; scanning fresh");
@@ -471,13 +482,14 @@ pub(crate) async fn run_masque(
                     },
                     None => {
                         let now = Instant::now();
+                        let want_peers = (crate::h2_pool::configured_pool_size() * 2).clamp(4, 8);
                         match hunt_masque_peers_avoiding_ports(
                             &identity,
                             &mode_str,
                             ip,
                             &strikes.left_out(now),
                             &strikes.left_out_ports(now),
-                            4,
+                            want_peers,
                         )
                         .await
                         {
@@ -985,6 +997,10 @@ fn h2_pool_slot_peers(primary: SocketAddr, extra_peers: &[SocketAddr]) -> Vec<So
     peers
 }
 
+fn h2_pool_slot_peer(peers: &[SocketAddr], slot_idx: usize, attempt: usize) -> SocketAddr {
+    peers[(slot_idx + attempt) % peers.len()]
+}
+
 pub(crate) async fn run_masque_tunnel(
     identity: &account::Identity,
     peer: SocketAddr,
@@ -1097,8 +1113,21 @@ fn should_use_h2_pool(h2: bool, pool_size: usize, tun_enabled: bool) -> bool {
     h2 && pool_size > 1 && !tun_enabled
 }
 
-const H2_POOL_SLOT_RESPAWN_MAX_FAILS: u32 = 4;
+const H2_POOL_SLOT_RESPAWN_MAX_FAILS: u32 = 6;
 const H2_POOL_SLOT_HEALTHY_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+const H2_POOL_SLOT_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const H2_POOL_SLOT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const H2_POOL_SLOT_PROBE_MAX_MISSES: u32 = 2;
+
+fn h2_pool_slot_probe_enabled() -> bool {
+    !matches!(
+        crate::settings::var("AETHER_HEALTH_PROBE_SECS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0")
+    )
+}
 
 fn h2_pool_respawn_backoff(consecutive_fails: u32) -> std::time::Duration {
     match consecutive_fails {
@@ -1132,116 +1161,17 @@ async fn run_masque_h2_pool(
     let mtu = masque_tunnel_mtu();
     let startup = masque_startup_timeout();
     let candidate_peers = h2_pool_slot_peers(primary, extra_peers);
+    let slot_startup = startup.min(std::time::Duration::from_secs(6));
 
-    let mut futs = Vec::with_capacity(want);
-    for idx in 0..want {
-        let target = candidate_peers[idx % candidate_peers.len()];
-        let ech_i = ech.clone();
-        let noize_i = noize.clone();
-        futs.push(async move {
-            if idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 120)).await;
-            }
-            let label = format!("masque-h2-{idx}");
-            // Bound secondary edge startup so a stale cached peer fails over to primary quickly.
-            let target_startup = if target != primary {
-                startup.min(std::time::Duration::from_secs(4))
-            } else {
-                startup
-            };
-            match establish_masque(
-                identity,
-                Hop {
-                    peer: target,
-                    ech: ech_i.clone(),
-                    noize: noize_i.clone(),
-                    h2: true,
-                    mtu,
-                    datagram: quic::MAX_DATAGRAM_SIZE,
-                    version_bait: false,
-                    fragment: true,
-                    outer: false,
-                    startup: target_startup,
-                    label: &label,
-                    tun: None,
-                },
-            )
-            .await
-            {
-                Ok(hop) => Ok((target, hop)),
-                Err(e) if target != primary => {
-                    log::debug!(
-                        "[-] masque h2 pool slot {idx} edge {target} failed ({e}); falling back to {primary}"
-                    );
-                    establish_masque(
-                        identity,
-                        Hop {
-                            peer: primary,
-                            ech: ech_i,
-                            noize: noize_i,
-                            h2: true,
-                            mtu,
-                            datagram: quic::MAX_DATAGRAM_SIZE,
-                            version_bait: false,
-                            fragment: true,
-                            outer: false,
-                            startup,
-                            label: &label,
-                            tun: None,
-                        },
-                    )
-                    .await
-                    .map(|hop| (primary, hop))
-                }
-                Err(e) => Err(e),
-            }
-        });
-    }
-
-    let results = futures::future::join_all(futs).await;
-    let mut hops = Vec::new();
-    let mut slot_peers = Vec::new();
-    let mut first_err: Option<AetherError> = None;
-    for res in results {
-        match res {
-            Ok((peer_used, hop)) => {
-                slot_peers.push(peer_used);
-                hops.push(hop);
-            }
-            Err(e) => {
-                log::warn!("[-] masque h2 pool slot failed: {e}");
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
-    }
-
-    if hops.is_empty() {
-        return Err(first_err.unwrap_or_else(|| AetherError::Masque("empty h2 pool".into())));
-    }
-
-    let pool_len = hops.len();
-    let distinct_edges: HashSet<IpAddr> = slot_peers.iter().map(SocketAddr::ip).collect();
-    log::info!(
-        "[+] masque h2 pool: {pool_len}/{want} tunnels ready across {} edge(s) (flow-sharded)",
-        distinct_edges.len()
-    );
-
-    let stacks: Vec<netstack::StackHandle> = hops.iter().map(|h| h.stack.clone()).collect();
-    let primary_stack = stacks[0].clone();
-    let pool = crate::h2_pool::StackPool::new(stacks);
-
-    let policy = exitloc::Policy::from_env();
-    exitloc::settle(&primary_stack, &policy, "masque").await?;
-
-    let make_exit = |idx: usize, exit: TunnelExit| async move { (idx, exit.await) };
-    let make_respawn = |idx: usize, target: SocketAddr, delay: std::time::Duration| {
+    let make_slot_dial = |idx: usize, target: SocketAddr, delay: std::time::Duration| {
         let ech_i = ech.clone();
         let noize_i = noize.clone();
         async move {
-            tokio::time::sleep(delay).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let label = format!("masque-h2-{idx}");
+            let started = Instant::now();
             let outcome = establish_masque(
                 identity,
                 Hop {
@@ -1254,31 +1184,96 @@ async fn run_masque_h2_pool(
                     version_bait: false,
                     fragment: true,
                     outer: false,
-                    startup,
+                    startup: if target != primary { slot_startup } else { startup },
                     label: &label,
                     tun: None,
                 },
             )
             .await;
-            (idx, outcome)
+            (idx, target, started.elapsed(), outcome)
         }
     };
 
+    let mut initial_futs: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut slot_attempts = vec![0usize; want];
+    for idx in 0..want {
+        let target = h2_pool_slot_peer(&candidate_peers, idx, 0);
+        let stagger = std::time::Duration::from_millis((idx as u64) * 60);
+        initial_futs.push(make_slot_dial(idx, target, stagger));
+    }
+
+    // Expose SOCKS5 as soon as the first slot validates; backfill remaining slots in background.
+    let mut first_ready: Option<(usize, SocketAddr, std::time::Duration, MasqueHop)> = None;
+    let mut failed_initial: Vec<usize> = Vec::new();
+    let mut first_err: Option<AetherError> = None;
+    while let Some((idx, peer_used, elapsed, outcome)) = initial_futs.next().await {
+        match outcome {
+            Ok(hop) => {
+                first_ready = Some((idx, peer_used, elapsed, hop));
+                break;
+            }
+            Err(e) => {
+                log::warn!("[-] masque h2 pool slot {idx} ({peer_used}) initial dial failed: {e}");
+                failed_initial.push(idx);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let Some((first_idx, first_peer, first_elapsed, first_hop)) = first_ready else {
+        return Err(first_err.unwrap_or_else(|| AetherError::Masque("empty h2 pool".into())));
+    };
+
+    let pool = crate::h2_pool::StackPool::with_capacity(want);
+    let primary_stack = first_hop.stack.clone();
+    pool.replace_slot(first_idx, primary_stack.clone());
+    pool.record_rtt(first_idx, first_elapsed.as_millis() as u64);
+
+    let policy = exitloc::Policy::from_env();
+    exitloc::settle(&primary_stack, &policy, "masque").await?;
+
+    let make_exit = |idx: usize, exit: TunnelExit| async move { (idx, exit.await) };
+
     let mut exits: FuturesUnordered<_> = FuturesUnordered::new();
     let mut respawns: FuturesUnordered<_> = FuturesUnordered::new();
-    let mut guards = Vec::with_capacity(pool_len);
-    let mut slot_started = vec![Instant::now(); pool_len];
-    let mut slot_fails = vec![0u32; pool_len];
-    for (idx, hop) in hops.into_iter().enumerate() {
+    let mut slot_probes: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut guards = (0..want).map(|_| None).collect::<Vec<_>>();
+    let mut slot_peers = (0..want)
+        .map(|i| h2_pool_slot_peer(&candidate_peers, i, 0))
+        .collect::<Vec<_>>();
+    let mut slot_started = vec![Instant::now(); want];
+    let mut slot_fails = vec![0u32; want];
+    let mut slot_probe_misses = vec![0u32; want];
+    let mut probing_slots = vec![false; want];
+
+    {
         let MasqueHop {
             stack: _,
             exit,
             ctrl,
             tun_guard,
             _guard,
-        } = hop;
-        guards.push(Some((ctrl, tun_guard, _guard)));
-        exits.push(make_exit(idx, exit));
+        } = first_hop;
+        guards[first_idx] = Some((ctrl, tun_guard, _guard));
+        slot_peers[first_idx] = first_peer;
+        slot_started[first_idx] = Instant::now();
+        exits.push(make_exit(first_idx, exit));
+    }
+
+    log::info!(
+        "[+] masque h2 pool: 1/{want} ready on {first_peer} in {}ms (serving immediately; backfilling remaining slots)",
+        first_elapsed.as_millis()
+    );
+
+    // Immediately retry any slots that failed before the first slot came up on their next distinct edge.
+    for idx in failed_initial {
+        slot_fails[idx] = 1;
+        slot_attempts[idx] += 1;
+        let next_peer = h2_pool_slot_peer(&candidate_peers, idx, slot_attempts[idx]);
+        slot_peers[idx] = next_peer;
+        respawns.push(make_slot_dial(idx, next_peer, std::time::Duration::from_millis(100)));
     }
 
     let mut _netmon_guard = TaskGuard::new();
@@ -1295,11 +1290,71 @@ async fn run_masque_h2_pool(
     let mut last_exit: Option<std::result::Result<Result<()>, tokio::task::JoinError>> = None;
     let serve = listeners.serve_pool(&pool);
     tokio::pin!(serve);
-    let mut watched_slot: usize = 0;
+    let mut watched_slot: usize = first_idx;
     let mut netmon_open = true;
     let mut policy_guard = make_guard(primary_stack, policy.clone());
+    let slot_probes_on = h2_pool_slot_probe_enabled();
+    let mut probe_tick = tokio::time::interval(H2_POOL_SLOT_PROBE_INTERVAL);
+    probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate t=0 tick; slots just validated on connect.
+    probe_tick.tick().await;
+    let mut probe_cursor: usize = 0;
+
     loop {
         tokio::select! {
+            initial = initial_futs.next(), if !initial_futs.is_empty() => {
+                if let Some((idx, peer_used, elapsed, outcome)) = initial {
+                    match outcome {
+                        Ok(new_hop) => {
+                            let MasqueHop {
+                                stack,
+                                exit,
+                                ctrl,
+                                tun_guard,
+                                _guard,
+                            } = new_hop;
+                            pool.replace_slot(idx, stack.clone());
+                            pool.record_rtt(idx, elapsed.as_millis() as u64);
+                            guards[idx] = Some((ctrl, tun_guard, _guard));
+                            slot_peers[idx] = peer_used;
+                            slot_started[idx] = Instant::now();
+                            slot_fails[idx] = 0;
+                            slot_probe_misses[idx] = 0;
+                            exits.push(make_exit(idx, exit));
+                            if pool.alive_count() == 1 {
+                                watched_slot = idx;
+                                policy_guard = make_guard(stack, policy.clone());
+                            }
+                            let distinct_edges: HashSet<IpAddr> = (0..want)
+                                .filter(|&i| guards[i].is_some())
+                                .map(|i| slot_peers[i].ip())
+                                .collect();
+                            log::info!(
+                                "[+] masque h2 pool slot {idx} ready on {peer_used} ({}/{want} active across {} edge(s))",
+                                pool.alive_count(),
+                                distinct_edges.len()
+                            );
+                        }
+                        Err(e) => {
+                            slot_fails[idx] = slot_fails[idx].saturating_add(1);
+                            log::warn!(
+                                "[-] masque h2 pool slot {idx} ({peer_used}) backfill failed ({}/{H2_POOL_SLOT_RESPAWN_MAX_FAILS}): {e}",
+                                slot_fails[idx]
+                            );
+                            if pool.alive_count() == 0 && initial_futs.is_empty() && respawns.is_empty() {
+                                break;
+                            }
+                            if slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
+                                slot_attempts[idx] += 1;
+                                let next_peer = h2_pool_slot_peer(&candidate_peers, idx, slot_attempts[idx]);
+                                slot_peers[idx] = next_peer;
+                                let delay = h2_pool_respawn_backoff(slot_fails[idx]);
+                                respawns.push(make_slot_dial(idx, next_peer, delay));
+                            }
+                        }
+                    }
+                }
+            }
             changed = net_rx.changed(), if netmon_open => {
                 if changed.is_ok() {
                     let is_offline = if net_rx.borrow().is_offline() {
@@ -1331,50 +1386,93 @@ async fn run_masque_h2_pool(
                     netmon_open = false;
                 }
             }
-            done = exits.next() => {
-                match done {
-                    Some((idx, res)) => {
-                        pool.mark_dead(idx);
-                        if let Some(slot_guard) = guards.get_mut(idx) {
-                            *slot_guard = None;
+            _ = probe_tick.tick(), if slot_probes_on => {
+                for offset in 0..want {
+                    let idx = (probe_cursor + offset) % want;
+                    if probing_slots[idx] {
+                        continue;
+                    }
+                    if let Some(stack) = pool.slot_stack(idx) {
+                        probing_slots[idx] = true;
+                        probe_cursor = (idx + 1) % want;
+                        slot_probes.push(async move {
+                            let rtt = crate::watchdog::probe_slot_health(&stack, H2_POOL_SLOT_PROBE_TIMEOUT).await;
+                            (idx, rtt)
+                        });
+                        break;
+                    }
+                }
+            }
+            probed = slot_probes.next(), if !slot_probes.is_empty() => {
+                if let Some((idx, rtt)) = probed {
+                    probing_slots[idx] = false;
+                    match rtt {
+                        Some(elapsed) => {
+                            slot_probe_misses[idx] = 0;
+                            pool.record_rtt(idx, elapsed.as_millis() as u64);
                         }
-                        let detail = match &res {
-                            Ok(Ok(())) => "closed".to_string(),
-                            Ok(Err(e)) => e.to_string(),
-                            Err(e) => e.to_string(),
-                        };
-                        let alive = pool.alive_count();
-                        log::warn!(
-                            "[-] masque h2 pool slot {idx} ended ({detail}; {alive}/{pool_len} slots remaining)"
-                        );
-                        last_exit = Some(res);
-                        if alive == 0 {
-                            break;
-                        }
-                        if idx == watched_slot {
-                            if let Some((next_idx, next_stack)) = pool.first_alive() {
-                                watched_slot = next_idx;
-                                policy_guard = make_guard(next_stack, policy.clone());
+                        None => {
+                            if pool.slot_stack(idx).is_some() {
+                                slot_probe_misses[idx] = slot_probe_misses[idx].saturating_add(1);
+                                log::debug!(
+                                    "[-] masque h2 pool slot {idx} health probe missed ({}/{H2_POOL_SLOT_PROBE_MAX_MISSES})",
+                                    slot_probe_misses[idx]
+                                );
+                                if slot_probe_misses[idx] >= H2_POOL_SLOT_PROBE_MAX_MISSES {
+                                    log::warn!(
+                                        "[-] masque h2 pool slot {idx} stalled silently; evicting and respawning only this slot"
+                                    );
+                                    pool.mark_dead(idx);
+                                    if let Some(ref slot_guard) = guards[idx] {
+                                        let _ = slot_guard.0.try_send(quic::Control::Close);
+                                    }
+                                    slot_probe_misses[idx] = 0;
+                                }
                             }
-                        }
-                        if slot_started[idx].elapsed() >= H2_POOL_SLOT_HEALTHY_AGE {
-                            slot_fails[idx] = 0;
-                        } else {
-                            slot_fails[idx] = slot_fails[idx].saturating_add(1);
-                        }
-                        if slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
-                            if slot_fails[idx] >= 2 {
-                                slot_peers[idx] = primary;
-                            }
-                            let delay = h2_pool_respawn_backoff(slot_fails[idx]);
-                            respawns.push(make_respawn(idx, slot_peers[idx], delay));
                         }
                     }
-                    None => break,
+                }
+            }
+            done = exits.next(), if !exits.is_empty() => {
+                if let Some((idx, res)) = done {
+                    pool.mark_dead(idx);
+                    guards[idx] = None;
+                    slot_probe_misses[idx] = 0;
+                    let detail = match &res {
+                        Ok(Ok(())) => "closed".to_string(),
+                        Ok(Err(e)) => e.to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    let alive = pool.alive_count();
+                    log::warn!(
+                        "[-] masque h2 pool slot {idx} ended ({detail}; {alive}/{want} slots remaining)"
+                    );
+                    last_exit = Some(res);
+                    if alive == 0 && initial_futs.is_empty() {
+                        break;
+                    }
+                    if idx == watched_slot {
+                        if let Some((next_idx, next_stack)) = pool.first_alive() {
+                            watched_slot = next_idx;
+                            policy_guard = make_guard(next_stack, policy.clone());
+                        }
+                    }
+                    if slot_started[idx].elapsed() >= H2_POOL_SLOT_HEALTHY_AGE {
+                        slot_fails[idx] = 0;
+                    } else {
+                        slot_fails[idx] = slot_fails[idx].saturating_add(1);
+                    }
+                    if slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
+                        slot_attempts[idx] += 1;
+                        let next_peer = h2_pool_slot_peer(&candidate_peers, idx, slot_attempts[idx]);
+                        slot_peers[idx] = next_peer;
+                        let delay = h2_pool_respawn_backoff(slot_fails[idx]);
+                        respawns.push(make_slot_dial(idx, next_peer, delay));
+                    }
                 }
             }
             respawned = respawns.next(), if !respawns.is_empty() => {
-                if let Some((idx, outcome)) = respawned {
+                if let Some((idx, peer_used, elapsed, outcome)) = respawned {
                     match outcome {
                         Ok(new_hop) => {
                             let MasqueHop {
@@ -1384,29 +1482,40 @@ async fn run_masque_h2_pool(
                                 tun_guard,
                                 _guard,
                             } = new_hop;
-                            pool.replace_slot(idx, stack);
-                            if let Some(slot_guard) = guards.get_mut(idx) {
-                                *slot_guard = Some((ctrl, tun_guard, _guard));
-                            }
+                            pool.replace_slot(idx, stack.clone());
+                            pool.record_rtt(idx, elapsed.as_millis() as u64);
+                            guards[idx] = Some((ctrl, tun_guard, _guard));
+                            slot_peers[idx] = peer_used;
                             slot_started[idx] = Instant::now();
+                            slot_fails[idx] = 0;
+                            slot_probe_misses[idx] = 0;
                             exits.push(make_exit(idx, exit));
+                            if pool.alive_count() == 1 {
+                                watched_slot = idx;
+                                policy_guard = make_guard(stack, policy.clone());
+                            }
                             log::info!(
-                                "[+] masque h2 pool slot {idx} restored ({}/{pool_len} active)",
+                                "[+] masque h2 pool slot {idx} restored on {peer_used} ({}/{want} active)",
                                 pool.alive_count()
                             );
                         }
                         Err(e) => {
                             slot_fails[idx] = slot_fails[idx].saturating_add(1);
                             log::warn!(
-                                "[-] masque h2 pool slot {idx} respawn failed ({}/{H2_POOL_SLOT_RESPAWN_MAX_FAILS}): {e}",
+                                "[-] masque h2 pool slot {idx} ({peer_used}) respawn failed ({}/{H2_POOL_SLOT_RESPAWN_MAX_FAILS}): {e}",
                                 slot_fails[idx]
                             );
-                            if pool.alive_count() > 0 && slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS {
-                                if slot_fails[idx] >= 2 {
-                                    slot_peers[idx] = primary;
-                                }
+                            if pool.alive_count() == 0 && initial_futs.is_empty() && respawns.is_empty() {
+                                break;
+                            }
+                            if (pool.alive_count() > 0 || !initial_futs.is_empty())
+                                && slot_fails[idx] <= H2_POOL_SLOT_RESPAWN_MAX_FAILS
+                            {
+                                slot_attempts[idx] += 1;
+                                let next_peer = h2_pool_slot_peer(&candidate_peers, idx, slot_attempts[idx]);
+                                slot_peers[idx] = next_peer;
                                 let delay = h2_pool_respawn_backoff(slot_fails[idx]);
-                                respawns.push(make_respawn(idx, slot_peers[idx], delay));
+                                respawns.push(make_slot_dial(idx, next_peer, delay));
                             }
                         }
                     }
@@ -1470,6 +1579,12 @@ mod tests {
                 "162.159.199.1:443".parse().unwrap(),
             ]
         );
+        // Round-robin fallback rotates each slot across distinct peers instead of dogpiling primary.
+        assert_eq!(h2_pool_slot_peer(&peers, 0, 0), peers[0]);
+        assert_eq!(h2_pool_slot_peer(&peers, 0, 1), peers[1]);
+        assert_eq!(h2_pool_slot_peer(&peers, 1, 0), peers[1]);
+        assert_eq!(h2_pool_slot_peer(&peers, 1, 1), peers[2]);
+        assert_eq!(h2_pool_slot_peer(&peers, 2, 1), peers[0]);
     }
 
     #[test]
