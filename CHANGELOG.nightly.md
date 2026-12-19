@@ -3,6 +3,24 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.19-72da100 (2026-12-19 09:48:06 UTC)
+_Changes since `nightly-2026.12.14-17a003b` (sanitized automatic changelog):_
+
+### Features
+- `72da100` feat(masque,h2_pool,auto,prober): instant-first-slot H2 pool backfill, EWMA RTT pick, per-slot watchdog, ZT .197 seeds, and fast --auto UDP pre-check
+
+### Fixes
+- `0b6a23c` fix(aethernoize,cli): emit --noize dtls warning only on explicit CLI selection
+- `f7758e6` fix(masque_h2): raw-retry-first on explicit fragment=0 and 3s TLS stage bound
+- `9a7b03c` fix(watchdog): cap UDP DNS size probe at 512B and add per-slot health probe
+
+### خلاصه فارسی (`nightly-2026.12.19-72da100`)
+- مجموع تغییرات سانسورشده در این نسخه: **4** کامیت (قابلیت جدید: 1 · رفع باگ: 3 · بهینه‌سازی: 0 · مستندات/CI: 0).
+- `72da100`: feat(masque,h2_pool,auto,prober): instant-first-slot H2 pool backfill, EWMA RTT pick, per-slot watchdog, ZT .197 seeds, and fast --auto UDP pre-check
+- `0b6a23c`: fix(aethernoize,cli): emit --noize dtls warning only on explicit CLI selection
+- `f7758e6`: fix(masque_h2): raw-retry-first on explicit fragment=0 and 3s TLS stage bound
+- `9a7b03c`: fix(watchdog): cap UDP DNS size probe at 512B and add per-slot health probe
+
 ## nightly-2026.12.14-17a003b (2026-12-14 14:29:28 UTC)
 _Changes since `nightly-2026.12.12-18647d2` (sanitized automatic changelog):_
 
