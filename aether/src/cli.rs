@@ -969,7 +969,18 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--scan-max-bytes" => set("AETHER_SCAN_MAX_BYTES", next_value!()),
             "--ironclad" => set("AETHER_SCAN", "ironclad"),
 
-            "--noize" => set("AETHER_NOIZE", next_value!()),
+            "--noize" => {
+                let value = next_value!();
+                if matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "dtls" | "webrtc"
+                ) {
+                    log::warn!(
+                        "[!] --noize dtls emits DTLS 1.2 (16 fe fd), which some ISP DPIs actively block; prefer 'stun', 'gfw', or 'ikev2' if handshakes stall"
+                    );
+                }
+                set("AETHER_NOIZE", value);
+            }
 
             "--h2" | "--http2" => set("AETHER_MASQUE_HTTP2", "1"),
             "--h3" | "--quic" => set("AETHER_MASQUE_HTTP2", "0"),
