@@ -31,7 +31,7 @@ pub const AUTO_SNI_POOL: &[&str] = &[
 const IPV6_HAPPY_EYEBALLS_TIMEOUT: Duration = Duration::from_millis(300);
 const H3_UDP_PRECHECK_TIMEOUT: Duration = Duration::from_millis(1500);
 const HEALTHY_TUNNEL_SECS: u64 = 60;
-const WAVE_CONCURRENCY: usize = 4;
+const WAVE_CONCURRENCY: usize = 12;
 const MAX_CACHED_RTT_MS: u64 = 500;
 const WAVE_RTT_GRACE: Duration = Duration::from_millis(400);
 const WAVE_RTT_SAMPLES: usize = 3;
@@ -379,7 +379,7 @@ pub fn apply_profile_settings(profile: &TransportProfile) {
     }
 }
 
-const AUTO_FALLBACK_V4_EXTRA: usize = 12;
+const AUTO_FALLBACK_V4_EXTRA: usize = 36;
 
 fn candidate_peers(
     ip_family: &str,
@@ -417,23 +417,20 @@ fn candidate_peers(
             }
         }
     }
-    // Append a diversified fallback slice from MASQUE_GATEWAYS_V4 behind the 4 fast anchors
-    // so --auto recovers if the 4 primary IPs are targeted on a given ISP.
-    if ip_family != "v6" {
-        if let Some(&primary_port) = ports.first() {
-            let mut added = 0usize;
-            for raw in prober::MASQUE_GATEWAYS_V4 {
-                if added >= AUTO_FALLBACK_V4_EXTRA {
-                    break;
-                }
-                if let Ok(ip) = raw.parse::<IpAddr>() {
-                    if !hosts.contains(&ip) {
-                        let addr = SocketAddr::new(ip, primary_port);
-                        if !out.contains(&addr) {
-                            out.push(addr);
-                            added += 1;
-                        }
-                    }
+    // Append a strided fallback slice across both 162.159.198.0/24 and 162.159.199.0/24
+    // rotating across candidate ports so neither per-IP nor single-port blocks starve --auto.
+    if ip_family != "v6" && !ports.is_empty() {
+        let mut added = 0usize;
+        for ip in prober::diversified_masque_v4() {
+            if added >= AUTO_FALLBACK_V4_EXTRA {
+                break;
+            }
+            if !hosts.contains(&ip) {
+                let port = ports[added % ports.len()];
+                let addr = SocketAddr::new(ip, port);
+                if !out.contains(&addr) {
+                    out.push(addr);
+                    added += 1;
                 }
             }
         }
@@ -584,11 +581,14 @@ fn effective_noize_for_profile(
 }
 
 async fn consumer_h3_udp_reachable() -> bool {
-    let probes: [SocketAddr; 3] = [
+    let mut probes = vec![
         SocketAddr::from(([162, 159, 198, 2], 4443)),
         SocketAddr::from(([162, 159, 199, 2], 4443)),
         SocketAddr::from(([162, 159, 198, 2], 8095)),
     ];
+    for ip in prober::diversified_masque_v4().into_iter().take(2) {
+        probes.push(SocketAddr::new(ip, 4443));
+    }
     let mut set = JoinSet::new();
     for target in probes {
         set.spawn(crate::context::inherit(async move {
@@ -658,7 +658,7 @@ async fn discover_profile(
                 if wave_noize.is_empty() { "-" } else { wave_noize.as_str() },
                 peers.len()
             );
-            for sni in &wave.snis {
+            for (sni_idx, sni) in wave.snis.iter().enumerate() {
                 let probe_profile = TransportProfile {
                     ip_family: ip_family.to_string(),
                     transport: wave.transport.to_string(),
@@ -671,7 +671,14 @@ async fn discover_profile(
                 apply_profile_settings(&probe_profile);
                 let (_, step_noize) =
                     effective_noize_for_profile(&probe_profile, None, noize_cfg);
-                let winners = probe_wave_step(identity, &peers, &step_noize).await;
+                // Sweep the full diversified peer set on the first SNI; trim follow-up SNI
+                // retries so blackholed IPs do not multiply wave latency across every SNI.
+                let slice = if sni_idx == 0 || wave.transport != "h2" || forced_peer.is_some() {
+                    &peers[..]
+                } else {
+                    &peers[..peers.len().min(WAVE_CONCURRENCY * 2)]
+                };
+                let winners = probe_wave_step(identity, slice, &step_noize).await;
                 if let Some(&(winner, rtt_ms)) = winners.first() {
                     let profile = TransportProfile {
                         peer: winner.to_string(),
@@ -1206,6 +1213,11 @@ mod tests {
         assert_eq!(peers.len(), 8 + AUTO_FALLBACK_V4_EXTRA);
         let unique: std::collections::HashSet<SocketAddr> = peers.iter().copied().collect();
         assert_eq!(unique.len(), peers.len());
+        let fallback = &peers[8..];
+        assert!(fallback.iter().any(|a| matches!(a.ip(), IpAddr::V4(v) if v.octets()[2] == 198)));
+        assert!(fallback.iter().any(|a| matches!(a.ip(), IpAddr::V4(v) if v.octets()[2] == 199)));
+        assert!(fallback.iter().any(|a| a.port() == 4443));
+        assert!(fallback.iter().any(|a| a.port() == 8095));
     }
 
     #[test]

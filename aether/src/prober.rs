@@ -480,6 +480,27 @@ pub const MASQUE_VERIFIED_GATEWAYS: &[&str] = &[
     "162.159.198.1",
 ];
 
+/// Returns consumer WARP IPv4 hosts across `162.159.198.1..=254` and `162.159.199.1..=254`,
+/// excluding `MASQUE_VERIFIED_GATEWAYS`, interleaved between both /24s with a coprime stride
+/// (`gcd(73, 254) == 1`) and offset phases so contiguous or per-octet blocks never starve early
+/// probes.
+pub fn diversified_masque_v4() -> Vec<IpAddr> {
+    let mut out = Vec::with_capacity(508);
+    for i in 0..254usize {
+        let host_198 = ((i * 73 + 1) % 254 + 1) as u8;
+        let host_199 = ((i * 73 + 127) % 254 + 1) as u8;
+        for ip in [
+            IpAddr::V4(Ipv4Addr::new(162, 159, 198, host_198)),
+            IpAddr::V4(Ipv4Addr::new(162, 159, 199, host_199)),
+        ] {
+            if !verified_gateway(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
 pub const MASQUE_STEALTH_GATEWAYS: &[&str] = &[
     "162.159.199.2",
     "162.159.197.2",
@@ -1314,7 +1335,12 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
             Vec::new()
         };
         let wave_ips = interleave_ips(wave_v4, wave_v6);
-        for &port in &effective_ports {
+        let wave_ports: &[u16] = if !team && st.probe_pace.is_zero() {
+            &effective_ports[..effective_ports.len().min(1)]
+        } else {
+            &effective_ports
+        };
+        for &port in wave_ports {
             for &addr in &wave_ips {
                 if seen.insert((addr, port)) {
                     out.push((addr, port));
@@ -1341,24 +1367,37 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
 
     let mut v4_pool: Vec<IpAddr> = Vec::new();
     if ip.want_v4() {
-        for a in &seeds {
-            v4_pool.push(IpAddr::V4(*a));
-        }
-        let cidr_hosts: Vec<Vec<Ipv4Addr>> = ranges
-            .iter()
-            .map(|c| {
-                if st.full_subnet {
-                    enumerate_cidr_v4(c)
-                } else {
-                    sample_cidr_v4(c, st.sample_per_cidr)
+        if team {
+            for a in &seeds {
+                v4_pool.push(IpAddr::V4(*a));
+            }
+            let cidr_hosts: Vec<Vec<Ipv4Addr>> = ranges
+                .iter()
+                .map(|c| {
+                    if st.full_subnet {
+                        enumerate_cidr_v4(c)
+                    } else {
+                        sample_cidr_v4(c, st.sample_per_cidr)
+                    }
+                })
+                .collect();
+            let max_len = cidr_hosts.iter().map(|v| v.len()).max().unwrap_or(0);
+            for i in 0..max_len {
+                for hosts in &cidr_hosts {
+                    if let Some(a) = hosts.get(i) {
+                        v4_pool.push(IpAddr::V4(*a));
+                    }
                 }
-            })
-            .collect();
-        let max_len = cidr_hosts.iter().map(|v| v.len()).max().unwrap_or(0);
-        for i in 0..max_len {
-            for hosts in &cidr_hosts {
-                if let Some(a) = hosts.get(i) {
-                    v4_pool.push(IpAddr::V4(*a));
+            }
+        } else {
+            // Probe all consumer /24 hosts strided across .198 and .199 rather than only the
+            // historical MASQUE_GATEWAYS_V4 snapshot, which omits hosts open on other ISPs.
+            v4_pool.extend(diversified_masque_v4());
+            let mut in_pool: HashSet<IpAddr> = v4_pool.iter().copied().collect();
+            for a in &seeds {
+                let ip = IpAddr::V4(*a);
+                if in_pool.insert(ip) {
+                    v4_pool.push(ip);
                 }
             }
         }
@@ -1403,6 +1442,19 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
     }
 
     if ip.want_v4() {
+        // Keep secondary ports for verified consumer anchors in the tail so H3's
+        // `keep_h3_gateways` still probes every anchor on every port without stalling H2 batch 1.
+        if !team && st.interleave_verified && st.probe_pace.is_zero() {
+            for raw in MASQUE_VERIFIED_GATEWAYS {
+                if let Ok(a) = raw.parse::<Ipv4Addr>() {
+                    for &port in &effective_ports {
+                        if seen.insert((IpAddr::V4(a), port)) {
+                            out.push((IpAddr::V4(a), port));
+                        }
+                    }
+                }
+            }
+        }
         for a in &seeds {
             for &port in &effective_ports {
                 if seen.insert((IpAddr::V4(*a), port)) {
@@ -1584,9 +1636,8 @@ mod tests {
 
     #[test]
     fn without_a_team_the_ipv4_scan_leads_with_dedicated_ports_and_covers_all_gateways() {
-        let gateways: HashSet<IpAddr> = MASQUE_GATEWAYS_V4
+        let stealth: HashSet<IpAddr> = MASQUE_STEALTH_GATEWAYS
             .iter()
-            .chain(MASQUE_STEALTH_GATEWAYS.iter())
             .map(|gateway| gateway.parse().expect("an address"))
             .collect();
         for mode in [
@@ -1604,7 +1655,14 @@ mod tests {
                 mode.label()
             );
             for (ip, _) in &v4 {
-                assert!(gateways.contains(ip), "{ip} not in gateway set");
+                let in_consumer_warp = matches!(
+                    ip,
+                    IpAddr::V4(a) if matches!(a.octets(), [162, 159, 198 | 199, _])
+                );
+                assert!(
+                    in_consumer_warp || stealth.contains(ip),
+                    "{ip} outside consumer WARP /24s and stealth anchors"
+                );
             }
             for gw in MASQUE_GATEWAYS_V4 {
                 let ip: IpAddr = gw.parse().unwrap();
@@ -1612,6 +1670,43 @@ mod tests {
                     assert!(v4.contains(&(ip, port)), "{} missing {ip}:{port}", mode.label());
                 }
             }
+        }
+        // Balanced reaches scattered .198 and .199 hosts immediately after the 5 primary-port anchors.
+        let bal = build_candidates(&ScanMode::Balanced.strategy(), MASQUE_PORTS, IpScan::V4, false);
+        let head = &bal[..16];
+        assert!(head.iter().any(|(ip, _)| matches!(ip, IpAddr::V4(a) if a.octets()[2] == 198 && a.octets()[3] > 2)));
+        assert!(head.iter().any(|(ip, _)| matches!(ip, IpAddr::V4(a) if a.octets()[2] == 199 && a.octets()[3] > 2)));
+        // Consumer anchors keep every port so H3's keep_h3_gateways never drops fallback ports.
+        for gw in MASQUE_VERIFIED_GATEWAYS {
+            let ip: IpAddr = gw.parse().unwrap();
+            for &port in MASQUE_PORTS {
+                assert!(bal.contains(&(ip, port)), "balanced missing anchor {ip}:{port}");
+            }
+        }
+        let h3_kept = keep_h3_gateways(bal);
+        for gw in MASQUE_VERIFIED_GATEWAYS {
+            let ip: IpAddr = gw.parse().unwrap();
+            for &port in MASQUE_PORTS {
+                assert!(h3_kept.contains(&(ip, port)), "h3_kept missing anchor {ip}:{port}");
+            }
+        }
+    }
+
+    #[test]
+    fn diversified_masque_v4_covers_both_consumer_subnets_without_duplicates() {
+        let hosts = diversified_masque_v4();
+        assert_eq!(hosts.len(), 504);
+        let unique: HashSet<IpAddr> = hosts.iter().copied().collect();
+        assert_eq!(unique.len(), hosts.len());
+        assert!(hosts.iter().all(|ip| !verified_gateway(ip)));
+        // Alternating /24s and non-adjacent last octets across early probes.
+        for pair in hosts.chunks_exact(2) {
+            let (IpAddr::V4(a), IpAddr::V4(b)) = (pair[0], pair[1]) else {
+                panic!("expected ipv4 pair");
+            };
+            assert_eq!(a.octets()[2], 198);
+            assert_eq!(b.octets()[2], 199);
+            assert_ne!(a.octets()[3], b.octets()[3]);
         }
     }
 
