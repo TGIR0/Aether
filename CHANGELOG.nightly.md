@@ -3,6 +3,22 @@
 > [!NOTE]
 > All entries below are sanitized for public open-source sharing (no personal paths, private endpoints, user IPs, device IDs, or ISP names). Nightly builds are experimental and may contain bugs.
 
+## nightly-2026.12.26-d3c4377 (2026-12-26 19:31:14 UTC)
+_Changes since `nightly-2026.12.19-72da100` (sanitized automatic changelog):_
+
+### Fixes
+- `d3c4377` fix(prober): keep .198/.199 pairing aligned via interleave_ips
+- `7da8fd6` fix(auto,prober): stride across both consumer /24s instead of stale 297-IP snapshot
+
+### CI, Docs & Maintenance
+- `b125df5` test(prober): use as_chunks::<2>() for Rust 1.101 clippy
+
+### خلاصه فارسی (`nightly-2026.12.26-d3c4377`)
+- مجموع تغییرات سانسورشده در این نسخه: **3** کامیت (قابلیت جدید: 0 · رفع باگ: 2 · بهینه‌سازی: 0 · مستندات/CI: 1).
+- `d3c4377`: fix(prober): keep .198/.199 pairing aligned via interleave_ips
+- `b125df5`: test(prober): use as_chunks::<2>() for Rust 1.101 clippy
+- `7da8fd6`: fix(auto,prober): stride across both consumer /24s instead of stale 297-IP snapshot
+
 ## nightly-2026.12.19-72da100 (2026-12-19 09:48:06 UTC)
 _Changes since `nightly-2026.12.14-17a003b` (sanitized automatic changelog):_
 
