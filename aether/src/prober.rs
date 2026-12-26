@@ -485,20 +485,24 @@ pub const MASQUE_VERIFIED_GATEWAYS: &[&str] = &[
 /// (`gcd(73, 254) == 1`) and offset phases so contiguous or per-octet blocks never starve early
 /// probes.
 pub fn diversified_masque_v4() -> Vec<IpAddr> {
-    let mut out = Vec::with_capacity(508);
+    let mut v198 = Vec::with_capacity(252);
+    let mut v199 = Vec::with_capacity(252);
     for i in 0..254usize {
-        let host_198 = ((i * 73 + 1) % 254 + 1) as u8;
-        let host_199 = ((i * 73 + 127) % 254 + 1) as u8;
-        for ip in [
-            IpAddr::V4(Ipv4Addr::new(162, 159, 198, host_198)),
-            IpAddr::V4(Ipv4Addr::new(162, 159, 199, host_199)),
-        ] {
-            if !verified_gateway(&ip) {
-                out.push(ip);
-            }
+        let ip_198 = IpAddr::V4(Ipv4Addr::new(162, 159, 198, ((i * 73 + 1) % 254 + 1) as u8));
+        if !verified_gateway(&ip_198) {
+            v198.push(ip_198);
+        }
+        let ip_199 = IpAddr::V4(Ipv4Addr::new(
+            162,
+            159,
+            199,
+            ((i * 73 + 127) % 254 + 1) as u8,
+        ));
+        if !verified_gateway(&ip_199) {
+            v199.push(ip_199);
         }
     }
-    out
+    interleave_ips(v198, v199)
 }
 
 pub const MASQUE_STEALTH_GATEWAYS: &[&str] = &[
