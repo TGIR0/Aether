@@ -1700,8 +1700,8 @@ mod tests {
         assert_eq!(unique.len(), hosts.len());
         assert!(hosts.iter().all(|ip| !verified_gateway(ip)));
         // Alternating /24s and non-adjacent last octets across early probes.
-        for pair in hosts.chunks_exact(2) {
-            let (IpAddr::V4(a), IpAddr::V4(b)) = (pair[0], pair[1]) else {
+        for &[first, second] in hosts.as_chunks::<2>().0 {
+            let (IpAddr::V4(a), IpAddr::V4(b)) = (first, second) else {
                 panic!("expected ipv4 pair");
             };
             assert_eq!(a.octets()[2], 198);
